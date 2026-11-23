@@ -1,0 +1,1771 @@
+"""Desktop proxy launchers and Codex member pool controls."""
+from __future__ import annotations
+
+import copy
+import json
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import QLockFile, QProcess, QProcessEnvironment, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication, QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+    QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox, QPlainTextEdit,
+    QPushButton, QRadioButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget, QSizePolicy,
+)
+from ui_layout import FlowLayout
+
+from ai_assistants import (
+    DESKTOP_ASSISTANTS, DESKTOP_DOWNLOAD_URLS, ENGINE_VERSION, SCHEDULING,
+    AssistantStore, PoolClient, atomic_json, available_port, detect_program, engine_path, install_engine,
+    is_shell_program, launch_assistant,
+    pool_config, powershell_environment, proxy_environment, redact, test_connection,
+    member_rule, remember_member_rules, validate_profile, validate_proxy,
+)
+from codex_quota import quota_cell
+from codex_environments import (
+    CodexEnvironmentStore, discover_codex_models, launch_codex, probe_codex_api, validate_codex_api,
+)
+from assistant_data import AssistantState, OperationHistory, backup_credentials, history_line, local_members, settings_fingerprint
+from api_members import (API_PROTOCOLS, api_member_rows, models_text, parse_models,
+                         probe_api_member, validate_api_member, validate_api_members)
+
+
+# Persist the original tab indices so older versions can still read the saved layout.
+_LEGACY_SECTIONS = ("codex", "gemini", "antigravity", "claude", "codex", "history", "help")
+_LEGACY_MEMBERS_TAB = 4
+_CODEX_ENVIRONMENTS = {"official": "官方登录", "api": "API 登录", "pool": "本地账号池"}
+_CODEX_SECTIONS = ("launch", "api", "advanced")
+_MAX_ENGINE_LINE = 65_536
+
+
+def _action_button(text, callback):
+    button = QPushButton(text)
+    button.clicked.connect(callback)
+    return button
+
+
+def _settings_form(parent):
+    form = QFormLayout(parent)
+    form.setContentsMargins(10, 4, 10, 6)
+    form.setHorizontalSpacing(16)
+    form.setVerticalSpacing(12)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    return form
+
+
+def _form_scroll(content):
+    scroll = QScrollArea()
+    scroll.setObjectName("assistantFormScroll")
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setWidget(content)
+    return scroll
+
+
+def _scroll_form(widget, event):
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QScrollArea):
+            parent.wheelEvent(event)
+            return
+        parent = parent.parentWidget()
+    event.ignore()
+
+
+class FormComboBox(QComboBox):
+    def wheelEvent(self, event):
+        if self.view().isVisible():
+            super().wheelEvent(event)
+        else:
+            _scroll_form(self, event)
+
+
+class FormSpinBox(QSpinBox):
+    def wheelEvent(self, event):
+        _scroll_form(self, event)
+
+
+def _desktop_profile(name, value):
+    if name == "codex" and not value.get("desktop"):
+        return {**value, "desktop": True, "program": "", "args": []}
+    return value
+
+
+class AssistantWorker(QThread):
+    result = Signal(object)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, action, parent=None):
+        super().__init__(parent)
+        self.action = action
+
+    def run(self):
+        try:
+            self.result.emit(self.action(self))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class AssistantProfile(QWidget):
+    def __init__(self, name, profile, owner, *, launch_environment=None):
+        super().__init__()
+        self.name = name
+        self.owner = owner
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 16)
+        layout.setSpacing(16)
+        connection = QGroupBox("独立代理环境")
+        form = _settings_form(connection)
+        self.mode = FormComboBox()
+        for title, key in (("使用指定代理", "custom"), ("直接连接", "direct"), ("继承工具箱启动环境", "inherit")):
+            self.mode.addItem(title, key)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(profile["mode"])))
+        self.proxy = QLineEdit(profile["proxy"])
+        self.proxy.setPlaceholderText("http://127.0.0.1:7890")
+        self.no_proxy = QLineEdit(profile["no_proxy"])
+        form.addRow("连接方式", self.mode)
+        form.addRow("代理地址", self.proxy)
+        form.addRow("直连地址", self.no_proxy)
+        self.shell_note = QLabel("Windows 开始菜单启动时沿用系统或应用的网络设置，工作目录和附加参数由应用决定。")
+        self.shell_note.setObjectName("muted")
+        self.shell_note.setWordWrap(True)
+        form.addRow(self.shell_note)
+        layout.addWidget(connection)
+        program_box = QGroupBox("启动程序")
+        launch_form = _settings_form(program_box)
+        if launch_environment is not None:
+            launch_form.addRow("启动环境", launch_environment)
+            environment_note = QLabel("切换环境前，请先退出已打开的 Codex。")
+            environment_note.setObjectName("muted")
+            environment_note.setWordWrap(True)
+            launch_form.addRow(environment_note)
+        self.program = QLineEdit(profile.get("program", ""))
+        self.program.setPlaceholderText("检测已安装的应用，或选择 .exe 文件")
+        program_row = QHBoxLayout()
+        program_row.setSpacing(8)
+        program_row.addWidget(self.program, 1)
+        detect = _action_button("检测程序", self.detect)
+        program_row.addWidget(detect)
+        choose = _action_button("选择文件", self.choose_program)
+        program_row.addWidget(choose)
+        if install_url := DESKTOP_DOWNLOAD_URLS.get(name):
+            install = _action_button("官方获取", lambda: QDesktopServices.openUrl(QUrl(install_url)))
+            program_row.addWidget(install)
+        launch_form.addRow("程序位置", program_row)
+        self.cwd = QLineEdit(profile.get("cwd", str(Path.home())))
+        cwd_row = QHBoxLayout()
+        cwd_row.setSpacing(8)
+        cwd_row.addWidget(self.cwd, 1)
+        self.browse_cwd = _action_button("选择目录", self.choose_cwd)
+        cwd_row.addWidget(self.browse_cwd)
+        launch_form.addRow("工作目录", cwd_row)
+        self.args = QPlainTextEdit("\n".join(profile.get("args", [])))
+        self.args.setPlaceholderText("可选，每行一个参数；路径里的空格无需额外加引号")
+        self.args.setFixedHeight(78)
+        launch_form.addRow("附加参数", self.args)
+        row = FlowLayout(spacing=10)
+        self.save_button = _action_button("保存配置", lambda: owner.save_profile(name))
+        row.addWidget(self.save_button)
+        self.test_button = _action_button("测试网络", lambda: owner.test_profile(name))
+        row.addWidget(self.test_button)
+        self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
+        self.launch_button.setObjectName("primary")
+        row.addWidget(self.launch_button)
+        self.copy_button = _action_button("复制 PowerShell 环境", self.copy_environment)
+        row.addWidget(self.copy_button)
+        launch_form.addRow(row)
+        self.status = QLabel("选好程序后即可启动。" if self.program.text() else "请先检测或选择程序。")
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+        launch_form.addRow(self.status)
+        layout.addWidget(program_box)
+        self.restart_note = QLabel("如需应用新的启动代理，请先退出已打开的客户端，再重新启动。")
+        self.restart_note.setWordWrap(True)
+        self.restart_note.setObjectName("muted")
+        layout.addWidget(self.restart_note)
+        layout.addStretch()
+        self.mode.currentIndexChanged.connect(self.update_mode)
+        self.program.textChanged.connect(self.update_mode)
+        self.update_mode()
+
+    def update_mode(self):
+        shell = is_shell_program(self.name, self.program.text().strip())
+        self.mode.setEnabled(not shell)
+        self.proxy.setEnabled(not shell and self.mode.currentData() == "custom")
+        self.no_proxy.setEnabled(not shell and self.mode.currentData() != "inherit")
+        for field in (self.cwd, self.browse_cwd, self.args, self.test_button, self.copy_button):
+            field.setEnabled(not shell)
+        self.launch_button.setText("从开始菜单启动" if shell else "启动应用")
+        self.shell_note.setVisible(shell)
+        self.restart_note.setVisible(not shell)
+
+    def value(self):
+        return validate_profile(self.name, self.raw_value())
+
+    def raw_value(self):
+        return {
+            "mode": self.mode.currentData(), "proxy": self.proxy.text().strip(),
+            "no_proxy": self.no_proxy.text().strip(), "program": self.program.text().strip(),
+            "cwd": self.cwd.text().strip(), "args": self.args.toPlainText().splitlines(),
+            "desktop": self.name == "codex",
+        }
+
+    def detect(self):
+        def found(value):
+            if value:
+                self.program.setText(value)
+                self.status.setText("已找到开始菜单应用。" if is_shell_program(self.name, value) else "已找到程序，可以启动应用。")
+                self.owner.report(DESKTOP_ASSISTANTS[self.name][0] + "：程序检测成功。", "profile.detect")
+            else:
+                self.status.setText("未检测到程序，请安装该助手或手动选择程序文件。")
+                self.owner.report(DESKTOP_ASSISTANTS[self.name][0] + "：未检测到程序。", "profile.detect")
+        self.owner.run_action(lambda _: detect_program(self.name, desktop=True), found)
+
+    def choose_program(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择助手程序", "", "应用程序 (*.exe)")
+        if path:
+            self.program.setText(path)
+
+    def choose_cwd(self):
+        path = QFileDialog.getExistingDirectory(self, "选择工作目录", self.cwd.text())
+        if path:
+            self.cwd.setText(path)
+
+    def copy_environment(self):
+        try:
+            QApplication.clipboard().setText(powershell_environment(self.value()))
+            self.status.setText("已复制代理环境，可在 PowerShell 中粘贴。")
+            self.owner.report(DESKTOP_ASSISTANTS[self.name][0] + "：已复制代理环境。", "profile.copy_environment")
+        except ValueError as error:
+            self.owner.report(str(error))
+
+
+class ApiMemberDialog(QDialog):
+    def __init__(self, owner, member=None):
+        super().__init__(owner)
+        self.owner = owner
+        self.value = None
+        self._probe_worker = None
+        member = member or {}
+        self.setWindowTitle("编辑 API 线路" if member else "添加 API 线路")
+        self.resize(660, 640)
+        layout = QFormLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setVerticalSpacing(8)
+        layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.label = QLineEdit(member.get("label", ""))
+        self.label.setPlaceholderText("例如：主线路 / 备用线路")
+        self.protocol = QComboBox()
+        for key, spec in API_PROTOCOLS.items(): self.protocol.addItem(spec[0], key)
+        self.protocol.setCurrentIndex(max(0, self.protocol.findData(member.get("protocol", "openai"))))
+        self.base_url = QLineEdit(member.get("base_url", API_PROTOCOLS[self.protocol.currentData()][2]))
+        self.api_key = QLineEdit(member.get("api_key", ""))
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key.setPlaceholderText("API Key，加密保存")
+        self.proxy = QLineEdit(member.get("proxy", ""))
+        self.proxy.setPlaceholderText("留空继承账号池；direct 直连；或 http://127.0.0.1:7890")
+        self.models = QPlainTextEdit(models_text(member.get("models", [])))
+        self.models.setPlaceholderText("每行一个模型 ID；可用 上游ID => 对外模型ID 设置别名\n不同线路使用相同的对外 ID 时可共同参与分配")
+        self.models.setMinimumHeight(120)
+        self.headers = QPlainTextEdit(json.dumps(member.get("headers", {}), ensure_ascii=False, indent=2))
+        self.headers.setPlaceholderText('可选 JSON，例如 {"X-Custom-Header": "value"}')
+        self.headers.setMaximumHeight(75)
+        self.disabled = QCheckBox("停用此线路")
+        self.disabled.setChecked(member.get("disabled", False))
+        self.fields = (self.label, self.protocol, self.base_url, self.api_key, self.proxy, self.models, self.headers, self.disabled)
+        for label, field in (("线路名称", self.label), ("API 协议", self.protocol), ("API 基础地址", self.base_url),
+                             ("API Key", self.api_key), ("出口代理", self.proxy), ("模型 ID / 别名", self.models), ("附加请求头", self.headers)):
+            layout.addRow(label, field)
+        layout.addRow(self.disabled)
+        self.note = QLabel("读取模型检查鉴权和线路；验证模型会向上游发送一次小请求，消耗少量用量。验证使用第一行的上游模型 ID。")
+        self.note.setObjectName("muted")
+        self.note.setWordWrap(True)
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addRow(self.note)
+        actions = QHBoxLayout()
+        self.discover = _action_button("读取模型 / 检查线路", lambda: self.probe(False))
+        self.verify = _action_button("验证模型（少量用量）", lambda: self.probe(True))
+        actions.addWidget(self.discover); actions.addWidget(self.verify)
+        layout.addRow(actions)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("primary")
+        self.buttons.accepted.connect(self.save)
+        self.buttons.rejected.connect(self.reject)
+        layout.addRow(self.buttons)
+        self.protocol.currentIndexChanged.connect(self.protocol_changed)
+
+    def protocol_changed(self):
+        if not self.base_url.text().strip() or self.base_url.text() in {s[2] for s in API_PROTOCOLS.values()}:
+            self.base_url.setText(API_PROTOCOLS[self.protocol.currentData()][2])
+
+    def member_value(self, *, require_models=True):
+        try:
+            headers = json.loads(self.headers.toPlainText().strip() or "{}")
+        except ValueError:
+            raise ValueError("附加请求头请填写 JSON 对象。") from None
+        return validate_api_member({"label": self.label.text(), "protocol": self.protocol.currentData(),
+            "base_url": self.base_url.text(), "api_key": self.api_key.text(), "proxy": self.proxy.text(),
+            "models": parse_models(self.models.toPlainText()), "headers": headers,
+            "disabled": self.disabled.isChecked()}, require_models=require_models)
+
+    def save(self):
+        try:
+            self.value = self.member_value()
+            self.accept()
+        except ValueError as error:
+            self.note.setText(str(error))
+
+    def probe(self, generate):
+        try:
+            member = self.member_value(require_models=generate)
+            proxy = validate_proxy(self.owner.pool_proxy.text(), allow_empty=True)
+        except ValueError as error:
+            self.note.setText(str(error)); return
+        def success(result):
+            self.note.setText(result["message"])
+            if result["ok"] and not generate and result["models"]:
+                existing = parse_models(self.models.toPlainText())
+                names = {m["name"] for m in existing}
+                existing.extend({"name": name, "alias": name} for name in result["models"] if name not in names)
+                self.models.setPlainText(models_text(existing[:500]))
+        if self.owner.run_action(lambda _: probe_api_member(member, proxy, generate=generate), success,
+                                 lambda message: self.note.setText(message)):
+            self._probe_worker = self.owner.worker
+            self.note.setText("正在验证模型…" if generate else "正在检查线路并读取模型…")
+            self.buttons.setEnabled(False); self.discover.setEnabled(False); self.verify.setEnabled(False)
+            for field in self.fields: field.setEnabled(False)
+            self._probe_worker.finished.connect(self.probe_finished)
+
+    def probe_finished(self):
+        self._probe_worker = None
+        self.buttons.setEnabled(True); self.discover.setEnabled(True); self.verify.setEnabled(True)
+        for field in self.fields: field.setEnabled(True)
+
+    def reject(self):
+        if self._probe_worker is None:
+            super().reject()
+
+
+class AiAssistantsPage(QWidget):
+    def __init__(self, root: Path, parent=None):
+        super().__init__(parent)
+        self.store = AssistantStore(root)
+        self.root = self.store.root
+        self.state_store = AssistantState(self.root)
+        self.codex_store = CodexEnvironmentStore(self.root)
+        self.history = OperationHistory(self.root)
+        self.load_warning = self.store.error or self.state_store.error or self.codex_store.error
+        fingerprint = settings_fingerprint(self.store.data)
+        self.saved_draft = (self.state_store.data.get("draft", {})
+                            if self.state_store.data.get("settings_fingerprint", fingerprint) == fingerprint else {})
+        self._restoring = True
+        self._pending_changes = set()
+        self.service_wanted = bool(self.state_store.data.get("service_wanted", False))
+        self._stop_requested = False
+        self.worker = None
+        self.stopping = False
+        self.ready = False
+        self.active_pool = None
+        self.runtime = None
+        self.lock = None
+        self.login_state = ""
+        self.login_started = 0.0
+        self.started_at = 0.0
+        self.accounts = []
+        self._engine_output = b""
+        self._engine_skip_line = False
+        self._codex_api_revision = 0
+        self.quotas = copy.deepcopy(self.state_store.data.get("quotas", {}))
+        self.api_checks = copy.deepcopy(self.state_store.data.get("api_checks", {}))
+        for snapshot in self.quotas.values():
+            snapshot["cached"] = True
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(700)
+        self.save_timer.timeout.connect(self.save_session)
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.finished.connect(self.process_finished)
+        self.process.errorOccurred.connect(self.process_error)
+        self.start_timer = QTimer(self)
+        self.start_timer.setInterval(750)
+        self.start_timer.timeout.connect(self.check_ready)
+        self.login_timer = QTimer(self)
+        self.login_timer.setInterval(2000)
+        self.login_timer.timeout.connect(self.poll_login)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 22, 28, 20)
+        layout.setSpacing(16)
+        header = QFrame()
+        header.setObjectName("pageHeader")
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(22, 15, 22, 15)
+        header_layout.setSpacing(5)
+        self.heading = QLabel()
+        self.heading.setObjectName("pageTitle")
+        header_layout.addWidget(self.heading)
+        self.subtitle = QLabel()
+        self.subtitle.setWordWrap(True)
+        self.subtitle.setObjectName("pageSubtitle")
+        header_layout.addWidget(self.subtitle)
+        layout.addWidget(header)
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("aiConfigTabs")
+        self.tabs.setAccessibleName("AI 配置中心")
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
+        self.codex_tabs = QTabWidget()
+        self.codex_tabs.setObjectName("codexConfigTabs")
+        self.codex_tabs.setAccessibleName("Codex 设置")
+        self.codex_environment = FormComboBox()
+        for key, label in _CODEX_ENVIRONMENTS.items():
+            self.codex_environment.addItem(label, key)
+        selected = self.codex_environment.findData(self.codex_store.data["selected"])
+        self.codex_environment.setCurrentIndex(max(0, selected))
+        self.profiles = {}
+        draft = self.saved_draft
+        for name, (title, _) in DESKTOP_ASSISTANTS.items():
+            value = copy.deepcopy(self.store.data["profiles"][name])
+            value.update(draft.get("profiles", {}).get(name, {}))
+            profile = AssistantProfile(name, _desktop_profile(name, value), self,
+                                       launch_environment=self.codex_environment if name == "codex" else None)
+            scroll = _form_scroll(profile)
+            self.profiles[name] = profile
+            if name == "codex":
+                self.codex_tabs.addTab(scroll, "程序启动")
+                tab = self.tabs.addTab(self.codex_tabs, title)
+            else:
+                tab = self.tabs.addTab(scroll, title)
+            self.tabs.tabBar().setTabData(tab, name)
+        self.codex_api_scroll = self.build_codex_api_tab()
+        self.codex_tabs.addTab(self.codex_api_scroll, "API 配置")
+        self.codex_tabs.addTab(self.build_pool(), "高级设置")
+        self.build_history()
+        layout.addWidget(self.tabs, 1)
+        self.status = QLabel(self.load_warning or "就绪。配置、成员与运行日志保存在用户数据目录。")
+        self.status.setObjectName("aiPageStatus")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.restore_session()
+        self.tabs.currentChanged.connect(self.update_heading)
+        self.codex_tabs.currentChanged.connect(self.update_heading)
+        self.update_heading()
+        self.connect_persistence()
+        self._restoring = False
+        try:
+            backup_credentials(self.root)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("成员备份失败：" + str(error), "backup.error")
+        self.report(f"已加载 {len(self.accounts)} 个本地成员；" +
+                    (f"已恢复 {len(self.quotas)} 个额度快照。" if self.quotas else "可启动服务查询额度。"), "app.open")
+        if self.load_warning:
+            self.report(self.load_warning, "storage.warning")
+        self.update_controls()
+        QTimer.singleShot(500, self.resume_pool)
+
+    def update_heading(self):
+        index = self.tabs.currentIndex()
+        section = self.tabs.tabBar().tabData(index)
+        self.heading.setText(self.tabs.tabText(index))
+        subtitle = {
+            "history": "查看应用操作和账号池引擎日志，或导出完整记录。",
+        }.get(section, "设置代理、工作目录和启动参数。")
+        if section == "codex":
+            subtitle = {
+                self.codex_api_scroll: "选择登录方式，测试 API 线路并设置模型。",
+                self.pool_scroll: "管理本地账号池和成员 API 线路。",
+            }.get(self.codex_tabs.currentWidget(), subtitle)
+        self.subtitle.setText(subtitle)
+
+    def build_codex_api_tab(self):
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 6, 12, 16)
+        layout.setSpacing(16)
+
+        official_card = QGroupBox("官方登录")
+        official_form = _settings_form(official_card)
+        self.codex_official_choice = QRadioButton("使用官方登录")
+        self.codex_official_choice.setAutoExclusive(False)
+        self.codex_official_choice.clicked.connect(lambda: self.choose_codex_environment("official"))
+        self.codex_official_login_button = _action_button("打开官方登录", self.open_codex_official_login)
+        official_actions = FlowLayout()
+        official_actions.addWidget(self.codex_official_choice)
+        official_actions.addWidget(self.codex_official_login_button)
+        official_form.addRow(official_actions)
+        official_note = QLabel("打开 Codex 桌面版，在客户端完成官方登录。")
+        official_note.setObjectName("muted")
+        official_note.setWordWrap(True)
+        official_form.addRow(official_note)
+        layout.addWidget(official_card)
+
+        api_card = QGroupBox("API 登录")
+        form = _settings_form(api_card)
+        self.codex_api_choice = QRadioButton("使用 API 登录")
+        self.codex_api_choice.setAutoExclusive(False)
+        self.codex_api_choice.clicked.connect(lambda: self.choose_codex_environment("api"))
+        form.addRow(self.codex_api_choice)
+        api = self.codex_store.data["api"]
+        self.codex_api_url = QLineEdit(api["base_url"])
+        self.codex_api_url.setMaxLength(2048)
+        self.codex_api_url.setPlaceholderText("例如 https://api.example.com/v1")
+        self.codex_api_model = QLineEdit(api["model"])
+        self.codex_api_model.setMaxLength(256)
+        self.codex_api_model.setPlaceholderText("服务商提供的模型 ID")
+        self.codex_api_key = QLineEdit(api["api_key"])
+        self.codex_api_key.setMaxLength(8192)
+        self.codex_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.codex_api_key.setPlaceholderText("API Key，加密保存在此电脑")
+        form.addRow("API URL", self.codex_api_url)
+        form.addRow("API Key", self.codex_api_key)
+        form.addRow("Model ID", self.codex_api_model)
+
+        self.codex_api_test_button = _action_button("测试线路", self.check_codex_api)
+        self.codex_api_detect_button = _action_button("检测模型", lambda: self.check_codex_api(discover=True))
+        self.codex_api_login_button = _action_button("保存 API 配置", self.save_codex_api)
+        self.codex_api_login_button.setObjectName("primary")
+        api_actions = FlowLayout()
+        for button in (self.codex_api_test_button, self.codex_api_detect_button, self.codex_api_login_button):
+            api_actions.addWidget(button)
+        form.addRow(api_actions)
+
+        self.codex_api_models = FormComboBox()
+        self.codex_api_models.setAccessibleName("检测到的模型")
+        self.codex_api_models.setPlaceholderText("检测模型后从结果中选择")
+        self.codex_api_models.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.codex_api_models.setMinimumContentsLength(12)
+        self.codex_api_fill_button = _action_button("填入模型", self.fill_codex_model)
+        models_row = QHBoxLayout()
+        models_row.addWidget(self.codex_api_models, 1)
+        models_row.addWidget(self.codex_api_fill_button)
+        form.addRow("模型列表", models_row)
+        self.codex_api_models.currentIndexChanged.connect(self.update_codex_api_controls)
+
+        self.codex_api_status = QLabel("测试线路和检测模型使用「程序启动」中的网络设置。")
+        self.codex_api_status.setWordWrap(True)
+        self.codex_api_status.setTextFormat(Qt.TextFormat.PlainText)
+        form.addRow(self.codex_api_status)
+        api_note = QLabel("Model ID 也可手动填写。Codex 通过配置的 Responses 服务鉴权，"
+                          "首次启动如出现登录提示，请按客户端指引操作。")
+        api_note.setObjectName("muted")
+        api_note.setWordWrap(True)
+        form.addRow(api_note)
+        layout.addWidget(api_card)
+        layout.addStretch()
+        self.sync_codex_environment_choices()
+        return _form_scroll(content)
+
+    def build_pool(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        layout.setSpacing(16)
+        layout.setContentsMargins(12, 6, 12, 12)
+        box = QGroupBox("本地账号池服务")
+        form = _settings_form(box)
+        pool = copy.deepcopy(self.store.data["pool"])
+        pool.update(self.saved_draft.get("pool", {}))
+        self.port = FormSpinBox()
+        self.port.setRange(1024, 65535)
+        self.port.setValue(int(pool["port"]))
+        self.pool_proxy = QLineEdit(pool["proxy"])
+        self.pool_proxy.setPlaceholderText("http://127.0.0.1:7890；留空直接连接")
+        pool_model = self.codex_store.data["pool_model"]
+        if not self.codex_store.path.exists() and not self.codex_store.error:
+            pool_model = str(pool.get("model", ""))
+            self.codex_store.data["pool_model"] = pool_model
+        self.codex_pool_model = QLineEdit(pool_model)
+        self.codex_pool_model.setMaxLength(256)
+        self.codex_pool_model.setPlaceholderText("填写本地账号池对外提供的模型 ID")
+        self.strategy = FormComboBox()
+        for key, (label, _) in SCHEDULING.items(): self.strategy.addItem(label, key)
+        self.strategy.setCurrentIndex(max(0, self.strategy.findData(pool["strategy"])))
+        self.affinity = QCheckBox("同一会话保持账号，新增会话按策略分配")
+        self.affinity.setChecked(bool(pool.get("session_affinity", True)))
+        self.background = QCheckBox("关闭窗口后在托盘继续运行账号池")
+        self.background.setChecked(bool(pool.get("background", True)))
+        self.resume = QCheckBox("启动工具箱时恢复上次运行的账号池")
+        self.resume.setChecked(bool(pool.get("resume_on_launch", True)))
+        endpoint_row = QHBoxLayout()
+        endpoint_row.setSpacing(10)
+        endpoint_row.addWidget(self.port)
+        endpoint_row.addWidget(QLabel("调度"))
+        endpoint_row.addWidget(self.strategy, 1)
+        form.addRow("端口", endpoint_row)
+        self.strategy_hint = QLabel()
+        self.strategy_hint.setWordWrap(True); self.strategy_hint.setObjectName("muted")
+        form.addRow(self.strategy_hint)
+        form.addRow(self.affinity)
+        form.addRow("出口代理", self.pool_proxy)
+        self.endpoint = QLineEdit()
+        self.endpoint.setReadOnly(True)
+        self.port.valueChanged.connect(self.update_endpoint)
+        self.update_endpoint()
+        endpoint_bar = QHBoxLayout()
+        endpoint_bar.addWidget(self.endpoint, 1)
+        key = _action_button("复制本地 API Key", lambda: self.copy_key())
+        endpoint_bar.addWidget(key)
+        form.addRow("本地接口", endpoint_bar)
+        form.addRow("Model ID", self.codex_pool_model)
+        runtime_options = FlowLayout(spacing=14)
+        runtime_options.addWidget(self.background)
+        runtime_options.addWidget(self.resume)
+        form.addRow(runtime_options)
+        controls = FlowLayout(spacing=8)
+        self.install_button = _action_button("安装代理引擎", self.install)
+        self.start_button = _action_button("保存并启动服务", self.start_pool)
+        self.start_button.setObjectName("primary")
+        self.stop_button = _action_button("停止服务", lambda: self.stop_pool())
+        self.save_pool_button = _action_button("保存并应用调度", self.apply_schedule)
+        for button in (self.install_button, self.start_button, self.stop_button, self.save_pool_button):
+            controls.addWidget(button)
+        form.addRow(controls)
+        self.engine_status = QLabel()
+        self.engine_status.setObjectName("muted")
+        self.engine_status.setWordWrap(True)
+        form.addRow(self.engine_status)
+        layout.addWidget(box)
+        members_box = QGroupBox("成员与 API 线路")
+        members_layout = QVBoxLayout(members_box)
+        members_layout.setSpacing(10)
+        members = FlowLayout(spacing=8)
+        self.login_button = _action_button("登录并添加成员", self.begin_login)
+        self.import_button = _action_button("导入账号 JSON", self.import_accounts)
+        self.refresh_button = _action_button("刷新账号", self.refresh_accounts)
+        self.toggle_button = _action_button("启用 / 停用", self.toggle_account)
+        self.remove_button = _action_button("移出账号池", self.remove_account)
+        for button in (self.login_button, self.import_button, self.refresh_button, self.toggle_button, self.remove_button):
+            members.addWidget(button)
+        members_layout.addLayout(members)
+        api_tools = FlowLayout(spacing=8)
+        self.add_api_button = _action_button("添加 API / Key", lambda: self.edit_api_member(False))
+        self.edit_api_button = _action_button("编辑 API 线路", lambda: self.edit_api_member(True))
+        self.check_api_button = _action_button("检查所选线路", lambda: self.check_api_member(False))
+        self.verify_api_button = _action_button("验证模型（少量用量）", lambda: self.check_api_member(True))
+        for button in (self.add_api_button, self.edit_api_button, self.check_api_button, self.verify_api_button):
+            api_tools.addWidget(button)
+        members_layout.addLayout(api_tools)
+        login_row = QHBoxLayout()
+        self.login_url = QLineEdit()
+        self.login_url.setReadOnly(True)
+        self.login_url.setPlaceholderText("添加成员时，在浏览器登录；每个成员分别登录一次")
+        login_row.addWidget(self.login_url, 1)
+        self.reopen_login = _action_button("打开登录页", self.open_login_url)
+        login_row.addWidget(self.reopen_login)
+        self.cancel_button = _action_button("取消登录", self.cancel_login)
+        login_row.addWidget(self.cancel_button)
+        members_layout.addLayout(login_row)
+        quota_tools = FlowLayout(spacing=8)
+        self.quota_button = _action_button("查询所选额度", lambda: self.query_quotas(False))
+        self.all_quotas_button = _action_button("查询全部额度", lambda: self.query_quotas(True))
+        self.member_rule_button = _action_button("成员优先级 / 权重", self.edit_member_rule)
+        self.prefer_button = _action_button("设为优先账号", self.prefer_account)
+        for button in (self.quota_button, self.all_quotas_button, self.member_rule_button, self.prefer_button):
+            quota_tools.addWidget(button)
+        members_layout.addLayout(quota_tools)
+        self.table = QTableWidget(0, 10)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setHorizontalHeaderLabels(["成员账号 / API 线路", "状态", "5 小时剩余", "周剩余", "优先级", "权重", "参与分配", "API 协议", "模型 ID", "线路检查"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 250)
+        header.setStretchLastSection(True)
+        for column, width in ((1, 120), (2, 160), (3, 160), (4, 65), (5, 60), (6, 75)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive); self.table.setColumnWidth(column, width)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.verticalHeader().hide()
+        self.table.setMinimumHeight(152)
+        self.table.setMinimumWidth(0)
+        self.table.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.table.itemSelectionChanged.connect(self.update_controls)
+        members_layout.addWidget(self.table, 1)
+        self.quota_note = QLabel("额度为查询时的剩余百分比与重置时间；未返回的周期显示「未返回」。选中账号后可单独查询。")
+        self.quota_note.setWordWrap(True)
+        self.quota_note.setObjectName("muted")
+        members_layout.addWidget(self.quota_note)
+        self.pool_note = QLabel("登录成员与 API 线路可混合使用。相同对外模型 ID 的可用成员参与调度；API 线路保存后点击「保存并应用调度」生效。线路检查读取模型；验证模型消耗少量用量。")
+        self.pool_note.setWordWrap(True)
+        self.pool_note.setObjectName("muted")
+        members_layout.addWidget(self.pool_note)
+        layout.addWidget(members_box, 1)
+        for field in (self.port, self.pool_proxy, self.strategy, self.endpoint, self.login_url):
+            field.setMinimumWidth(0)
+        self.pool_scroll = _form_scroll(widget)
+        self.strategy.currentIndexChanged.connect(self.schedule_changed)
+        self.schedule_changed()
+        return self.pool_scroll
+
+    def build_history(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+        buttons = FlowLayout(spacing=8)
+        export = _action_button("导出全部运行日志 TXT", self.export_history)
+        directory = _action_button("打开数据与备份目录", self.open_data_directory)
+        buttons.addWidget(export)
+        buttons.addWidget(directory)
+        layout.addLayout(buttons)
+        self.history_view = QPlainTextEdit(); self.history_view.setReadOnly(True)
+        self.history_view.setMaximumBlockCount(1500)
+        layout.addWidget(self.history_view, 1)
+        note = QLabel("启动时加载最近 1000 条记录。完整日志可导出 TXT，原始记录加密保存在本机。")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        layout.addWidget(note)
+        self.tabs.tabBar().setTabData(self.tabs.addTab(widget, "运行日志"), "history")
+
+    def restore_session(self):
+        state = self.state_store.data
+        try:
+            self.load_history()
+        except (OSError, ValueError, RuntimeError):
+            self.status.setText("运行日志读取异常，请检查用户数据目录权限。")
+        rows, errors = local_members(self.root)
+        self.set_accounts(rows, persist=False)
+        ui = state.get("ui", {})
+        name = ui.get("member", "")
+        for index, row in enumerate(rows):
+            if row.get("name") == name:
+                self.table.selectRow(index)
+                break
+        tab = ui.get("tab", _LEGACY_MEMBERS_TAB if rows else 0)
+        if not isinstance(tab, int):
+            tab = 0
+        legacy_section = _LEGACY_SECTIONS[max(0, min(tab, len(_LEGACY_SECTIONS) - 1))]
+        section = ui.get("section")
+        if not isinstance(section, str):
+            section = legacy_section
+        if section == "help":
+            section = "history"
+        sections = {self.tabs.tabBar().tabData(index): index for index in range(self.tabs.count())}
+        self.tabs.setCurrentIndex(sections.get(section, sections["codex"]))
+        codex_members = section in sections and (tab == _LEGACY_MEMBERS_TAB or ui.get("codex_members") is True)
+        codex_section = ui.get("codex_section")
+        if section not in sections or codex_section not in _CODEX_SECTIONS:
+            codex_section = "advanced" if codex_members else "launch"
+        self.codex_tabs.setCurrentIndex(_CODEX_SECTIONS.index(codex_section))
+        for column, width in enumerate(ui.get("columns", [])[:self.table.columnCount()]):
+            if isinstance(width, int) and 40 <= width <= 1200:
+                self.table.setColumnWidth(column, width)
+        position = ui.get("pool_scroll", 0)
+        if isinstance(position, int):
+            QTimer.singleShot(0, lambda: self.pool_scroll.verticalScrollBar().setValue(position))
+        if errors:
+            self.report(f"{errors} 个本地凭据文件读取异常，原文件已保留。", "storage.warning")
+
+    def apply_cloud(self):
+        self._restoring = True
+        try:
+            local_drafts = {name for name, profile in self.profiles.items()
+                            if profile.raw_value() != _desktop_profile(name, self.store.data["profiles"][name])}
+            self.store = AssistantStore(self.root)
+            self.state_store = AssistantState(self.root)
+            for name, profile in self.profiles.items():
+                if name in local_drafts: continue
+                value = _desktop_profile(name, self.store.data["profiles"][name])
+                profile.mode.setCurrentIndex(max(0, profile.mode.findData(value["mode"])))
+                for key in ("proxy", "no_proxy"):
+                    if getattr(profile, key).text() != value[key]: getattr(profile, key).setText(value[key])
+                profile.args.setPlainText("\n".join(value.get("args", [])))
+            pool = self.store.data["pool"]
+            self.strategy.setCurrentIndex(max(0, self.strategy.findData(pool["strategy"])))
+            self.affinity.setChecked(pool["session_affinity"])
+            self.quotas = copy.deepcopy(self.state_store.data.get("quotas", {}))
+            self.set_accounts(local_members(self.root)[0], persist=False)
+            self.load_history()
+            self.status.setText("账号配置、登录成员与 API 线路已同步。运行中的服务配置可通过「保存并应用调度」生效。")
+        finally:
+            self._restoring = False
+        if self.ready and not self.worker: self.refresh_accounts()
+
+    def connect_persistence(self):
+        for name, profile in self.profiles.items():
+            label = DESKTOP_ASSISTANTS[name][0] + " 配置"
+            for field in (profile.proxy, profile.no_proxy, profile.program, profile.cwd):
+                field.textChanged.connect(lambda _value, label=label: self.queue_save(label))
+            profile.args.textChanged.connect(lambda label=label: self.queue_save(label))
+            profile.mode.currentIndexChanged.connect(lambda _value, label=label: self.queue_save(label))
+        self.codex_environment.currentIndexChanged.connect(self.save_codex_environment)
+        self.codex_environment.currentIndexChanged.connect(self.sync_codex_environment_choices)
+        codex = self.profiles["codex"]
+        for field in (self.codex_api_url, self.codex_api_key, codex.proxy, codex.no_proxy):
+            field.textChanged.connect(self.invalidate_codex_model_list)
+        codex.mode.currentIndexChanged.connect(self.invalidate_codex_model_list)
+        self.codex_pool_model.editingFinished.connect(self.save_codex_pool_model)
+        self.pool_proxy.textChanged.connect(lambda: self.queue_save("账号池配置"))
+        self.port.valueChanged.connect(lambda: self.queue_save("账号池配置"))
+        self.strategy.currentIndexChanged.connect(lambda: self.queue_save("调度选择"))
+        for field in (self.affinity, self.background, self.resume):
+            field.toggled.connect(lambda: self.queue_save("账号池配置"))
+        self.tabs.currentChanged.connect(lambda: self.queue_save("助手标签"))
+        self.codex_tabs.currentChanged.connect(lambda: self.queue_save("助手标签"))
+        self.table.itemSelectionChanged.connect(lambda: self.queue_save("所选成员"))
+        self.table.horizontalHeader().sectionResized.connect(lambda: self.queue_save())
+        self.pool_scroll.verticalScrollBar().valueChanged.connect(lambda: self.queue_save())
+
+    def queue_save(self, label=""):
+        if self._restoring or self.stopping:
+            return
+        if label:
+            self._pending_changes.add(label)
+        self.save_timer.start()
+
+    def persist_state(self):
+        data = copy.deepcopy(self.state_store.data)
+        selected = self.selected_account()
+        section = self.tabs.tabBar().tabData(self.tabs.currentIndex())
+        codex_members = self.codex_tabs.currentWidget() is self.pool_scroll
+        tab = _LEGACY_SECTIONS.index(section) if section in _LEGACY_SECTIONS else 0
+        if section == "codex" and codex_members:
+            tab = _LEGACY_MEMBERS_TAB
+        draft_profiles = data.get("draft", {}).get("profiles", {}).copy()
+        old_codex = draft_profiles.get("codex", {})
+        if old_codex and not old_codex.get("desktop"):
+            draft_profiles.setdefault("codex_cli", old_codex)
+        draft_profiles.update({name: profile.raw_value() for name, profile in self.profiles.items()})
+        data.update(quotas=self.quotas, api_checks=self.api_checks, service_wanted=self.service_wanted,
+                    settings_fingerprint=settings_fingerprint(self.store.data),
+                    ui={"tab": tab, "section": section, "codex_members": codex_members,
+                        "codex_section": _CODEX_SECTIONS[self.codex_tabs.currentIndex()],
+                        "member": selected.get("name", "") if selected else "",
+                        "pool_scroll": self.pool_scroll.verticalScrollBar().value(),
+                        "columns": [self.table.columnWidth(i) for i in range(self.table.columnCount())]},
+                    draft={"profiles": draft_profiles,
+                           "pool": {"port": self.port.value(), "proxy": self.pool_proxy.text(),
+                                    "strategy": self.strategy.currentData(), "session_affinity": self.affinity.isChecked(),
+                                    "background": self.background.isChecked(), "resume_on_launch": self.resume.isChecked()}})
+        try:
+            self.state_store.save(data)
+            return True
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("操作状态保存失败：" + str(error), "storage.error")
+            return False
+
+    def save_session(self):
+        self.save_timer.stop()
+        saved = False
+        data = copy.deepcopy(self.store.data)
+        for name, profile in self.profiles.items():
+            try:
+                data["profiles"][name] = profile.value()
+            except ValueError:
+                pass  # Preserve incomplete edits in the encrypted draft, without applying them.
+        try:
+            data["pool"] = self.pool_value()
+        except ValueError:
+            pass
+        try:
+            if data != self.store.data or not self.store.path.exists() or self.store.error:
+                self.store.save(data)
+            saved = self.persist_state()
+            if saved and self._pending_changes:
+                details = []
+                for label in sorted(self._pending_changes):
+                    if label == "调度选择":
+                        label += "：" + self.strategy.currentText()
+                    elif label == "助手标签":
+                        label += "：" + self.tabs.tabText(self.tabs.currentIndex())
+                        if self.tabs.currentWidget() is self.codex_tabs:
+                            label += " / " + self.codex_tabs.tabText(self.codex_tabs.currentIndex())
+                    elif label == "所选成员":
+                        row = self.selected_account()
+                        label += "：" + str(row.get("email") or row["name"]) if row else "：未选择"
+                    details.append(label)
+                self.report("已记住：" + "；".join(details) + "。", "settings.autosave")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("配置保存失败：" + str(error), "storage.error")
+        self._pending_changes.clear()
+        return saved
+
+    def resume_pool(self):
+        if not self.stopping and self.service_wanted and self.resume.isChecked() and not self.is_running:
+            self.report("正在恢复上次运行的账号池。", "service.resume")
+            self.start_pool()
+
+    def open_data_directory(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root.resolve())))
+        self.report("已打开数据与备份目录。", "data.open")
+
+    def export_history(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出运行日志", "Omini-运行日志.txt", "文本文件 (*.txt)")
+        if path:
+            try:
+                Path(path).write_text(self.history_text(limit=None) + "\n", encoding="utf-8-sig")
+                self.report("运行日志已导出。", "history.export")
+            except OSError as error:
+                self.report("运行日志导出失败：" + str(error), "history.error")
+
+    def history_text(self, limit=1000):
+        records = self.history.records(limit=limit, include_engine=True)
+        return self.redacted_text("\n".join(history_line(record) for record in records))
+
+    def load_history(self):
+        self.history_view.setPlainText(self.history_text())
+
+    @property
+    def is_running(self):
+        return self.process.state() != QProcess.ProcessState.NotRunning
+
+    @property
+    def wants_background(self):
+        return self.is_running and self.background.isChecked()
+
+    def update_endpoint(self):
+        self.endpoint.setText(f"http://127.0.0.1:{self.port.value()}/v1")
+
+    def redacted_text(self, text):
+        secrets = [self.codex_store.data["api"]["api_key"], self.codex_api_key.text().strip()]
+        for pool in (self.store.data["pool"], self.active_pool or {}):
+            secrets.extend((pool.get("api_key"), pool.get("management_key"), pool.get("proxy")))
+            for member in pool.get("api_members", {}).values():
+                secrets.extend((member.get("api_key"), member.get("proxy"), *member.get("headers", {}).values()))
+        secrets += [value.get("proxy", "") for value in self.store.data["profiles"].values()]
+        return redact(str(text), secrets)
+
+    def report(self, text, event="action"):
+        text = self.redacted_text(text)
+        if event == "engine":
+            text = text[:1000]
+        else:
+            self.status.setText(text)
+        try:
+            line = history_line(self.history.append(text, event))
+        except (OSError, ValueError, RuntimeError):
+            line = text + "（运行日志写入失败，请检查数据目录。）"
+            if event != "engine":
+                self.status.setText(line)
+        self.history_view.appendPlainText(line)
+
+    def run_action(self, action, success=None, failure=None, *, quiet=False):
+        if self.worker is not None and self.worker.isRunning():
+            if not quiet:
+                self.report("正在处理上一项操作，请稍后重试。")
+            return False
+        if self.stopping:
+            return False
+        worker = AssistantWorker(action, self)
+        self.worker = worker
+        def result(value):
+            if not self.stopping and success:
+                try:
+                    success(value)
+                except (ValueError, OSError, RuntimeError) as error:
+                    self.report(str(error))
+        def failed(message):
+            if not self.stopping:
+                (failure or self.report)(message)
+        worker.result.connect(result)
+        worker.failed.connect(failed)
+        worker.progress.connect(self.report)
+        worker.finished.connect(self.worker_finished)
+        worker.start()
+        self.update_controls()
+        return True
+
+    def worker_finished(self):
+        worker = self.sender()
+        if self.worker is worker:
+            self.worker = None
+        worker.deleteLater()
+        self.update_controls()
+
+    def save_profile(self, name):
+        try:
+            profile = self.profiles[name].value()
+            data = copy.deepcopy(self.store.data)
+            data["profiles"][name] = profile
+            self.store.save(data)
+            self.profiles[name].status.setText("配置已保存，下次从本页启动时生效。")
+            self.persist_state()
+            self.report(DESKTOP_ASSISTANTS[name][0] + "：启动配置已保存。", "profile.save")
+            return profile
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report(str(error))
+            return None
+
+    def test_profile(self, name):
+        profile = self.save_profile(name)
+        if profile:
+            def success(value):
+                self.profiles[name].status.setText(self.redacted_text(value["message"]))
+                self.report(DESKTOP_ASSISTANTS[name][0] + " 网络测试：" + value["message"], "profile.test")
+            self.run_action(lambda _: test_connection(name, profile),
+                            success, lambda message: self.report(DESKTOP_ASSISTANTS[name][0] + " 网络测试：" + message, "profile.test"))
+
+    def open_codex_official_login(self):
+        profile = self.profiles["codex"]
+        if profile.program.text().strip():
+            self.launch_profile("codex", environment="official")
+            return
+
+        def detected(program):
+            if not program:
+                self.report("未检测到 Codex 桌面版。请在「程序启动」检测或选择 Codex 程序。", "codex.official")
+                return
+            profile.program.setText(program)
+            self.launch_profile("codex", environment="official")
+
+        self.run_action(lambda _: detect_program("codex", desktop=True), detected)
+
+    def save_codex_environment(self):
+        selected = self.codex_environment.currentData()
+        try:
+            self.codex_store.save({**self.codex_store.data, "selected": selected})
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("启动环境保存失败：" + str(error), "codex.environment")
+
+    def choose_codex_environment(self, mode):
+        self.codex_environment.setCurrentIndex(self.codex_environment.findData(mode))
+        self.sync_codex_environment_choices()
+
+    def sync_codex_environment_choices(self):
+        mode = self.codex_environment.currentData()
+        self.codex_official_choice.setChecked(mode == "official")
+        self.codex_api_choice.setChecked(mode == "api")
+
+    def codex_api_values(self):
+        return {"base_url": self.codex_api_url.text().strip(),
+                "model": self.codex_api_model.text().strip(),
+                "api_key": self.codex_api_key.text().strip()}
+
+    def set_codex_api_status(self, message, event=None):
+        message = self.redacted_text(message)
+        self.codex_api_status.setText(message)
+        if event:
+            self.report(message, event)
+
+    def update_codex_api_controls(self):
+        available = self.worker is None and not self.stopping
+        self.codex_api_test_button.setEnabled(available)
+        self.codex_api_detect_button.setEnabled(available)
+        self.codex_api_models.setEnabled(available and self.codex_api_models.count() > 0)
+        self.codex_api_fill_button.setEnabled(available and bool(self.codex_api_models.currentData()))
+
+    def invalidate_codex_model_list(self):
+        self._codex_api_revision += 1
+        self.codex_api_models.clear()
+        self.update_codex_api_controls()
+        self.set_codex_api_status("线路设置已更改。可重新测试线路或检测模型。")
+
+    def check_codex_api(self, *, discover=False):
+        if self.worker is not None or self.stopping:
+            return
+        settings = self.codex_api_values()
+        profile = self.profiles["codex"].raw_value()
+        revision = self._codex_api_revision
+        event = "codex.api.discover" if discover else "codex.api.test"
+        action = discover_codex_models if discover else probe_codex_api
+
+        def finished(message):
+            if revision == self._codex_api_revision:
+                message = redact(message, (settings["api_key"], profile["proxy"]))
+                self.set_codex_api_status(message, event)
+
+        def success(result):
+            if revision != self._codex_api_revision:
+                return
+            if discover and result["ok"]:
+                for model in result["models"]:
+                    if not settings["api_key"] or settings["api_key"] not in model:
+                        self.codex_api_models.addItem(model, model)
+                if self.codex_api_models.count():
+                    self.codex_api_models.setCurrentIndex(0)
+            finished(result["message"])
+
+        if discover:
+            self.codex_api_models.clear()
+        if self.run_action(lambda _: action(settings, profile), success, finished):
+            self.set_codex_api_status("正在检测可用模型…" if discover else "正在测试 API 线路…")
+
+    def fill_codex_model(self):
+        if model := self.codex_api_models.currentData():
+            self.codex_api_model.setText(model)
+            self.set_codex_api_status("已填入所选模型。保存 API 配置后，启动 Codex 即可使用。")
+
+    def save_codex_api(self):
+        try:
+            api = validate_codex_api(self.codex_api_values())
+            self.codex_store.save({**self.codex_store.data, "api": api})
+            self.set_codex_api_status("API 配置已保存。选择 API 登录后，Codex 启动时会应用此配置。", "codex.api.save")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.set_codex_api_status("API 配置保存失败：" + str(error), "codex.api.save")
+
+    def save_codex_pool_model(self):
+        model = self.codex_pool_model.text().strip()
+        if model != self.codex_store.data["pool_model"]:
+            try:
+                self.codex_store.save({**self.codex_store.data, "pool_model": model})
+            except (OSError, ValueError, RuntimeError) as error:
+                self.report("账号池模型保存失败：" + str(error), "codex.pool.model")
+
+    def launch_profile(self, name, *, environment=None):
+        profile = self.save_profile(name)
+        if profile:
+            try:
+                title = DESKTOP_ASSISTANTS[name][0]
+                if name == "codex":
+                    mode = environment or self.codex_environment.currentData()
+                    api = self.codex_store.data["api"] if mode == "api" else None
+                    pool = None
+                    if api is not None and not api["api_key"]:
+                        raise ValueError("请先在「API 配置」填写并保存 API 配置。")
+                    if mode == "pool":
+                        if not (self.ready and self.is_running and self.active_pool):
+                            raise ValueError("请先在「高级设置」启动本地账号池。")
+                        model = self.codex_pool_model.text().strip()
+                        if not model:
+                            raise ValueError("请先在「高级设置」填写本地账号池的 Model ID。")
+                        self.save_codex_pool_model()
+                        pool = {"port": self.active_pool["port"], "model": model,
+                                "api_key": self.active_pool["api_key"]}
+                    pid = launch_codex(profile, root=self.root, environment=mode, api=api, pool=pool)
+                    title += " · " + _CODEX_ENVIRONMENTS[mode]
+                else:
+                    pid = launch_assistant(name, profile, root=self.root)
+                if pid is None:
+                    self.profiles[name].status.setText("已向 Windows 开始菜单发送启动请求。")
+                    self.report(f"已请求 Windows 启动 {title}。", "profile.launch")
+                else:
+                    self.profiles[name].status.setText(f"已启动应用（PID {pid}）。")
+                    self.report(f"已启动 {title}（PID {pid}）。", "profile.launch")
+            except (ValueError, OSError, RuntimeError) as error:
+                self.report(str(error))
+
+    def pool_value(self):
+        pool = copy.deepcopy(self.store.data["pool"])
+        pool.update(port=self.port.value(), proxy=validate_proxy(self.pool_proxy.text(), allow_empty=True),
+                    strategy=self.strategy.currentData(), session_affinity=self.affinity.isChecked(),
+                    background=self.background.isChecked(),
+                    resume_on_launch=self.resume.isChecked())
+        pool_config(self.root, pool)
+        return pool
+
+    def save_pool(self):
+        try:
+            pool = self.pool_value()
+            data = copy.deepcopy(self.store.data)
+            data["pool"] = pool
+            self.store.save(data)
+            self.persist_state()
+            self.report("账号池配置已保存。" + ("调度变更请点击「保存并应用调度」。" if self.ready else ""))
+            return pool
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report(str(error))
+            return None
+
+    def schedule_changed(self):
+        strategy = self.strategy.currentData()
+        if strategy == "balanced":
+            if not getattr(self, "_balanced_mode", False):
+                self._affinity_before_balanced = self.affinity.isChecked()
+            self.affinity.setChecked(False)
+        elif getattr(self, "_balanced_mode", False):
+            self.affinity.setChecked(getattr(self, "_affinity_before_balanced", True))
+        self._balanced_mode = strategy == "balanced"
+        self.strategy_hint.setText(SCHEDULING[strategy][1] + " 优先级仅在优先模式使用。")
+        self.update_controls()
+
+    def apply_schedule(self):
+        if self.worker is not None: return
+        pool = self.save_pool()
+        if pool is None: return
+        if not self.is_running:
+            self.report("账号池调度已保存，下次启动服务生效。")
+            return
+        try:
+            client = self.client()
+            def action(worker):
+                value = remember_member_rules(pool, client.accounts())
+                rows = client.apply_scheduling(value, cancelled=worker.isInterruptionRequested)
+                return value, rows
+            def success(result):
+                value, rows = result
+                self.active_pool = copy.deepcopy(value)
+                data = copy.deepcopy(self.store.data); data["pool"] = value; self.store.save(data)
+                self.set_accounts(rows)
+                self.report("调度已生效：" + SCHEDULING[value["strategy"]][0] + "。已建立的会话绑定按引擎规则继续处理。")
+            self.run_action(action, success)
+        except ValueError as error:
+            self.report(str(error))
+
+    def edit_member_rule(self):
+        row = self.selected_account()
+        if not row: return
+        rule = member_rule(self.store.data["pool"], row)
+        dialog = QDialog(self); dialog.setWindowTitle("成员调度设置")
+        layout = QFormLayout(dialog)
+        account = QLabel(str(row.get("email") or row["name"])); account.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addRow("成员", account)
+        priority = QSpinBox(); priority.setRange(-1000000, 1000000); priority.setValue(rule["priority"])
+        weight = QSpinBox(); weight.setRange(1, 1000000); weight.setValue(rule["weight"])
+        layout.addRow("优先级（数值大先用）", priority); layout.addRow("权重（比例）", weight)
+        note = QLabel("优先级用于优先账号模式；权重用于加权轮询。保存后立即应用到运行中的账号池。")
+        note.setWordWrap(True); layout.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); layout.addRow(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.save_member_rule(row, {"priority": priority.value(), "weight": weight.value()})
+
+    def save_member_rule(self, row, rule):
+        data = copy.deepcopy(self.store.data)
+        data["pool"].setdefault("member_rules", {})[row["name"]] = rule
+        member_rule(data["pool"], row)
+        try:
+            self.store.save(data)
+            self.report(f"已保存成员 {row.get('email') or row['name']} 的优先级 {rule['priority']}、权重 {rule['weight']}。", "member.rule")
+            self.apply_schedule()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.report(str(error))
+
+    def prefer_account(self):
+        row = self.selected_account()
+        if not row: return
+        data = copy.deepcopy(self.store.data)
+        data["pool"] = remember_member_rules(data["pool"], self.accounts)
+        for name, rule in data["pool"]["member_rules"].items():
+            rule["priority"] = 100 if name == row["name"] else 0
+        try:
+            self.store.save(data)
+            self.report("已设为优先账号：" + str(row.get("email") or row["name"]) + "。", "member.prefer")
+            self.strategy.setCurrentIndex(self.strategy.findData("fill-first"))
+            self.apply_schedule()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.report(str(error))
+
+    def copy_key(self):
+        # Persist the generated key before allowing clients to copy it.
+        pool = self.save_pool()
+        if pool:
+            QApplication.clipboard().setText(pool["api_key"])
+            self.report("已复制本地 API Key。")
+
+    def install(self):
+        if self.is_running:
+            return
+        try:
+            proxy = validate_proxy(self.pool_proxy.text(), allow_empty=True)
+        except ValueError as error:
+            self.report(str(error))
+            return
+        self.report(f"正在从 GitHub 下载 CLIProxyAPI v{ENGINE_VERSION} 并校验…")
+        self.run_action(lambda worker: str(install_engine(self.root / "bin", proxy,
+                        worker.progress.emit, worker.isInterruptionRequested)),
+                        lambda _: self.report("代理引擎已安装并通过 SHA-256 校验。"))
+
+    def start_pool(self):
+        if self.is_running or self.worker is not None:
+            return
+        pool = self.save_pool()
+        if pool is None:
+            return
+        executable = engine_path(self.root)
+        if executable is None:
+            self.report("请先点击「安装代理引擎」，完成后再启动服务。")
+            return
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.lock = QLockFile(str(self.root / "pool.lock"))
+            self.lock.setStaleLockTime(0)
+            if not self.lock.tryLock(0):
+                self.lock = None
+                raise ValueError("另一个工具箱窗口正在运行此账号池。")
+            available_port(pool["port"])
+            (self.root / "auths").mkdir(exist_ok=True)
+            backup_credentials(self.root)
+            self.runtime = tempfile.TemporaryDirectory(prefix="omini-codex-pool-")
+            config = Path(self.runtime.name) / "config.yaml"
+            atomic_json(config, pool_config(self.root, pool))
+            environment = proxy_environment({"mode": "direct"})
+            environment.pop("MANAGEMENT_PASSWORD", None)
+            env = QProcessEnvironment()
+            for key, value in environment.items():
+                env.insert(key, value)
+            self.process.setProcessEnvironment(env)
+            self.process.setProgram(str(executable))
+            self.process.setArguments(["--config", str(config), "--local-model"])
+            self.process.setWorkingDirectory(self.runtime.name)
+            self.active_pool = copy.deepcopy(pool)
+            self._stop_requested = False
+            self._engine_output = b""
+            self._engine_skip_line = False
+            self.ready = False
+            self.started_at = time.monotonic()
+            self.service_wanted = True
+            self.persist_state()
+            self.process.start()
+            self.start_timer.start()
+            self.report("正在启动本地账号池…", "service.start")
+        except (ValueError, OSError, RuntimeError) as error:
+            self.cleanup_runtime()
+            self.report(str(error))
+        self.update_controls()
+
+    def check_ready(self):
+        if not self.is_running:
+            self.start_timer.stop()
+            return
+        if time.monotonic() - self.started_at > 25:
+            self.stop_pool(remember=False)
+            self.report("服务启动超时，请检查端口和引擎日志后重试。")
+            return
+        client = PoolClient(self.active_pool)
+        pool = copy.deepcopy(self.active_pool)
+        def action(worker):
+            value = remember_member_rules(pool, client.accounts())
+            return value, client.apply_scheduling(value, cancelled=worker.isInterruptionRequested)
+        def success(result):
+            if self.is_running:
+                value, rows = result
+                self.active_pool = copy.deepcopy(value)
+                data = copy.deepcopy(self.store.data); data["pool"] = value; self.store.save(data)
+                self.ready = True
+                self.start_timer.stop()
+                self.set_accounts(rows)
+                self.report("本地账号池已就绪，可逐个添加成员。")
+                self.update_controls()
+        self.run_action(action, success, lambda _: None, quiet=True)
+
+    def client(self):
+        if not self.ready or not self.is_running:
+            raise ValueError("请先启动账号池服务。")
+        return PoolClient(self.active_pool)
+
+    def refresh_accounts(self):
+        if not self.ready:
+            rows, errors = local_members(self.root)
+            self.set_accounts(rows)
+            self.report(f"已读取 {len(rows)} 个本地成员。" + (f"{errors} 个凭据文件需检查。" if errors else "启动服务后可查询实时状态与额度。"), "member.refresh")
+            return
+        try:
+            client = self.client()
+            def success(rows):
+                self.set_accounts(rows)
+                self.report(f"已刷新 {len(rows)} 个成员。", "member.refresh")
+            self.run_action(lambda _: client.accounts(), success)
+        except ValueError as error:
+            self.report(str(error))
+
+    def set_accounts(self, rows, *, persist=True):
+        selected = self.selected_account()
+        selected_name = selected.get("name") if selected else None
+        rows = [row for row in rows if not row.get("api_member")]
+        rows += api_member_rows(self.store.data["pool"])
+        self.accounts = rows
+        # Keep the user's preference even when non-priority modes neutralize engine priorities.
+        data = copy.deepcopy(self.store.data)
+        value = remember_member_rules(data["pool"], rows)
+        if value != data["pool"]:
+            data["pool"] = value
+            try: self.store.save(data)
+            except (OSError, ValueError, RuntimeError) as error: self.report(str(error))
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            status = row.get("status", "")
+            if row.get("api_member"):
+                current = self.store.data["pool"]["api_members"][row["name"]]
+                applied = self.ready and self.active_pool and self.active_pool.get("api_members", {}).get(row["name"]) == current
+                status = "已停用" if row.get("disabled") else "已应用" if applied else "已保存 · 待应用" if self.is_running else "本地已保存 · 服务未启动"
+            status = {"ready": "就绪", "active": "可用", "error": "需检查", "disabled": "已停用"}.get(status, status)
+            if row.get("unavailable"):
+                status = "等待恢复 / 额度冷却"
+            rule = member_rule(self.store.data["pool"], row)
+            snapshot = self.quotas.get(row.get("name"))
+            five, five_tip = quota_cell(snapshot, "five_hour")
+            weekly, weekly_tip = quota_cell(snapshot, "weekly")
+            if row.get("api_member"):
+                five = weekly = "—"
+                five_tip = weekly_tip = "API Key 线路的用量请在上游控制台查看。"
+            check = self.api_checks.get(row["name"], {}) if row.get("api_member") else {}
+            if check and check.get("fingerprint") != settings_fingerprint(self.store.data["pool"]["api_members"][row["name"]]):
+                check = {}
+            values = (row.get("email") or row.get("label") or row.get("id", "—"), status, five, weekly,
+                      rule["priority"], rule["weight"], "已停用" if row.get("disabled") else "已启用",
+                      API_PROTOCOLS[row["protocol"]][0] if row.get("api_member") else "Codex OAuth",
+                      ", ".join(m["alias"] for m in row.get("models", [])) if row.get("api_member") else "自动读取",
+                      (("通过" if check.get("ok") else "需检查") + f" · {check.get('latency_ms', 0)} ms") if check else "未检查" if row.get("api_member") else "—")
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value)); self.table.setItem(index, col, item)
+                item.setToolTip(five_tip if col == 2 else weekly_tip if col == 3 else
+                                (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(check.get("checked_at", 0))) + "\n" + check.get("message", "")) if col == 9 and check else
+                                row.get("base_url", "") if col == 7 and row.get("api_member") else
+                                (str(value) + "\n凭据文件：" + row.get("name", "")))
+            self.table.setRowHeight(index, 54)
+            if row.get("name") == selected_name:
+                self.table.selectRow(index)
+        self.table.blockSignals(False)
+        # An empty live response or stopped service must never erase saved quotas.
+        if persist and not self._restoring:
+            try:
+                backup_credentials(self.root)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.report("成员备份失败：" + str(error), "backup.error")
+            self.persist_state()
+        self.update_controls()
+
+    def query_quotas(self, all_accounts=False):
+        if self.worker is not None: return
+        try:
+            client = self.client()
+            selected = self.selected_account()
+            rows = [row for row in self.accounts if not row.get("api_member")] if all_accounts else ([selected] if selected and not selected.get("api_member") else [])
+            if not rows:
+                self.report("请先添加成员账号，并选择要查询的成员。")
+                return
+            self.report(f"正在查询 {len(rows)} 个成员的额度" +
+                        ("：" + str(rows[0].get("email") or rows[0]["name"]) if len(rows) == 1 else "") + "…", "quota.start")
+            def action(worker):
+                results = {}
+                with ThreadPoolExecutor(max_workers=min(3, len(rows)), thread_name_prefix="codex-quota") as executor:
+                    pending = {executor.submit(client.quota, row): row["name"] for row in rows}
+                    for future in as_completed(pending):
+                        if worker.isInterruptionRequested():
+                            for item in pending: item.cancel()
+                            break
+                        name = pending[future]
+                        try:
+                            results[name] = future.result()
+                        except (ValueError, OSError) as error:
+                            results[name] = {"error": str(error), "checked_at": int(time.time())}
+                        worker.progress.emit(f"额度查询 {len(results)}/{len(rows)}")
+                return results
+            def success(results):
+                updated = 0
+                for name, snapshot in results.items():
+                    if snapshot.get("error"):
+                        old = copy.deepcopy(self.quotas.get(name, snapshot))
+                        old["error"] = snapshot["error"]
+                        self.quotas[name] = old
+                    else:
+                        updated += 1; self.quotas[name] = snapshot
+                    row = next((row for row in rows if row["name"] == name), {"name": name})
+                    details = ("查询失败：" + snapshot["error"] if snapshot.get("error") else
+                               "5 小时 " + quota_cell(snapshot, "five_hour")[0].splitlines()[0] +
+                               "；周 " + quota_cell(snapshot, "weekly")[0].splitlines()[0])
+                    self.report(str(row.get("email") or name) + "：" + details, "quota.result")
+                self.set_accounts(self.accounts)
+                self.quota_note.setText(f"本次已更新 {updated}/{len(results)} 个账号。额度为查询时的快照；悬停可查看查询时间与错误原因。")
+                self.report(f"额度查询完成：成功 {updated}，失败 {len(results) - updated}。")
+            self.run_action(action, success)
+        except ValueError as error:
+            self.report(str(error))
+
+    def selected_account(self):
+        index = self.table.currentRow()
+        return self.accounts[index] if 0 <= index < len(self.accounts) else None
+
+    def begin_login(self):
+        try:
+            client = self.client()
+            def success(data):
+                parsed = urlsplit(data.get("url", ""))
+                if (parsed.scheme != "https" or parsed.hostname not in
+                        ("auth.openai.com", "auth0.openai.com", "chatgpt.com") or not data.get("state")):
+                    self.report("登录服务未返回有效的 OpenAI 登录链接。")
+                    return
+                self.login_state = data["state"]
+                self.login_started = time.monotonic()
+                self.login_url.setText(data["url"])
+                self.open_login_url()
+                self.login_timer.start()
+                self.report("请在浏览器完成当前成员登录。完成后会自动刷新账号池。")
+                self.update_controls()
+            self.run_action(lambda _: client.begin_login(), success)
+        except ValueError as error:
+            self.report(str(error))
+
+    def open_login_url(self):
+        if self.login_url.text():
+            QDesktopServices.openUrl(QUrl(self.login_url.text()))
+
+    def clear_login(self):
+        self.login_timer.stop()
+        self.login_state = ""
+        self.login_url.clear()
+        self.update_controls()
+
+    def poll_login(self):
+        if not self.login_state or not self.ready:
+            self.login_timer.stop()
+            return
+        if time.monotonic() - self.login_started > 600:
+            self.cancel_login()
+            return
+        client, state = self.client(), self.login_state
+        def action(_):
+            data = client.login_status(state)
+            if data.get("status") == "ok":
+                data["accounts"] = client.accounts()
+            return data
+        def success(data):
+            if state != self.login_state:
+                return
+            if data.get("status") == "ok":
+                self.clear_login()
+                self.set_accounts(data.get("accounts", []))
+                self.report("成员已加入账号池；可继续登录下一个成员。")
+            elif data.get("status") == "error":
+                self.clear_login()
+                self.report("成员登录未完成，请重新添加。")
+        self.run_action(action, success, lambda message: self.report(message), quiet=True)
+
+    def cancel_login(self):
+        if not self.login_state:
+            return
+        try:
+            client, state = self.client(), self.login_state
+            self.run_action(lambda _: client.cancel_login(state),
+                            lambda _: (self.clear_login(), self.report("已取消本次成员登录。")))
+        except ValueError:
+            self.clear_login()
+
+    def import_accounts(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择 Codex / CLIProxyAPI 账号凭据", "", "JSON 凭据 (*.json)")
+        if not paths:
+            return
+        if len(paths) > 20:
+            self.report("每次最多导入 20 个账号文件。")
+            return
+        try:
+            client = self.client()
+            backup_credentials(self.root)
+            def action(worker):
+                imported, errors = 0, []
+                for path in paths:
+                    if worker.isInterruptionRequested():
+                        break
+                    try:
+                        client.import_account(Path(path))
+                        imported += 1
+                    except (OSError, ValueError) as error:
+                        errors.append(Path(path).name + "：" + str(error))
+                return imported, errors, client.accounts()
+            def success(value):
+                imported, errors, rows = value
+                self.set_accounts(rows)
+                self.report(f"已导入 {imported} 个账号。" + ("\n" + "\n".join(errors) if errors else ""))
+            self.run_action(action, success)
+        except ValueError as error:
+            self.report(str(error))
+
+    def toggle_account(self):
+        row = self.selected_account()
+        if row:
+            if row.get("api_member"):
+                value = copy.deepcopy(self.store.data["pool"]["api_members"][row["name"]])
+                value["disabled"] = not value.get("disabled", False)
+                self.save_api_member(row["name"], value)
+                return
+            client = self.client()
+            def action(_):
+                backup_credentials(self.root)
+                client.set_disabled(row["name"], not row.get("disabled", False))
+                return client.accounts()
+            def success(rows):
+                self.set_accounts(rows)
+                self.report(("已启用成员：" if row.get("disabled") else "已停用成员：") + str(row.get("email") or row["name"]) + "。", "member.toggle")
+            self.run_action(action, success)
+
+    def remove_account(self):
+        row = self.selected_account()
+        if not row:
+            return
+        answer = QMessageBox.question(self, "移出账号池", "移出所选 API 线路？" if row.get("api_member") else "移出所选成员，并删除本地账号池里的凭据副本？")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if row.get("api_member"):
+            self.remove_api_member(row["name"])
+            return
+        client = self.client()
+        def action(_):
+            backup_credentials(self.root)
+            client.remove(row["name"])
+            return client.accounts()
+        def success(rows):
+            self.set_accounts(rows)
+            self.report("已移出成员：" + str(row.get("email") or row["name"]) + "；移出前已保存加密备份。", "member.remove")
+        self.run_action(action, success)
+
+    def edit_api_member(self, editing=False):
+        row = self.selected_account() if editing else None
+        if editing and (not row or not row.get("api_member")): return
+        member = self.store.data["pool"].get("api_members", {}).get(row["name"]) if row else None
+        dialog = ApiMemberDialog(self, member)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.save_api_member(row["name"] if row else "api-" + uuid.uuid4().hex, dialog.value)
+
+    def save_api_member(self, name, value):
+        try:
+            value = validate_api_member(value)
+            data = copy.deepcopy(self.store.data)
+            data["pool"].setdefault("api_members", {})[name] = value
+            validate_api_members(data["pool"]["api_members"])
+            self.store.save(data)
+            self.api_checks.pop(name, None)
+            self.set_accounts(self.accounts)
+            self.report("已保存 API 线路：" + value["label"] + "。", "member.api.save")
+            if self.ready:
+                self.apply_schedule()
+            return True
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report(str(error)); return False
+
+    def remove_api_member(self, name):
+        try:
+            data = copy.deepcopy(self.store.data)
+            member = data["pool"]["api_members"].pop(name)
+            data["pool"].get("member_rules", {}).pop(name, None)
+            self.store.save(data)
+            self.api_checks.pop(name, None)
+            self.set_accounts(self.accounts)
+            self.report("已移出 API 线路：" + member["label"] + "。", "member.api.remove")
+            if self.ready: self.apply_schedule()
+        except (KeyError, ValueError, OSError, RuntimeError) as error:
+            self.report(str(error))
+
+    def check_api_member(self, generate=False):
+        row = self.selected_account()
+        if not row or not row.get("api_member"): return
+        try:
+            member = copy.deepcopy(self.store.data["pool"]["api_members"][row["name"]])
+            proxy = validate_proxy(self.pool_proxy.text(), allow_empty=True)
+            def success(result):
+                result["checked_at"] = int(time.time())
+                result["fingerprint"] = settings_fingerprint(member)
+                self.api_checks[row["name"]] = result
+                self.set_accounts(self.accounts)
+                self.report(member["label"] + "：" + result["message"], "member.api.check")
+            self.run_action(lambda _: probe_api_member(member, proxy, generate=generate), success)
+        except (ValueError, OSError) as error:
+            self.report(str(error))
+
+    def update_controls(self):
+        busy = self.worker is not None
+        self.update_codex_api_controls()
+        running = self.is_running
+        selected = self.selected_account() is not None
+        api_selected = selected and self.selected_account().get("api_member", False)
+        for field in (self.port, self.pool_proxy):
+            field.setEnabled(not running and not busy and not self.stopping)
+        self.strategy.setEnabled(not busy and not self.stopping and (not running or self.ready))
+        self.affinity.setEnabled(self.strategy.currentData() != "balanced" and not busy and not self.stopping
+                                 and (not running or self.ready))
+        self.install_button.setEnabled(not running and not busy and not self.stopping)
+        self.start_button.setEnabled(not running and not busy and not self.stopping)
+        self.save_pool_button.setEnabled(not busy and not self.stopping)
+        self.stop_button.setEnabled((running or self.service_wanted) and not busy and not self.stopping)
+        self.import_button.setEnabled(self.ready and not busy and not self.stopping)
+        self.refresh_button.setEnabled(not busy and not self.stopping)
+        self.login_button.setEnabled(self.ready and not busy and not self.login_state and not self.stopping)
+        self.cancel_button.setEnabled(bool(self.login_state) and not busy)
+        self.reopen_login.setEnabled(bool(self.login_state))
+        self.toggle_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
+        self.remove_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
+        self.quota_button.setEnabled(self.ready and selected and not api_selected and not busy and not self.stopping)
+        self.all_quotas_button.setEnabled(self.ready and any(not row.get("api_member") for row in self.accounts) and not busy and not self.stopping)
+        self.add_api_button.setEnabled(not busy and not self.stopping and (not running or self.ready))
+        for button in (self.edit_api_button, self.check_api_button, self.verify_api_button):
+            button.setEnabled(api_selected and not busy and not self.stopping and (not running or self.ready))
+        self.member_rule_button.setEnabled(selected and not busy and not self.stopping)
+        self.prefer_button.setEnabled(selected and not busy and not self.stopping
+                                     and not self.selected_account().get("disabled", False))
+        path = engine_path(self.root)
+        self.install_button.setText("重新安装引擎" if path else "安装代理引擎")
+        self.engine_status.setText((f"CLIProxyAPI v{ENGINE_VERSION} · " + ("运行中" if self.ready else "正在启动" if running else "服务未启动 · 本地成员已保留"))
+                                   if path else f"尚未安装 · CLIProxyAPI v{ENGINE_VERSION} · 官方 GitHub，SHA-256 校验")
+
+    def read_output(self, *, final=False):
+        output = self._engine_output + bytes(self.process.readAllStandardOutput())
+        if self._engine_skip_line:
+            _, separator, output = output.partition(b"\n")
+            if not separator:
+                return
+            self._engine_skip_line = False
+        lines = output.split(b"\n")
+        self._engine_output = b"" if final else lines.pop()
+        if len(self._engine_output) > _MAX_ENGINE_LINE:
+            self._engine_output = b""
+            self._engine_skip_line = True
+            self.report("已跳过一条过长的账号池引擎记录。", "engine")
+        for line in lines:
+            if len(line) > _MAX_ENGINE_LINE:
+                self.report("已跳过一条过长的账号池引擎记录。", "engine")
+            elif line:
+                self.report("账号池引擎：" + line.decode("utf-8", "replace").rstrip("\r"), "engine")
+
+    def process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.start_timer.stop()
+            self.ready = False
+            self.cleanup_runtime()
+            self.report("代理引擎启动失败：" + self.process.errorString())
+            self.update_controls()
+
+    def process_finished(self, code, _status):
+        self.read_output(final=True)
+        self.start_timer.stop()
+        self.ready = False
+        self.clear_login()
+        self.cleanup_runtime()
+        self.set_accounts(local_members(self.root)[0])
+        if not self.stopping:
+            self.report("账号池服务已停止，本地成员与记录已保留。" if self._stop_requested else
+                        f"账号池服务已退出（退出码 {code}）；本地成员与记录已保留。", "service.exit")
+        self.update_controls()
+
+    def cleanup_runtime(self):
+        if self.runtime is not None:
+            self.runtime.cleanup()
+            self.runtime = None
+        if self.lock is not None:
+            self.lock.unlock()
+            self.lock = None
+        self.active_pool = None
+
+    def stop_pool(self, *, remember=True):
+        self._stop_requested = True
+        if remember:
+            self.service_wanted = False
+            self.persist_state()
+            self.report("已手动停止账号池；下次打开工具箱保持停止。", "service.stop")
+        self.start_timer.stop()
+        self.ready = False
+        self.clear_login()
+        if self.is_running:
+            self.process.terminate()
+            if not self.process.waitForFinished(1000):
+                self.process.kill()
+                self.process.waitForFinished(1000)
+        self.cleanup_runtime()
+        self.set_accounts(local_members(self.root)[0])
+        self.update_controls()
+
+    def stop(self):
+        if self.stopping:
+            return
+        saved = self.save_session()
+        self.report("退出工具箱，已保存操作与运行状态。" if saved else
+                    "退出工具箱，部分状态保存失败；请检查操作记录与数据目录。", "app.close")
+        self.stopping = True
+        if self.worker is not None:
+            self.worker.requestInterruption()
+        self.stop_pool(remember=False)

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.cache/
+artifacts/
+*.log
+*.tmp
+.env
+.env.*
+/tools/*.exe
+/tools/*.dll
+**/account-workspaces/
+**/ai-assistants/
+**/updates/
+**/account-session.bin

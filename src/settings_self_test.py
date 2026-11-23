@@ -1,0 +1,124 @@
+"""Verify the standalone Windows desktop shell and its local data compatibility."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import traceback
+from unittest.mock import patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPalette
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMenuBar, QPushButton
+
+from account_client import DesktopSession, account_key
+
+
+def run_desktop_test(app_module):
+    report = {"ok": False}
+    qt = QApplication.instance() or QApplication([])
+    report_path = Path(os.environ.get("OMINI_SELF_TEST_LOG") or
+                       Path.cwd() / "artifacts/verification" / f"desktop-self-test-{app_module.APP_VERSION}.json")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="omini-desktop-check-") as directory:
+            root = Path(directory)
+            settings_file = root / "settings.json"
+            account_url = "https://fixture.example"
+            account = {"id": "desktop-fixture", "email": "fixture@example.test"}
+            workspace = root / "account-workspaces" / account_key(account_url, account["id"]) / "ai-assistants"
+            workspace.mkdir(parents=True)
+            DesktopSession(root / "account-session.bin").save(account_url, "fixture-token", account)
+            app_module.save_json(settings_file, {
+                "account_workspace_active": True, "account_server": account_url, "last_feature": "notes",
+            })
+            queue = root / "tasks.json"
+            queue.write_bytes(b'[{"id":"old-queue","status":"queued"}]')
+            with patch.object(app_module, "APP_DIR", root), patch.object(app_module, "SETTINGS_FILE", settings_file):
+                window = app_module.MainWindow()
+                try:
+                    window.show()
+                    qt.processEvents()
+                    page = window.ai_assistants_page
+                    assert window.nav.currentRow() == 0
+                    assert window.content_stack.currentWidget() is window.welcome_page
+                    assert window.welcome_page.isVisible() and not page.isVisible()
+                    assert not any(button.isVisible() for button in window.welcome_page.findChildren(QPushButton))
+                    report["welcome_page"] = True
+                    assert not window.findChildren(QMenuBar)
+                    for retired in ("account_button", "cloud_sync", "stack"):
+                        assert not hasattr(window, retired), retired
+                    report["single_ai_window"] = True
+                    assert window.version_button.isVisible() and window.version_button.isEnabled()
+                    assert window.sidebar.isAncestorOf(window.version_button)
+                    assert app_module.APP_VERSION in window.version_button.text()
+                    assert window.update_controller is not None
+                    report["version_update_button"] = True
+                    assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
+                    assert window.nav.isVisible() and window.nav.count() == 7
+                    assert not page.tabs.tabBar().isVisible()
+                    assert [window.nav.item(row).text() for row in range(window.nav.count())] == [
+                        "首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志", "设置",
+                    ]
+                    for row in range(1, page.tabs.count() + 1):
+                        rectangle = window.nav.visualItemRect(window.nav.item(row))
+                        QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+                        assert window.content_stack.currentWidget() is page
+                        assert page.tabs.currentIndex() == row - 1
+                    page.tabs.setCurrentIndex(0)
+                    assert window.nav.currentRow() == 1
+                    assert page.codex_tabs.tabText(0) == "程序启动"
+                    assert page.codex_tabs.tabText(1) == "API 配置"
+                    assert page.codex_tabs.tabText(2) == "高级设置"
+                    rectangle = window.nav.visualItemRect(window.nav_items["settings"])
+                    QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+                    assert window.content_stack.currentWidget() is window.settings_page
+                    report["desktop_settings"] = True
+                    expanded_width = window.sidebar.width()
+                    assert not window.sidebar_toggle.icon().isNull() and not window.sidebar_toggle.text()
+                    QTest.mouseClick(window.sidebar_toggle, Qt.MouseButton.LeftButton)
+                    qt.processEvents()
+                    assert window.sidebar.width() < expanded_width
+                    assert window.nav.item(0).toolTip() == "首页"
+                    assert window.nav.item(2).toolTip() == page.tabs.tabText(1)
+                    window.set_sidebar_collapsed(False)
+                    report["ai_sidebar_navigation"] = True
+                    assert window.theme_button.isVisible() and not window.theme_button.icon().isNull()
+                    assert not window.theme_button.text()
+                    was_dark = window.dark_theme
+                    window_color = window.palette().color(QPalette.ColorRole.Window)
+                    QTest.mouseClick(window.theme_button, Qt.MouseButton.LeftButton)
+                    qt.processEvents()
+                    assert window.dark_theme != was_dark
+                    assert window.palette().color(QPalette.ColorRole.Window) != window_color
+                    saved_layout = app_module.load_json(root / "window-layout.json", {})
+                    assert saved_layout["theme"] == ("深色" if window.dark_theme else "浅色")
+                    QTest.mouseClick(window.theme_button, Qt.MouseButton.LeftButton)
+                    assert window.dark_theme == was_dark
+                    report["theme_toggle_persistence"] = True
+                    assert page.root == workspace
+                    assert queue.read_bytes() == b'[{"id":"old-queue","status":"queued"}]'
+                    assert app_module.load_json(settings_file, {})["last_feature"] == "notes"
+                    report["legacy_local_data_preserved"] = True
+                    home_rect = window.nav.visualItemRect(window.nav.item(0))
+                    QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=home_rect.center())
+                    assert window.content_stack.currentWidget() is window.welcome_page
+                    capture = os.environ.get("OMINI_DESKTOP_CAPTURE")
+                    if capture:
+                        capture_path = Path(capture)
+                        capture_path.parent.mkdir(parents=True, exist_ok=True)
+                        assert window.grab().save(str(capture_path))
+                finally:
+                    window.quitting = True
+                    window.close()
+                    QTest.qWait(100)
+                    window.deleteLater()
+                    qt.processEvents()
+            report["ok"] = True
+    except Exception:
+        report["error"] = traceback.format_exc()
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0 if report["ok"] else 1

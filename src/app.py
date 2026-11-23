@@ -1,0 +1,394 @@
+"""Omini Duck Windows desktop entry point."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+from project_paths import PROJECT_ROOT, RESOURCE_ROOT
+from app_version import APP_VERSION
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox, QStackedWidget, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+)
+
+from updater import launch_installer
+
+# Keep the original data directory and installer identity for in-place upgrades.
+APP_NAME = "Omini工具箱"
+WINDOW_TITLE = "Omini Duck"
+APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+SETTINGS_FILE = APP_DIR / "settings.json"
+
+
+def resource_path(relative: str) -> Path:
+    return RESOURCE_ROOT / relative
+
+
+def load_json(path: Path, fallback: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return fallback
+
+
+def save_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def assistant_workspace(settings: dict[str, Any]) -> Path:
+    local = APP_DIR / "ai-assistants"
+    if settings.get("account_workspace_active") is not True:
+        return local
+
+    # Reopen the last active workspace using only the legacy local identity.
+    from account_client import DEFAULT_SERVICE, DesktopSession, account_key, service_url
+
+    try:
+        url = service_url(settings.get("account_server", DEFAULT_SERVICE))
+    except (ValueError, TypeError, AttributeError):
+        return local
+    user = DesktopSession(APP_DIR / "account-session.bin").user(url)
+    if user is None:
+        return local
+    existing = APP_DIR / "account-workspaces" / account_key(url, user["id"]) / "ai-assistants"
+    return existing if existing.is_dir() else local
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        from ai_assistants_page import AiAssistantsPage
+        from desktop_settings import DesktopSettingsPage
+        from updater_page import DesktopUpdateController
+
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        settings = load_json(SETTINGS_FILE, {})
+        if not isinstance(settings, dict):
+            settings = {}
+        self.dark_theme = settings.get("theme", "深色") == "深色"
+        self.pending_update = None
+        self.quitting = False
+        self.setWindowTitle(WINDOW_TITLE)
+        self.setWindowIcon(QIcon(str(resource_path("assets/omini_icon.ico"))))
+        self.resize(1200, 860)
+        self.setMinimumSize(900, 640)
+        self.ai_assistants_page = AiAssistantsPage(assistant_workspace(settings), self)
+        self.settings_page = DesktopSettingsPage(
+            APP_DIR, source_launcher=PROJECT_ROOT / "app.py", tray_available=QSystemTrayIcon.isSystemTrayAvailable()
+        )
+        self.update_controller = DesktopUpdateController(APP_VERSION, APP_DIR / "updates", self)
+        self.update_controller.install_requested.connect(self.install_update)
+        self._build_ui()
+        self.update_controller.status_changed.connect(self.set_version_status)
+        self.set_version_status("pending", "")
+        self.restore_window_layout()
+        self.apply_theme()
+        self.window_layout_timer = QTimer(self)
+        self.window_layout_timer.setSingleShot(True)
+        self.window_layout_timer.setInterval(500)
+        self.window_layout_timer.timeout.connect(self.save_window_layout)
+        self._build_tray()
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(10, 15, 10, 12)
+        side.setSpacing(8)
+
+        self.brand_header = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.brand_header.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.brand_header.setSpacing(6)
+        self.brand_icon = QLabel()
+        self.brand_icon.setFixedSize(24, 24)
+        icon_size = self.brand_icon.size()
+        self.brand_icon.setPixmap(self.windowIcon().pixmap(icon_size, self.devicePixelRatioF()))
+        self.brand_header.addWidget(self.brand_icon)
+        self.brand_title = QLabel("Omini Ai工具箱")
+        self.brand_title.setObjectName("sidebarBrand")
+        self.brand_header.addWidget(self.brand_title)
+        self.version_button = QToolButton()
+        self.version_button.setText(f"v{APP_VERSION}")
+        self.version_button.setObjectName("versionButton")
+        self.version_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.version_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.version_button.clicked.connect(self.update_controller.open_install_center)
+        self.brand_header.addWidget(self.version_button)
+        side.addLayout(self.brand_header)
+        side.addSpacing(12)
+
+        tabs = self.ai_assistants_page.tabs
+        tabs.tabBar().hide()
+        self.nav = QListWidget()
+        self.nav.setObjectName("navigation")
+        self.nav.setAccessibleName("工具箱导航")
+        self.nav.setIconSize(QSize(20, 20))
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assistant_sections = {
+            tabs.tabBar().tabData(index): index for index in range(tabs.count())
+        }
+        entries = [("home", "首页")]
+        entries.extend((key, tabs.tabText(index)) for key, index in self.assistant_sections.items())
+        entries.append(("settings", "设置"))
+        self.nav_items = {}
+        for key, label in entries:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setToolTip(label)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
+            item.setSizeHint(QSize(0, 44))
+            self.nav.addItem(item)
+            self.nav_items[key] = item
+        side.addWidget(self.nav, 1)
+
+        divider = QFrame()
+        divider.setObjectName("sidebarDivider")
+        divider.setFixedHeight(1)
+        side.addWidget(divider)
+        self.sidebar_actions = QHBoxLayout()
+        self.sidebar_actions.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.sidebar_actions.setSpacing(6)
+        self.sidebar_toggle = QToolButton()
+        self.sidebar_toggle.setObjectName("sidebarToggle")
+        self.sidebar_toggle.clicked.connect(lambda: self.set_sidebar_collapsed(not self.sidebar_collapsed))
+        self.theme_button = QToolButton()
+        self.theme_button.setObjectName("themeToggle")
+        self.theme_button.setCheckable(True)
+        self.theme_button.clicked.connect(self.toggle_theme)
+        for button in (self.sidebar_toggle, self.theme_button):
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setFixedSize(40, 36)
+            button.setIconSize(QSize(20, 20))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.sidebar_actions.addWidget(button)
+        side.addLayout(self.sidebar_actions)
+        self.set_sidebar_collapsed(False, save=False)
+        layout.addWidget(self.sidebar)
+        from welcome_page import WelcomePage
+
+        self.welcome_page = WelcomePage(resource_path("assets/desktop-welcome-duck.png"))
+        self.content_stack = QStackedWidget()
+        self.content_stack.addWidget(self.welcome_page)
+        self.content_stack.addWidget(self.ai_assistants_page)
+        self.content_stack.addWidget(self.settings_page)
+        layout.addWidget(self.content_stack, 1)
+
+        self.nav.currentItemChanged.connect(self.change_section)
+        tabs.currentChanged.connect(self.select_assistant_section)
+        self.nav.setCurrentItem(self.nav_items["home"])
+
+    def change_section(self, item, _previous) -> None:
+        if item is None:
+            return
+        section = item.data(Qt.ItemDataRole.UserRole)
+        if section == "home":
+            self.content_stack.setCurrentWidget(self.welcome_page)
+            return
+        if section == "settings":
+            self.content_stack.setCurrentWidget(self.settings_page)
+            return
+        self.content_stack.setCurrentWidget(self.ai_assistants_page)
+        self.ai_assistants_page.tabs.setCurrentIndex(self.assistant_sections[section])
+
+    def select_assistant_section(self, index: int) -> None:
+        if index >= 0 and self.content_stack.currentWidget() is self.ai_assistants_page:
+            section = self.ai_assistants_page.tabs.tabBar().tabData(index)
+            self.nav.setCurrentItem(self.nav_items[section])
+
+    def set_sidebar_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
+        self.sidebar_collapsed = collapsed
+        self.sidebar.setFixedWidth(76 if collapsed else 234)
+        direction = QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
+        self.brand_header.setDirection(direction)
+        self.brand_title.setVisible(not collapsed)
+        self.brand_header.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.brand_header.setAlignment(self.brand_icon, Qt.AlignmentFlag.AlignCenter)
+        self.brand_header.setAlignment(self.version_button, Qt.AlignmentFlag.AlignCenter)
+        for index in range(self.nav.count()):
+            item = self.nav.item(index)
+            item.setText("" if collapsed else item.toolTip())
+        self.sidebar_actions.setDirection(direction)
+        self.update_sidebar_controls()
+        if save:
+            self.save_window_layout()
+
+    def set_version_status(self, status: str, latest: str) -> None:
+        label = {
+            "pending": "正在检查 GitHub 更新",
+            "current": "当前已是最新版本",
+            "available": f"可更新到 v{latest}",
+            "unknown": "暂未确认更新状态",
+        }[status]
+        button = self.version_button
+        button.setProperty("updateStatus", status)
+        button.setToolTip(label + " · 安装与更新")
+        button.setAccessibleName(f"v{APP_VERSION}，{label}，安装与更新")
+        button.style().unpolish(button)
+        button.style().polish(button)
+        button.update()
+
+    def update_sidebar_controls(self) -> None:
+        from desktop_theme import navigation_icon
+
+        label = "展开侧边栏" if self.sidebar_collapsed else "折叠侧边栏"
+        icon = "expand" if self.sidebar_collapsed else "collapse"
+        self.sidebar_toggle.setIcon(navigation_icon(icon, self.dark_theme))
+        self.sidebar_toggle.setToolTip(label)
+        self.sidebar_toggle.setAccessibleName(label)
+
+        theme_label = "切换浅色主题" if self.dark_theme else "切换深色主题"
+        self.theme_button.setIcon(navigation_icon("sun" if self.dark_theme else "moon", self.dark_theme))
+        self.theme_button.setToolTip(theme_label)
+        self.theme_button.setAccessibleName(theme_label)
+        self.theme_button.setChecked(self.dark_theme)
+
+    def toggle_theme(self) -> None:
+        self.dark_theme = not self.dark_theme
+        self.apply_theme()
+        self.save_window_layout()
+
+    def apply_theme(self) -> None:
+        from desktop_theme import apply_desktop_theme, navigation_icon
+
+        apply_desktop_theme(self, self.dark_theme)
+        self.welcome_page.set_dark(self.dark_theme)
+        for index in range(self.nav.count()):
+            item = self.nav.item(index)
+            item.setIcon(navigation_icon(item.data(Qt.ItemDataRole.UserRole), self.dark_theme))
+        self.update_sidebar_controls()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        from desktop_theme import apply_desktop_caption
+
+        apply_desktop_caption(self, self.dark_theme)
+
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip(WINDOW_TITLE)
+        menu = QMenu(self)
+        menu.addAction("打开工具箱", self.restore_window)
+        menu.addAction("退出工具箱", self.quit_from_tray)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.restore_window()
+
+    def install_update(self, artifact) -> None:
+        self.pending_update = artifact
+        self.quitting = True
+        self.close()
+
+    def restore_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_from_tray(self) -> None:
+        self.quitting = True
+        self.close()
+
+    def restore_window_layout(self):
+        import base64
+        value = load_json(APP_DIR / "window-layout.json", {})
+        if not isinstance(value, dict):
+            return
+        theme = value.get("theme")
+        if theme in ("浅色", "深色"):
+            self.dark_theme = theme == "深色"
+        self.set_sidebar_collapsed(value.get("sidebar_collapsed") is True, save=False)
+        try:
+            geometry = value.get("geometry", "")
+            if geometry:
+                self.restoreGeometry(base64.b64decode(geometry, validate=True))
+        except (ValueError, TypeError):
+            pass
+
+    def save_window_layout(self):
+        import base64
+        if self.isMinimized(): return
+        save_json(APP_DIR / "window-layout.json", {
+            "geometry": base64.b64encode(bytes(self.saveGeometry())).decode("ascii"),
+            "sidebar_collapsed": self.sidebar_collapsed,
+            "theme": "深色" if self.dark_theme else "浅色",
+        })
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "window_layout_timer"): self.window_layout_timer.start()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "window_layout_timer"): self.window_layout_timer.start()
+
+    def closeEvent(self, event: Any) -> None:
+        self.save_window_layout()
+        if not self.quitting and self.ai_assistants_page.wants_background and QSystemTrayIcon.isSystemTrayAvailable():
+            self.hide()
+            self.tray.showMessage(APP_NAME, "已在托盘后台运行，右键托盘图标可退出。")
+            event.ignore()
+            return
+        self.ai_assistants_page.stop()
+        self.update_controller.stop()
+        workers = (self.ai_assistants_page.worker, *self.update_controller.workers())
+        if any(worker and worker.isRunning() for worker in workers):
+            self.quitting = True
+            # A thread may finish between isRunning() and connecting finished.
+            # Recheck on the event loop so that race cannot leave a hidden app alive.
+            QTimer.singleShot(50, self.close)
+            event.ignore(); return
+        self.tray.hide()
+        event.accept()
+        if self.quitting:
+            # Closing an already-hidden window does not emit lastWindowClosed.
+            QTimer.singleShot(0, QApplication.instance().quit)
+
+
+def main() -> None:
+    from desktop_settings import startup_minimized
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(WINDOW_TITLE)
+    window = MainWindow()
+    if "--startup" not in sys.argv or not window.tray.isVisible() or not startup_minimized(APP_DIR):
+        window.show()
+    QTimer.singleShot(250, window.update_controller.check_status)
+    exit_code = app.exec()
+    if window.pending_update:
+        try:
+            launch_installer(window.pending_update)
+        except (ValueError, OSError):
+            QMessageBox.warning(None, "安装未启动", "安装包读取或启动失败。请重新打开工具箱，点击左上角版本号再试。")
+            exit_code = 1
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    if "--self-test-desktop" in sys.argv:
+        from settings_self_test import run_desktop_test
+        sys.exit(run_desktop_test(sys.modules[__name__]))
+    if "--self-test-ai-assistants" in sys.argv:
+        from ai_assistants_self_test import run_ai_assistants_test
+        sys.exit(run_ai_assistants_test(sys.modules[__name__]))
+    if "--self-test-update" in sys.argv:
+        from update_self_test import run_update_test
+        sys.exit(run_update_test(sys.modules[__name__]))
+    main()
