@@ -255,7 +255,9 @@ class UpdaterTest(unittest.TestCase):
             return GitHubUpdater(version, token, self.url)
 
         update_root = self.root / "ui"
-        TokenStore(update_root / "credentials.json").save("private-token-fixture", True)
+        old_credentials = update_root / "credentials.json"
+        TokenStore(old_credentials).save("private-token-fixture", True)
+        original_credentials = old_credentials.read_bytes()
         window = QWidget()
         window.show()
         controller = DesktopUpdateController("1.1.1", update_root, window)
@@ -273,7 +275,8 @@ class UpdaterTest(unittest.TestCase):
                 controller.message.button(QMessageBox.StandardButton.Yes).click()
                 self.assertEqual(len(requested), 1)
                 verify_installer(requested[0])
-                self.assertTrue(all(auth == "Bearer private-token-fixture" for _, auth in self.server.seen))
+                self.assertTrue(self.server.seen and all(not auth for _, auth in self.server.seen))
+                self.assertEqual(old_credentials.read_bytes(), original_credentials)
         finally:
             controller.stop()
             if controller.worker:

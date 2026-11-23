@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QProgressDialog, QPushButton, QVBoxLayout,
 )
 
-from updater import GitHubUpdater, TokenStore, UpdateCancelled, UpdateError, find_local_installer, local_installer
+from updater import GitHubUpdater, UpdateCancelled, UpdateError, find_local_installer, local_installer
 
 
 class InstallCenter(QDialog):
@@ -64,10 +64,9 @@ class UpdateWorker(QThread):
     release_found = Signal(str)
     progress = Signal(int, int)
 
-    def __init__(self, version, token, directory, parent=None, *, local_path=None, check_only=False):
+    def __init__(self, version, directory, parent=None, *, local_path=None, check_only=False):
         super().__init__(parent)
         self.version = version
-        self.token = token
         self.directory = directory
         self.local_path = local_path
         self.check_only = check_only
@@ -83,7 +82,7 @@ class UpdateWorker(QThread):
             if self.local_path is not None:
                 self.result = local_installer(self.local_path, self.version)
                 return
-            client = GitHubUpdater(self.version, self.token)
+            client = GitHubUpdater(self.version, "")
             release = client.check()
             self.checked = True
             self.available_version = release.version if release else ""
@@ -98,7 +97,6 @@ class UpdateWorker(QThread):
             self.error = ("读取本地安装包失败，请检查文件后重试。" if self.local_path is not None
                           else "更新失败，请检查网络和磁盘空间后重试。")
         finally:
-            self.token = ""
             if client:
                 client.close()
 
@@ -111,7 +109,6 @@ class DesktopUpdateController(QObject):
         super().__init__(parent)
         self.version = version
         self.directory = Path(directory)
-        self.store = None
         self.worker = None
         self.status_worker = None
         self.progress = None
@@ -126,7 +123,7 @@ class DesktopUpdateController(QObject):
     def check_status(self):
         if self.worker or self.status_worker or self.stopping:
             return
-        worker = UpdateWorker(self.version, "", None, self, check_only=True)
+        worker = UpdateWorker(self.version, None, self, check_only=True)
         self.status_worker = worker
         worker.finished.connect(self.status_finished)
         worker.start()
@@ -175,8 +172,7 @@ class DesktopUpdateController(QObject):
             return
         if self.center:
             self.center.reject()
-        self.store = None
-        worker = UpdateWorker(self.version, "", None, self, local_path=path)
+        worker = UpdateWorker(self.version, None, self, local_path=path)
         self.start_worker(worker, "正在校验本地安装包…")
 
     @Slot()
@@ -187,8 +183,7 @@ class DesktopUpdateController(QObject):
             self.center.reject()
         if self.status_worker:
             self.status_worker.cancel.set()
-        self.store = TokenStore(self.directory / "credentials.json")
-        worker = UpdateWorker(self.version, self.store.token, self.directory / "downloads", self)
+        worker = UpdateWorker(self.version, self.directory / "downloads", self)
         self.start_worker(worker, "正在检查 GitHub 正式发布…")
 
     def start_worker(self, worker, label):
@@ -233,9 +228,8 @@ class DesktopUpdateController(QObject):
         if worker.local_path is None:
             self.publish_status(worker)
         if worker.error:
-            detail = f"{self.store.error}\n{worker.error}" if self.store and self.store.error else worker.error
             title = "本地安装包校验失败" if worker.local_path is not None else "更新失败"
-            self.show_message(QMessageBox.Icon.Warning, title, detail)
+            self.show_message(QMessageBox.Icon.Warning, title, worker.error)
         elif worker.local_path is not None:
             self.show_message(QMessageBox.Icon.Information, "本地安装包已准备好",
                               f"已核对 v{worker.result.version} 安装包的完整性。现在退出工具箱并重新安装？",
