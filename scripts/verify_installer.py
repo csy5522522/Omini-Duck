@@ -105,7 +105,17 @@ def main():
             report["binary_integrity"] = True
             report["standalone_desktop_install"] = not (target / "_internal/web").exists()
             assert report["standalone_desktop_install"]
-            report["start_menu_shortcut"] = (shortcut_root / "Omini工具箱.lnk").is_file()
+            start_shortcut = shortcut_root / "Omini工具箱.lnk"
+            report["start_menu_shortcut"] = start_shortcut.is_file()
+            icon_path = target / "_internal/assets/omini_icon.ico"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_key) as key:
+                display_icon = winreg.QueryValueEx(key, "DisplayIcon")[0]
+            report["installed_windows_icon"] = (
+                icon_path.read_bytes() == (root / "assets/omini_icon.ico").read_bytes()
+                and Path(display_icon.removesuffix(",0").strip('"')) == icon_path
+                and str(icon_path).encode("utf-16le") in start_shortcut.read_bytes()
+            )
+            assert report["installed_windows_icon"]
             user_file = target / "my-personal-file.txt"
             user_file.write_text("keep-extra-files", encoding="utf-8")
             run([str(app), "--self-test-update"], environment)
@@ -116,7 +126,7 @@ def main():
             desktop_report = json.loads((temp_root / "app-check.json").read_text(encoding="utf-8"))
             assert all(desktop_report.get(key) for key in (
                 "ok", "single_ai_window", "ai_sidebar_navigation", "version_update_button",
-                "theme_toggle_persistence", "legacy_local_data_preserved", "welcome_page",
+                "theme_toggle_persistence", "legacy_local_data_preserved", "welcome_page", "tray_launch_presets",
             )), desktop_report
             report["installed_desktop_smoke"] = True
             ai_environment = environment.copy()
@@ -128,6 +138,10 @@ def main():
             assert ai_report.get("ok") and ai_report.get("quota_columns_and_batch_query") and ai_report.get("live_balanced_scheduling")
             assert ai_report.get("unified_run_log") and ai_report.get("codex_launch_environments")
             report["unified_ai_run_log"] = True
+            assert ai_report.get("rolling_run_log_and_tail_follow")
+            report["rolling_ai_run_log"] = True
+            assert ai_report.get("named_presets_and_auto_detection")
+            report["installed_named_presets_and_auto_detection"] = True
             assert all(ai_report.get(key) for key in ("offline_members_after_restart", "persistent_quotas_and_history",
                                                       "resume_running_service", "manual_stop_preserved"))
             report["installed_ai_quota_scheduling_smoke"] = True

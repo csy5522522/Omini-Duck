@@ -160,6 +160,33 @@ class DesktopShellTests(unittest.TestCase):
         restored.set_sidebar_collapsed(False)
         self.assertEqual(restored.sidebar.width(), expanded_width)
 
+    def test_tray_dispatches_saved_presets_and_opens_run_logs(self):
+        window = self.create_window()
+        page = window.ai_assistants_page
+        self.assertFalse(window.tray_recent_action.isEnabled())
+        self.assertFalse(window.tray_favorites_menu.actions()[0].isEnabled())
+        favorite = ("codex/api/fixture-route", "Codex · 工作 & 测试")
+        recent = ("assistant/claude_desktop", "Claude 桌面端")
+        with patch.object(page, "tray_launch_options", return_value=(favorite,)), \
+                patch.object(page, "tray_last_launch_option", return_value=recent), \
+                patch.object(page, "launch_from_tray", side_effect=[True, True, False]) as launch, \
+                patch.object(window, "restore_window") as restore:
+            window.tray.contextMenu().aboutToShow.emit()
+            item = window.tray_favorites_menu.actions()[0]
+            self.assertIn("&&", item.text())
+            self.assertTrue(window.tray_recent_action.isEnabled())
+            item.trigger()
+            launch.assert_called_with(favorite[0])
+            window.tray_recent_action.trigger()
+            launch.assert_called_with(recent[0])
+            restore.assert_not_called()
+            window.tray_recent_action.trigger()
+            self.assertIs(window.nav.currentItem(), window.nav_items["claude_desktop"])
+            restore.assert_called_once_with()
+            window.tray_log_action.trigger()
+            self.assertIs(window.nav.currentItem(), window.nav_items["history"])
+            self.assertEqual(restore.call_count, 2)
+
     def test_fresh_theme_defaults_to_dark_and_legacy_light_is_kept(self):
         fresh = self.create_window()
         self.assertTrue(fresh.dark_theme)

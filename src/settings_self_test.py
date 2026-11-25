@@ -57,6 +57,20 @@ def run_desktop_test(app_module):
                     assert app_module.APP_VERSION in window.version_button.text()
                     assert window.update_controller is not None
                     report["version_update_button"] = True
+                    favorite = ("codex/api/fixture", "Codex · 收藏样本")
+                    recent = ("assistant/claude_desktop", "Claude 桌面端")
+                    with patch.object(page, "tray_launch_options", return_value=(favorite,)), \
+                            patch.object(page, "tray_last_launch_option", return_value=recent), \
+                            patch.object(page, "launch_from_tray", return_value=True) as launch:
+                        window.tray.contextMenu().aboutToShow.emit()
+                        window.tray_favorites_menu.actions()[0].trigger()
+                        assert launch.call_args.args == (favorite[0],)
+                        window.tray_recent_action.trigger()
+                        assert launch.call_args.args == (recent[0],)
+                        window.tray_log_action.trigger()
+                        assert window.nav.currentItem() is window.nav_items["history"]
+                        window.nav.setCurrentItem(window.nav_items["home"])
+                    report["tray_launch_presets"] = True
                     assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
                     assert window.nav.isVisible() and window.nav.count() == 7
                     assert not page.tabs.tabBar().isVisible()

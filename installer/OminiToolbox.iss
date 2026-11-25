@@ -5,6 +5,7 @@
 #ifndef ReleaseDir
   #define ReleaseDir "..\artifacts\releases\" + AppVersion + "\Omini工具箱"
 #endif
+#define InstalledIcon "{app}\_internal\assets\omini_icon.ico"
 
 [Setup]
 AppId={code:GetApplicationId}
@@ -23,7 +24,7 @@ MinVersion=10.0
 OutputDir=..\artifacts\installers\{#AppVersion}
 OutputBaseFilename=Omini工具箱-{#AppVersion}-Setup
 SetupIconFile=..\assets\omini_icon.ico
-UninstallDisplayIcon={app}\Omini工具箱.exe
+UninstallDisplayIcon={#InstalledIcon}
 UninstallDisplayName=Omini工具箱
 WizardStyle=modern
 ShowLanguageDialog=no
@@ -89,10 +90,10 @@ Type: filesandordirs; Name: "{app}\_internal\PySide6\qml"
 Type: filesandordirs; Name: "{app}\_internal\PySide6\plugins\qmltooling"
 
 [Icons]
-Name: "{group}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"
+Name: "{group}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"
 Name: "{group}\使用说明"; Filename: "{app}\安装版使用说明.txt"
-Name: "{group}\卸载 Omini工具箱"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\卸载 Omini工具箱"; Filename: "{uninstallexe}"; IconFilename: "{#InstalledIcon}"
+Name: "{autodesktop}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Omini工具箱.exe"; Description: "运行 Omini工具箱"; Flags: nowait postinstall skipifsilent

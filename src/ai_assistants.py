@@ -60,6 +60,8 @@ _DESKTOP_APP_IDS = {
     "claude_desktop": ("Claude_pzs8sxrjxfjjc!Claude", "electron.app.Claude"),
     "deepseek": ("com.deepseek.dsh",),
 }
+_STORE_DESKTOP_PACKAGES = {"codex": "OpenAI.Codex", "claude_desktop": "Claude"}
+_ANTIGRAVITY_EXECUTABLES = ("Antigravity.exe", "Antigravity IDE.exe")
 _DESKTOP_ONLY_ASSISTANTS = {"antigravity", "claude_desktop", "deepseek"}
 PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 SCHEDULING = {
@@ -209,21 +211,140 @@ def is_shell_program(name: str, program: str) -> bool:
     )
 
 
-def _registered_desktop_program(name: str) -> str:
+def _store_desktop_application(name: str) -> tuple[str, str]:
+    package_name = _STORE_DESKTOP_PACKAGES.get(name)
+    if not package_name:
+        return "", ""
+    app_id = _DESKTOP_APP_IDS[name][0]
+    family, entry_id = app_id.split("!", 1)
+    lines = _windows_query(
+        f"$package = Get-AppxPackage -Name '{package_name}' | "
+        f"Where-Object PackageFamilyName -EQ '{family}' | "
+        "Sort-Object Version -Descending | Select-Object -First 1; "
+        "if ($package) { "
+        "$manifest = Get-AppxPackageManifest -Package $package; "
+        "$app = $manifest.Package.Applications.Application | "
+        f"Where-Object Id -EQ '{entry_id}' | Select-Object -First 1; "
+        "if ($app) { "
+        "$package.PackageFamilyName + '!' + $app.Id; "
+        "if ($package.InstallLocation -and $app.Executable) { "
+        "Join-Path -Path $package.InstallLocation -ChildPath $app.Executable } } }"
+    )
+    if not lines or lines[0].strip().casefold() != app_id.casefold():
+        return "", ""
+    return app_id, lines[1].strip() if len(lines) > 1 else ""
+
+
+def _registered_desktop_ids(name: str, store_id: str | None = None) -> set[str]:
     registered = {
         line.strip().casefold()
         for line in _windows_query("Get-StartApps | Select-Object -ExpandProperty AppID")
     }
-    if name == "codex" and _DESKTOP_APP_IDS["codex"][0].casefold() not in registered:
-        families = {
-            line.strip().casefold() for line in _windows_query(
-                "Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -ExpandProperty PackageFamilyName"
-            )
-        }
-        if _CODEX_PACKAGE_FAMILY.casefold() in families:
-            registered.add(_DESKTOP_APP_IDS["codex"][0].casefold())
+    if (store_id is None and name in _STORE_DESKTOP_PACKAGES
+            and _DESKTOP_APP_IDS[name][0].casefold() not in registered):
+        store_id, _ = _store_desktop_application(name)
+    if store_id:
+        registered.add(store_id.casefold())
+    return registered
+
+
+def _registered_desktop_program(name: str, store_id: str | None = None) -> str:
+    if store_id:
+        return _APPS_FOLDER_PREFIX + store_id
+    registered = _registered_desktop_ids(name, store_id)
     return next((_APPS_FOLDER_PREFIX + app_id for app_id in _DESKTOP_APP_IDS[name]
                  if app_id.casefold() in registered), "")
+
+
+def _desktop_executable(name: str, value: str | Path) -> Path | None:
+    if not value:
+        return None
+    try:
+        program = Path(value).expanduser().resolve()
+        aliases = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Microsoft/WindowsApps"
+        if program.suffix.casefold() != ".exe" or program.is_relative_to(aliases):
+            return None
+        if (name == "codex" and program.name.casefold() == "codex.exe"
+                and program.parent.name.casefold() == "resources"):
+            return None
+        return program if program.is_file() else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def valid_desktop_program(name: str, value: str, *, registered: bool = False) -> bool:
+    """Check saved paths; check Windows registration only when requested by a worker."""
+    if name not in DESKTOP_ASSISTANTS or not isinstance(value, str) or not value.strip():
+        return False
+    value = value.strip()
+    if is_shell_program(name, value):
+        return not registered or value[len(_APPS_FOLDER_PREFIX):].casefold() in _registered_desktop_ids(name)
+    return _desktop_executable(name, value) is not None
+
+
+def _is_store_executable(name: str, program: Path) -> bool:
+    if name not in _STORE_DESKTOP_PACKAGES:
+        return False
+    package, publisher = _DESKTOP_APP_IDS[name][0].split("!", 1)[0].casefold().rsplit("_", 1)
+    return any(part.casefold().startswith(package + "_") and part.casefold().endswith("_" + publisher)
+               for part in program.parts)
+
+
+def _path_desktop_executables(name: str):
+    filenames = {"codex": ("Codex.exe",), "claude_desktop": ("Claude.exe",),
+                 "antigravity": _ANTIGRAVITY_EXECUTABLES}[name]
+    for directory in os.get_exec_path():
+        if not Path(directory).is_absolute():
+            continue
+        for filename in filenames:
+            if program := _desktop_executable(name, Path(directory) / filename):
+                resources = program.parent / "resources"
+                if ((resources / "app.asar").is_file()
+                        or name == "antigravity" and (resources / "app/product.json").is_file()):
+                    yield program
+
+
+def _registered_antigravity_paths():
+    paths = _windows_query(
+        "$root = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'; "
+        "$keys = @('HKCU:\\' + $root; 'HKLM:\\' + $root; 'HKLM:\\Software\\WOW6432Node\\' + "
+        "'Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); "
+        "Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | Where-Object { "
+        "$_.Publisher -match '^Google(?: LLC| Inc\\.?)?$' -and "
+        "$_.DisplayName -match '^(?:Google )?Antigravity(?: IDE)?(?: [0-9].*)?$' } | ForEach-Object { "
+        "if ($_.DisplayIcon) { 'icon' + [char]9 + $_.DisplayIcon }; "
+        "if ($_.InstallLocation) { 'location' + [char]9 + $_.InstallLocation } }"
+    )
+    filenames = {filename.casefold() for filename in _ANTIGRAVITY_EXECUTABLES}
+    for line in paths:
+        field, _, value = line.partition("\t")
+        if not value.strip():
+            continue
+        if field == "icon":
+            value = re.sub(r",\s*-?\d+\s*$", "", value)
+        path = Path(os.path.expandvars(value.strip().strip('"')))
+        if not path.is_absolute():
+            continue
+        if field == "icon" and path.name.casefold() in filenames:
+            yield path
+        elif field == "location":
+            yield from (path / filename for filename in _ANTIGRAVITY_EXECUTABLES)
+
+
+def _detect_antigravity(local: Path, program_files: Path) -> str:
+    roots = [local / "Programs", local, program_files]
+    roots.extend(Path(os.environ[key]) for key in ("ProgramW6432", "ProgramFiles(x86)") if os.environ.get(key))
+    for filename in _ANTIGRAVITY_EXECUTABLES:
+        product = Path(filename).stem
+        for root in roots:
+            for directory in (root / product, root / "Google" / product, root / f"Google {product}"):
+                if program := _desktop_executable("antigravity", directory / filename):
+                    return str(program)
+    for candidate in _registered_antigravity_paths():
+        if program := _desktop_executable("antigravity", candidate):
+            return str(program)
+    program = next(_path_desktop_executables("antigravity"), None)
+    return str(program) if program else ""
 
 
 def _legacy_claude_install(directory: Path) -> Path | None:
@@ -241,21 +362,18 @@ def detect_program(name: str, desktop=False) -> str:
     local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
     appdata = Path(os.environ.get("APPDATA", Path.home()))
     program_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
-    candidates = []
     if name == "antigravity":
-        candidates += [local / "Programs/Antigravity/Antigravity.exe",
-                       program_files / "Antigravity/Antigravity.exe"]
-    elif name == "codex" and desktop:
-        candidates += [local / "Programs/Codex/Codex.exe"]
-        for directory in _windows_query(
-            "Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -ExpandProperty InstallLocation"
-        ):
-            if directory.strip():
-                package = Path(directory.strip())
-                candidates.extend(package / suffix for suffix in ("app/Codex.exe", "Codex.exe", "app/ChatGPT.exe"))
+        return _detect_antigravity(local, program_files)
+    codex_desktop = name == "codex" and desktop
+    store_desktop = codex_desktop or name == "claude_desktop"
+    candidates = []
+    if codex_desktop:
+        candidates += [directory / filename
+                       for directory in (local / "Programs/Codex", local / "Codex", program_files / "Codex")
+                       for filename in ("Codex.exe", "ChatGPT.exe", "app/Codex.exe", "app/ChatGPT.exe")]
     elif name == "claude_desktop":
         legacy = local / "AnthropicClaude"
-        candidates += [local / "Programs/Claude/Claude.exe", legacy / "Claude.exe",
+        candidates += [local / "Programs/Claude/Claude.exe", local / "Claude/Claude.exe", legacy / "Claude.exe",
                        program_files / "Claude/Claude.exe"]
         if versioned := _legacy_claude_install(legacy):
             candidates.append(versioned)
@@ -269,8 +387,18 @@ def detect_program(name: str, desktop=False) -> str:
             if found:
                 candidates.append(Path(found))
         candidates += [appdata / f"npm/{command}.cmd", Path.home() / f".local/bin/{command}.exe"]
+    if store_desktop:
+        for candidate in candidates:
+            if executable := _desktop_executable(name, candidate):
+                return str(executable)
+        store_id, store_program = _store_desktop_application(name)
+        if executable := _desktop_executable(name, store_program):
+            return str(executable)
+        if executable := next(_path_desktop_executables(name), None):
+            return str(executable)
+        return _registered_desktop_program(name, store_id)
     executable = next((str(p.resolve()) for p in candidates if p.is_file()), "")
-    if not executable and name in _DESKTOP_APP_IDS and (name != "codex" or desktop):
+    if not executable and name in _DESKTOP_APP_IDS and name != "codex":
         return _registered_desktop_program(name)
     return executable
 
@@ -335,16 +463,20 @@ def resolve_cli_program(name: str, program: Path, args: list[str]) -> tuple[str,
 
 
 def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, terminal=True,
-                     codex_mode=None, codex_api=None) -> int | None:
+                     codex_mode=None, codex_api=None, codex_profile_id=None) -> int | None:
     if codex_mode is not None and name != "codex":
         raise ValueError("请选择 Codex 客户端使用启动环境。")
+    if codex_profile_id is not None and (name != "codex" or codex_mode not in ("official", "api")):
+        raise ValueError("本地配置仅适用于 Codex 官方和 API 环境。")
+    named_official = codex_mode == "official" and codex_profile_id not in (None, "official-default")
+    isolated_codex = codex_mode in ("api", "pool") or pool is not None or named_official
     profile = validate_profile(name, profile)
     selected_program = profile.get("program", "")
     if is_shell_program(name, selected_program):
         if sys.platform != "win32":
             raise ValueError("请在 Windows 上使用开始菜单启动。")
-        if name == "codex" and (codex_mode in ("api", "pool") or pool is not None):
-            raise ValueError("Windows 开始菜单仅支持官方环境。请在程序位置选择可直接启动的 Codex.exe，再使用 API 或账号池环境。")
+        if name == "codex" and isolated_codex:
+            raise ValueError("Windows 开始菜单仅支持官方环境的默认配置。请在程序位置选择可直接启动的 Codex 桌面程序。")
         if pool is not None:
             raise ValueError("请选择 Codex 客户端使用账号池。")
         os.startfile(selected_program)
@@ -352,14 +484,15 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
     program = Path(selected_program).expanduser()
     if not program.is_file():
         raise ValueError("请先检测或选择助手的程序文件。")
-    if (name in ("claude_desktop", "deepseek") or codex_mode is not None) and program.suffix.lower() != ".exe":
+    gui = name in _DESKTOP_ONLY_ASSISTANTS or (name == "codex" and (profile.get("desktop") or codex_mode is not None))
+    if (gui and name in _STORE_DESKTOP_PACKAGES and not _desktop_executable(name, program)
+            or name == "deepseek" and program.suffix.casefold() != ".exe"):
         raise ValueError("请选择桌面客户端的 .exe 文件。")
     cwd = Path(profile.get("cwd", "") or Path.home()).expanduser()
     if not cwd.is_dir():
         raise ValueError("工作目录不存在，请重新选择。")
     environment = proxy_environment(profile)
     args = list(profile.get("args", []))
-    gui = name in _DESKTOP_ONLY_ASSISTANTS or (name == "codex" and profile.get("desktop"))
     if gui and profile["mode"] == "custom":
         proxy = urlsplit(profile["proxy"])
         if proxy.username or proxy.password:
@@ -370,7 +503,11 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
     if codex_mode is not None:
         from codex_environments import codex_child_environment
 
-        environment = codex_child_environment(environment, codex_mode, root, codex_api)
+        if codex_profile_id is None:
+            environment = codex_child_environment(environment, codex_mode, root, codex_api)
+        else:
+            environment = codex_child_environment(environment, codex_mode, root, codex_api,
+                                                  profile_id=codex_profile_id)
     if pool is not None:
         if name != "codex":
             raise ValueError("请选择 Codex 客户端使用账号池。")
@@ -416,13 +553,12 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
     except OSError as error:
         if sys.platform == "win32" and not gui and terminal:
             payload.unlink(missing_ok=True)
-        if codex_mode is not None and sys.platform == "win32" and any(
-            part.casefold().startswith("openai.codex_") and part.casefold().endswith("_2p2nqsd0c76g0")
-            for part in program.parts
-        ):
-            if codex_mode != "official":
-                raise ValueError("这个 Microsoft Store 安装由 Windows 激活，启动时无法传入 API 或账号池环境。") from error
-            if registered := _registered_desktop_program("codex"):
+        if sys.platform == "win32" and gui and _is_store_executable(name, program):
+            if name == "codex" and isolated_codex:
+                raise ValueError("此 Microsoft Store 安装由 Windows 激活。请为独立登录配置、API 或账号池选择可直接启动的 Codex 桌面程序。") from error
+            if name == "claude_desktop" and (profile["mode"] != "inherit" or args):
+                raise ValueError("此 Microsoft Store 安装由 Windows 激活。请选择「继承工具箱启动环境」，并清空附加参数后重试。") from error
+            if registered := _registered_desktop_program(name):
                 os.startfile(registered)
                 return None
         raise

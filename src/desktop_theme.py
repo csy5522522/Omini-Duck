@@ -175,13 +175,13 @@ def apply_desktop_theme(window, dark: bool) -> None:
 
         QFrame#sidebar {{ background: {sidebar_surface}; border-right: 1px solid {side_border}; }}
         QFrame#sidebarDivider {{ background: {side_border}; }}
-        QLabel#sidebarBrand {{ color: {brand}; font-size: 13px; font-weight: 700; }}
+        QLabel#sidebarBrand {{ color: {brand}; font-size: 17px; font-weight: 700; }}
         QToolButton#sidebarToggle, QToolButton#themeToggle {{
             background: transparent; color: {sidebar_text}; border: 1px solid transparent; border-radius: 8px;
         }}
         QToolButton#versionButton {{
-            color: {muted}; background: {soft}; border: 1px solid {border}; border-radius: 8px;
-            padding: 4px 7px; font-size: 11px; font-weight: 700;
+            color: {muted}; background: {soft}; border: 1px solid {border}; border-radius: 7px;
+            padding: 2px 6px; font-size: 10px; font-weight: 700;
         }}
         QToolButton#versionButton[updateStatus="current"] {{
             background: {current_badge[0]}; color: {current_badge[1]}; border-color: {current_badge[2]};

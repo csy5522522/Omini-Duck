@@ -7,6 +7,8 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,8 +16,9 @@ from PySide6.QtCore import QLockFile, QProcess, QProcessEnvironment, QThread, QT
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
-    QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox, QPlainTextEdit,
-    QPushButton, QRadioButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox,
+    QPlainTextEdit,
+    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget, QSizePolicy,
 )
 from ui_layout import FlowLayout
@@ -25,13 +28,16 @@ from ai_assistants import (
     AssistantStore, PoolClient, atomic_json, available_port, detect_program, engine_path, install_engine,
     is_shell_program, launch_assistant,
     pool_config, powershell_environment, proxy_environment, redact, test_connection,
-    member_rule, remember_member_rules, validate_profile, validate_proxy,
+    member_rule, remember_member_rules, valid_desktop_program, validate_profile, validate_proxy,
 )
 from codex_quota import quota_cell
 from codex_environments import (
     CodexEnvironmentStore, discover_codex_models, launch_codex, probe_codex_api, validate_codex_api,
 )
-from assistant_data import AssistantState, OperationHistory, backup_credentials, history_line, local_members, settings_fingerprint
+from assistant_data import (
+    AssistantState, OperationHistory, backup_credentials, history_cutoff, history_line, local_members,
+    settings_fingerprint,
+)
 from api_members import (API_PROTOCOLS, api_member_rows, models_text, parse_models,
                          probe_api_member, validate_api_member, validate_api_members)
 
@@ -95,6 +101,58 @@ class FormSpinBox(QSpinBox):
         _scroll_form(self, event)
 
 
+class RunLogView(QPlainTextEdit):
+    shown = Signal()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.shown.emit()
+
+
+class CodexPresetDialog(QDialog):
+    def __init__(self, parent, *, reuse_native):
+        super().__init__(parent)
+        self.setWindowTitle("添加配置")
+        self.setMinimumWidth(340)
+        form = _settings_form(self)
+        form.setContentsMargins(18, 18, 18, 18)
+        self.kind = QComboBox()
+        self.kind.addItem("API 登录", "api")
+        self.kind.addItem("官方登录", "official")
+        self.name = QLineEdit()
+        self.name.setMaxLength(64)
+        self.name.setPlaceholderText("输入便于识别的名称")
+        self.reuse_login = QCheckBox("沿用 Codex 现有登录")
+        self.reuse_login.hide()
+        self.kind.currentIndexChanged.connect(
+            lambda: self.reuse_login.setVisible(reuse_native and self.kind.currentData() == "official"),
+        )
+        form.addRow("登录方式", self.kind)
+        form.addRow("配置名称", self.name)
+        form.addRow(self.reuse_login)
+        self.notice = QLabel()
+        self.notice.setObjectName("muted")
+        self.notice.setWordWrap(True)
+        self.notice.hide()
+        form.addRow(self.notice)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        accept = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        accept.setText("添加配置")
+        accept.setObjectName("primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept_nonempty)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def accept_nonempty(self):
+        if self.name.text().strip():
+            self.accept()
+        else:
+            self.notice.setText("请填写配置名称。")
+            self.notice.show()
+            self.name.setFocus()
+
+
 def _desktop_profile(name, value):
     if name == "codex" and not value.get("desktop"):
         return {**value, "desktop": True, "program": "", "args": []}
@@ -118,10 +176,11 @@ class AssistantWorker(QThread):
 
 
 class AssistantProfile(QWidget):
-    def __init__(self, name, profile, owner, *, launch_environment=None):
+    def __init__(self, name, profile, owner, *, launch_environment=None, launch_preset=None):
         super().__init__()
         self.name = name
         self.owner = owner
+        self.program_revision = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 6, 12, 16)
         layout.setSpacing(16)
@@ -146,6 +205,7 @@ class AssistantProfile(QWidget):
         launch_form = _settings_form(program_box)
         if launch_environment is not None:
             launch_form.addRow("启动环境", launch_environment)
+            launch_form.addRow("启动配置", launch_preset)
             environment_note = QLabel("切换环境前，请先退出已打开的 Codex。")
             environment_note.setObjectName("muted")
             environment_note.setWordWrap(True)
@@ -182,6 +242,9 @@ class AssistantProfile(QWidget):
         self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
         self.launch_button.setObjectName("primary")
         row.addWidget(self.launch_button)
+        self.favorite_button = _action_button("收藏启动", lambda: owner.toggle_launch_favorite(name))
+        self.favorite_button.setCheckable(True)
+        row.addWidget(self.favorite_button)
         self.copy_button = _action_button("复制 PowerShell 环境", self.copy_environment)
         row.addWidget(self.copy_button)
         launch_form.addRow(row)
@@ -196,8 +259,12 @@ class AssistantProfile(QWidget):
         layout.addWidget(self.restart_note)
         layout.addStretch()
         self.mode.currentIndexChanged.connect(self.update_mode)
+        self.program.textChanged.connect(self.bump_program_revision)
         self.program.textChanged.connect(self.update_mode)
         self.update_mode()
+
+    def bump_program_revision(self):
+        self.program_revision += 1
 
     def update_mode(self):
         shell = is_shell_program(self.name, self.program.text().strip())
@@ -358,6 +425,8 @@ class ApiMemberDialog(QDialog):
 
 
 class AiAssistantsPage(QWidget):
+    tray_options_changed = Signal()
+
     def __init__(self, root: Path, parent=None):
         super().__init__(parent)
         self.store = AssistantStore(root)
@@ -365,6 +434,7 @@ class AiAssistantsPage(QWidget):
         self.state_store = AssistantState(self.root)
         self.codex_store = CodexEnvironmentStore(self.root)
         self.history = OperationHistory(self.root)
+        self._oldest_history_time = None
         self.load_warning = self.store.error or self.state_store.error or self.codex_store.error
         fingerprint = settings_fingerprint(self.store.data)
         self.saved_draft = (self.state_store.data.get("draft", {})
@@ -386,6 +456,11 @@ class AiAssistantsPage(QWidget):
         self._engine_output = b""
         self._engine_skip_line = False
         self._codex_api_revision = 0
+        self._codex_form_selection = {}
+        self._codex_drafts = {"official": {}, "api": {}}
+        self._codex_editor_selection = None
+        self._auto_detection_attempted = set()
+        self._initial_resume_pending = True
         self.quotas = copy.deepcopy(self.state_store.data.get("quotas", {}))
         self.api_checks = copy.deepcopy(self.state_store.data.get("api_checks", {}))
         for snapshot in self.quotas.values():
@@ -394,6 +469,9 @@ class AiAssistantsPage(QWidget):
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(700)
         self.save_timer.timeout.connect(self.save_session)
+        self.history_timer = QTimer(self)
+        self.history_timer.setInterval(60_000)
+        self.history_timer.timeout.connect(lambda: self.maintain_history(prune_disk=True))
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.process.readyReadStandardOutput.connect(self.read_output)
@@ -434,13 +512,18 @@ class AiAssistantsPage(QWidget):
             self.codex_environment.addItem(label, key)
         selected = self.codex_environment.findData(self.codex_store.data["selected"])
         self.codex_environment.setCurrentIndex(max(0, selected))
+        self.codex_launch_preset = FormComboBox()
+        self.codex_launch_preset.setAccessibleName("Codex 启动配置")
+        self.codex_launch_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.codex_launch_preset.setMinimumContentsLength(14)
         self.profiles = {}
         draft = self.saved_draft
         for name, (title, _) in DESKTOP_ASSISTANTS.items():
             value = copy.deepcopy(self.store.data["profiles"][name])
             value.update(draft.get("profiles", {}).get(name, {}))
             profile = AssistantProfile(name, _desktop_profile(name, value), self,
-                                       launch_environment=self.codex_environment if name == "codex" else None)
+                                       launch_environment=self.codex_environment if name == "codex" else None,
+                                       launch_preset=self.codex_launch_preset if name == "codex" else None)
             scroll = _form_scroll(profile)
             self.profiles[name] = profile
             if name == "codex":
@@ -461,8 +544,10 @@ class AiAssistantsPage(QWidget):
         layout.addWidget(self.status)
         self.restore_session()
         self.tabs.currentChanged.connect(self.update_heading)
+        self.tabs.currentChanged.connect(self.detect_visible_desktop_program)
         self.codex_tabs.currentChanged.connect(self.update_heading)
         self.update_heading()
+        self.refresh_named_codex_profiles()
         self.connect_persistence()
         self._restoring = False
         try:
@@ -474,6 +559,8 @@ class AiAssistantsPage(QWidget):
         if self.load_warning:
             self.report(self.load_warning, "storage.warning")
         self.update_controls()
+        self.refresh_launch_presets()
+        self.history_timer.start()
         QTimer.singleShot(500, self.resume_pool)
 
     def update_heading(self):
@@ -481,11 +568,11 @@ class AiAssistantsPage(QWidget):
         section = self.tabs.tabBar().tabData(index)
         self.heading.setText(self.tabs.tabText(index))
         subtitle = {
-            "history": "查看应用操作和账号池引擎日志，或导出完整记录。",
+            "history": "查看应用操作和账号池引擎日志。",
         }.get(section, "设置代理、工作目录和启动参数。")
         if section == "codex":
             subtitle = {
-                self.codex_api_scroll: "选择登录方式，测试 API 线路并设置模型。",
+                self.codex_api_scroll: "管理 Codex 的官方登录和 API 登录配置。",
                 self.pool_scroll: "管理本地账号池和成员 API 线路。",
             }.get(self.codex_tabs.currentWidget(), subtitle)
         self.subtitle.setText(subtitle)
@@ -496,28 +583,44 @@ class AiAssistantsPage(QWidget):
         layout.setContentsMargins(12, 6, 12, 16)
         layout.setSpacing(16)
 
-        official_card = QGroupBox("官方登录")
-        official_form = _settings_form(official_card)
-        self.codex_official_choice = QRadioButton("使用官方登录")
-        self.codex_official_choice.setAutoExclusive(False)
-        self.codex_official_choice.clicked.connect(lambda: self.choose_codex_environment("official"))
+        configs = QGroupBox("登录配置")
+        overview = _settings_form(configs)
+        self.codex_add_button = _action_button("添加配置", self.add_named_codex_profile)
+        self.codex_add_button.setObjectName("primary")
+        actions = FlowLayout()
+        actions.addWidget(self.codex_add_button)
+        overview.addRow(actions)
+        self.codex_profile_flow = FlowLayout()
+        overview.addRow(self.codex_profile_flow)
+        self.codex_empty_label = QLabel("暂无登录配置。添加配置后，可选择官方登录或 API 登录。")
+        self.codex_empty_label.setObjectName("muted")
+        self.codex_empty_label.setWordWrap(True)
+        overview.addRow(self.codex_empty_label)
+        layout.addWidget(configs)
+
+        self.codex_official_editor = QGroupBox("官方登录")
+        official_form = _settings_form(self.codex_official_editor)
         self.codex_official_login_button = _action_button("打开官方登录", self.open_codex_official_login)
-        official_actions = FlowLayout()
-        official_actions.addWidget(self.codex_official_choice)
-        official_actions.addWidget(self.codex_official_login_button)
-        official_form.addRow(official_actions)
-        official_note = QLabel("打开 Codex 桌面版，在客户端完成官方登录。")
+        self.codex_official_name = QLineEdit()
+        self.codex_official_name.setMaxLength(64)
+        official_form.addRow("配置名称", self.codex_official_name)
+        self.codex_official_save_button = _action_button("保存名称", self.save_codex_official_name)
+        self.codex_official_remove_button = _action_button("移除配置", lambda: self.remove_named_codex_profile("official"))
+        official_edit = FlowLayout()
+        for button in (self.codex_official_login_button, self.codex_official_save_button, self.codex_official_remove_button):
+            official_edit.addWidget(button)
+        official_form.addRow(official_edit)
+        official_note = QLabel("在 Codex 桌面版中完成官方登录。")
         official_note.setObjectName("muted")
         official_note.setWordWrap(True)
         official_form.addRow(official_note)
-        layout.addWidget(official_card)
+        layout.addWidget(self.codex_official_editor)
 
-        api_card = QGroupBox("API 登录")
-        form = _settings_form(api_card)
-        self.codex_api_choice = QRadioButton("使用 API 登录")
-        self.codex_api_choice.setAutoExclusive(False)
-        self.codex_api_choice.clicked.connect(lambda: self.choose_codex_environment("api"))
-        form.addRow(self.codex_api_choice)
+        self.codex_api_editor = QGroupBox("API 登录")
+        form = _settings_form(self.codex_api_editor)
+        self.codex_api_name = QLineEdit()
+        self.codex_api_name.setMaxLength(64)
+        form.addRow("配置名称", self.codex_api_name)
         api = self.codex_store.data["api"]
         self.codex_api_url = QLineEdit(api["base_url"])
         self.codex_api_url.setMaxLength(2048)
@@ -537,8 +640,10 @@ class AiAssistantsPage(QWidget):
         self.codex_api_detect_button = _action_button("检测模型", lambda: self.check_codex_api(discover=True))
         self.codex_api_login_button = _action_button("保存 API 配置", self.save_codex_api)
         self.codex_api_login_button.setObjectName("primary")
+        self.codex_api_remove_button = _action_button("移除配置", lambda: self.remove_named_codex_profile("api"))
         api_actions = FlowLayout()
-        for button in (self.codex_api_test_button, self.codex_api_detect_button, self.codex_api_login_button):
+        for button in (self.codex_api_test_button, self.codex_api_detect_button, self.codex_api_login_button,
+                       self.codex_api_remove_button):
             api_actions.addWidget(button)
         form.addRow(api_actions)
 
@@ -563,9 +668,10 @@ class AiAssistantsPage(QWidget):
         api_note.setObjectName("muted")
         api_note.setWordWrap(True)
         form.addRow(api_note)
-        layout.addWidget(api_card)
+        layout.addWidget(self.codex_api_editor)
         layout.addStretch()
-        self.sync_codex_environment_choices()
+        self.codex_official_editor.hide()
+        self.codex_api_editor.hide()
         return _form_scroll(content)
 
     def build_pool(self):
@@ -718,15 +824,17 @@ class AiAssistantsPage(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
         buttons = FlowLayout(spacing=8)
-        export = _action_button("导出全部运行日志 TXT", self.export_history)
+        export = _action_button("导出最近 24 小时 TXT", self.export_history)
         directory = _action_button("打开数据与备份目录", self.open_data_directory)
         buttons.addWidget(export)
         buttons.addWidget(directory)
         layout.addLayout(buttons)
-        self.history_view = QPlainTextEdit(); self.history_view.setReadOnly(True)
+        self.history_view = RunLogView()
+        self.history_view.setReadOnly(True)
         self.history_view.setMaximumBlockCount(1500)
+        self.history_view.shown.connect(self.open_history_view)
         layout.addWidget(self.history_view, 1)
-        note = QLabel("启动时加载最近 1000 条记录。完整日志可导出 TXT，原始记录加密保存在本机。")
+        note = QLabel("仅保留最近 24 小时的运行日志，记录加密保存在本机。导出包含保留期间的全部记录。")
         note.setWordWrap(True)
         note.setObjectName("muted")
         layout.addWidget(note)
@@ -790,7 +898,7 @@ class AiAssistantsPage(QWidget):
             self.affinity.setChecked(pool["session_affinity"])
             self.quotas = copy.deepcopy(self.state_store.data.get("quotas", {}))
             self.set_accounts(local_members(self.root)[0], persist=False)
-            self.load_history()
+            self.load_history(preserve_scroll=True)
             self.status.setText("账号配置、登录成员与 API 线路已同步。运行中的服务配置可通过「保存并应用调度」生效。")
         finally:
             self._restoring = False
@@ -804,7 +912,8 @@ class AiAssistantsPage(QWidget):
             profile.args.textChanged.connect(lambda label=label: self.queue_save(label))
             profile.mode.currentIndexChanged.connect(lambda _value, label=label: self.queue_save(label))
         self.codex_environment.currentIndexChanged.connect(self.save_codex_environment)
-        self.codex_environment.currentIndexChanged.connect(self.sync_codex_environment_choices)
+        self.codex_environment.currentIndexChanged.connect(self.refresh_named_codex_profiles)
+        self.codex_launch_preset.currentIndexChanged.connect(self.select_launch_preset)
         codex = self.profiles["codex"]
         for field in (self.codex_api_url, self.codex_api_key, codex.proxy, codex.no_proxy):
             field.textChanged.connect(self.invalidate_codex_model_list)
@@ -896,9 +1005,13 @@ class AiAssistantsPage(QWidget):
         return saved
 
     def resume_pool(self):
-        if not self.stopping and self.service_wanted and self.resume.isChecked() and not self.is_running:
+        if self.stopping or not self._initial_resume_pending or self.worker is not None:
+            return
+        self._initial_resume_pending = False
+        if self.service_wanted and self.resume.isChecked() and not self.is_running:
             self.report("正在恢复上次运行的账号池。", "service.resume")
             self.start_pool()
+        self.detect_visible_desktop_program()
 
     def open_data_directory(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -918,8 +1031,57 @@ class AiAssistantsPage(QWidget):
         records = self.history.records(limit=limit, include_engine=True)
         return self.redacted_text("\n".join(history_line(record) for record in records))
 
-    def load_history(self):
-        self.history_view.setPlainText(self.history_text())
+    def load_history(self, *, preserve_scroll=False):
+        records = self.history.records(include_engine=True)
+        text = self.redacted_text("\n".join(history_line(record) for record in records))
+        view = self.history_view
+        scrollbar = view.verticalScrollBar()
+        position = scrollbar.value()
+        follow = not preserve_scroll or position == scrollbar.maximum()
+        old_blocks = view.blockCount()
+        view.setPlainText(text)
+        self._oldest_history_time = min(
+            (datetime.fromisoformat(record["time"]).astimezone(timezone.utc) for record in records), default=None,
+        )
+        if follow:
+            self.scroll_history_to_bottom()
+        else:
+            scrollbar.setValue(max(0, position - max(0, old_blocks - view.blockCount())))
+
+    def scroll_history_to_bottom(self):
+        scrollbar = self.history_view.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def open_history_view(self):
+        self.maintain_history()
+        self.scroll_history_to_bottom()
+        QTimer.singleShot(0, self.history_view, self.scroll_history_to_bottom)
+
+    def maintain_history(self, *, prune_disk=False):
+        expired = self._oldest_history_time is not None and self._oldest_history_time < history_cutoff()
+        try:
+            if expired:
+                self.load_history(preserve_scroll=True)
+            elif prune_disk:
+                self.history.prune()
+        except (OSError, ValueError, RuntimeError):
+            if expired:
+                self.history_view.clear()
+                self._oldest_history_time = None
+            self.status.setText("运行日志维护失败，请检查用户数据目录权限。")
+
+    def append_history_line(self, line):
+        view = self.history_view
+        scrollbar = view.verticalScrollBar()
+        previous = scrollbar.value()
+        follow = previous == scrollbar.maximum()
+        old_blocks = view.blockCount()
+        view.appendPlainText(line)
+        if follow:
+            self.scroll_history_to_bottom()
+        else:
+            discarded = max(0, old_blocks + line.count("\n") + 1 - view.blockCount())
+            scrollbar.setValue(max(0, previous - discarded))
 
     @property
     def is_running(self):
@@ -934,6 +1096,8 @@ class AiAssistantsPage(QWidget):
 
     def redacted_text(self, text):
         secrets = [self.codex_store.data["api"]["api_key"], self.codex_api_key.text().strip()]
+        secrets.extend(value.get("api_key", "") for value in self.codex_store.data["api_profiles"].values())
+        secrets.extend(value.get("api_key", "") for value in self._codex_drafts["api"].values())
         for pool in (self.store.data["pool"], self.active_pool or {}):
             secrets.extend((pool.get("api_key"), pool.get("management_key"), pool.get("proxy")))
             for member in pool.get("api_members", {}).values():
@@ -942,18 +1106,24 @@ class AiAssistantsPage(QWidget):
         return redact(str(text), secrets)
 
     def report(self, text, event="action"):
+        self.maintain_history()
         text = self.redacted_text(text)
         if event == "engine":
             text = text[:1000]
         else:
             self.status.setText(text)
         try:
-            line = history_line(self.history.append(text, event))
+            record = self.history.append(text, event)
+            line = history_line(record)
+            stamp = datetime.fromisoformat(record["time"]).astimezone(timezone.utc)
         except (OSError, ValueError, RuntimeError):
             line = text + "（运行日志写入失败，请检查数据目录。）"
+            stamp = datetime.now(timezone.utc)
             if event != "engine":
                 self.status.setText(line)
-        self.history_view.appendPlainText(line)
+        if self._oldest_history_time is None or stamp < self._oldest_history_time:
+            self._oldest_history_time = stamp
+        self.append_history_line(line)
 
     def run_action(self, action, success=None, failure=None, *, quiet=False):
         if self.worker is not None and self.worker.isRunning():
@@ -987,6 +1157,57 @@ class AiAssistantsPage(QWidget):
             self.worker = None
         worker.deleteLater()
         self.update_controls()
+        if self._initial_resume_pending:
+            self.resume_pool()
+        else:
+            self.detect_visible_desktop_program()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self, self.detect_visible_desktop_program)
+
+    def detect_visible_desktop_program(self):
+        if self.isVisible():
+            name = self.tabs.tabBar().tabData(self.tabs.currentIndex())
+            self.maybe_detect_desktop_program(name)
+
+    def maybe_detect_desktop_program(self, name):
+        if (name not in ("codex", "claude_desktop", "antigravity") or name in self._auto_detection_attempted or self.stopping
+                or self._initial_resume_pending or self.worker is not None or (self.is_running and not self.ready)):
+            return
+        profile = self.profiles[name]
+        self._auto_detection_attempted.add(name)
+        revision = profile.program_revision
+        if revision:
+            return
+        program = profile.program.text().strip()
+        shell = is_shell_program(name, program)
+        if not shell and valid_desktop_program(name, program):
+            return
+
+        def detect(worker):
+            if shell and valid_desktop_program(name, program, registered=True):
+                return None
+            if not worker.isInterruptionRequested():
+                return detect_program(name, desktop=True)
+            return None
+
+        def detected(value):
+            if value is None or profile.program_revision != revision:
+                return
+            if not value:
+                profile.status.setText("未检测到桌面程序，请手动选择程序文件。")
+                return
+            # Save only the detected path so a tray launch never commits unrelated form edits.
+            config = copy.deepcopy(self.store.data)
+            stored_profile = _desktop_profile(name, config["profiles"][name])
+            config["profiles"][name] = {**stored_profile, "program": value}
+            self.store.save(config)
+            profile.program.setText(value)
+            profile.status.setText("已自动找到桌面程序，可以启动应用。")
+            self.report(f"已检测到 {DESKTOP_ASSISTANTS[name][0]}。", "profile.detect")
+
+        self.run_action(detect, detected, quiet=True)
 
     def save_profile(self, name):
         try:
@@ -1013,16 +1234,24 @@ class AiAssistantsPage(QWidget):
 
     def open_codex_official_login(self):
         profile = self.profiles["codex"]
-        if profile.program.text().strip():
-            self.launch_profile("codex", environment="official")
+        preset_id = self.codex_store.data["selected_official"]
+        if not preset_id:
+            self.report("请先添加官方登录配置。", "codex.official")
             return
+        if profile.program.text().strip():
+            self.launch_profile("codex", environment="official", preset_id=preset_id)
+            return
+        revision = profile.program_revision
 
         def detected(program):
+            if profile.program_revision != revision:
+                self.report("程序位置已更改，请再次打开官方登录。", "codex.official")
+                return
             if not program:
                 self.report("未检测到 Codex 桌面版。请在「程序启动」检测或选择 Codex 程序。", "codex.official")
                 return
             profile.program.setText(program)
-            self.launch_profile("codex", environment="official")
+            self.launch_profile("codex", environment="official", preset_id=preset_id)
 
         self.run_action(lambda _: detect_program("codex", desktop=True), detected)
 
@@ -1035,12 +1264,157 @@ class AiAssistantsPage(QWidget):
 
     def choose_codex_environment(self, mode):
         self.codex_environment.setCurrentIndex(self.codex_environment.findData(mode))
-        self.sync_codex_environment_choices()
 
-    def sync_codex_environment_choices(self):
+    def refresh_named_codex_profiles(self):
+        selected_by_mode = {
+            mode: self.codex_store.data[f"selected_{mode}"] for mode in ("official", "api")
+        }
+        editor_mode = self.codex_environment.currentData()
+        if not selected_by_mode.get(editor_mode):
+            previous = self._codex_editor_selection[0] if self._codex_editor_selection else None
+            if previous and selected_by_mode.get(previous):
+                editor_mode = previous
+            else:
+                editor_mode = next((mode for mode, preset_id in selected_by_mode.items() if preset_id), None)
+        editor_selection = (editor_mode, selected_by_mode[editor_mode]) if editor_mode else None
+
+        flow = self.codex_profile_flow
+        while flow.count():
+            widget = flow.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        for mode, name_field in (("official", self.codex_official_name), ("api", self.codex_api_name)):
+            presets = self.codex_store.data[f"{mode}_profiles"]
+            selected = selected_by_mode[mode]
+            previous = self._codex_form_selection.get(mode)
+            if mode not in self._codex_form_selection or selected != previous:
+                if previous in presets:
+                    draft = {"name": name_field.text()}
+                    if mode == "api":
+                        draft.update(self.codex_api_values())
+                    self._codex_drafts[mode][previous] = draft
+                value = self._codex_drafts[mode].get(selected, presets.get(selected, {}))
+                self._codex_form_selection[mode] = selected
+                name_field.setText(value.get("name", ""))
+                if mode == "api":
+                    self.codex_api_url.setText(value.get("base_url", ""))
+                    self.codex_api_model.setText(value.get("model", ""))
+                    self.codex_api_key.setText(value.get("api_key", ""))
+            for preset_id, preset in presets.items():
+                name = _CODEX_ENVIRONMENTS[mode] + " · " + self.redacted_text(preset["name"])
+                button = _action_button("", lambda _checked=False, mode=mode, key=preset_id:
+                                        self.select_named_codex_profile(mode, key))
+                label = button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 190)
+                button.setText(label.replace("&", "&&"))
+                button.setMaximumWidth(218)
+                button.setToolTip(f"<qt>{escape(name)}</qt>")
+                button.setAccessibleName(name)
+                button.setCheckable(True)
+                active = (mode, preset_id) == editor_selection
+                button.setChecked(active)
+                if active:
+                    button.setObjectName("primary")
+                flow.addWidget(button)
+        flow.invalidate()
+        self.codex_empty_label.setVisible(editor_selection is None)
+        self.codex_official_editor.setVisible(editor_mode == "official")
+        self.codex_api_editor.setVisible(editor_mode == "api")
+        self.codex_official_remove_button.setEnabled(bool(selected_by_mode["official"]))
+        self.codex_api_remove_button.setEnabled(bool(selected_by_mode["api"]))
+        if self._codex_editor_selection != editor_selection:
+            self._codex_editor_selection = editor_selection
+            self.invalidate_codex_model_list()
+            self.set_codex_api_status("测试线路和检测模型使用「程序启动」中的网络设置。")
+        self.refresh_launch_presets()
+
+    def refresh_launch_presets(self):
         mode = self.codex_environment.currentData()
-        self.codex_official_choice.setChecked(mode == "official")
-        self.codex_api_choice.setChecked(mode == "api")
+        selector = self.codex_launch_preset
+        previous = selector.blockSignals(True)
+        try:
+            selector.clear()
+            if mode == "pool":
+                selector.addItem("本地账号池")
+                selector.setEnabled(False)
+            else:
+                presets = self.codex_store.data[f"{mode}_profiles"]
+                for key, preset in presets.items():
+                    selector.addItem(self.redacted_text(preset["name"]), key)
+                selector.setCurrentIndex(selector.findData(self.codex_store.data[f"selected_{mode}"]))
+                selector.setPlaceholderText("在「API 配置」中添加")
+                selector.setEnabled(bool(presets))
+        finally:
+            selector.blockSignals(previous)
+        self.refresh_favorite_buttons()
+
+    def select_launch_preset(self):
+        if preset_id := self.codex_launch_preset.currentData():
+            self.select_named_codex_profile(self.codex_environment.currentData(), preset_id)
+
+    def select_named_codex_profile(self, mode, preset_id):
+        previous_mode = self.codex_environment.currentData()
+        try:
+            if mode == "official":
+                self.codex_store.select_official_profile(preset_id)
+            else:
+                self.codex_store.select_api_profile(preset_id)
+            self.choose_codex_environment(mode)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("选择配置失败：" + str(error), "codex.preset.select")
+        if self.codex_environment.currentData() == previous_mode:
+            self.refresh_named_codex_profiles()
+
+    def add_named_codex_profile(self):
+        reuse_native = not any(preset["native"] for preset in self.codex_store.data["official_profiles"].values())
+        dialog = CodexPresetDialog(self, reuse_native=reuse_native)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            mode = dialog.kind.currentData()
+            self.create_named_codex_profile(mode, dialog.name.text(), native=mode == "official" and dialog.reuse_login.isChecked())
+
+    def create_named_codex_profile(self, mode, name, *, native=False):
+        try:
+            if mode == "official":
+                preset_id = self.codex_store.add_official_profile(name, native=native)
+            else:
+                preset_id = self.codex_store.add_api_profile(name)
+            self.select_named_codex_profile(mode, preset_id)
+            self.report("启动配置已添加。", "codex.preset.add")
+            self.tray_options_changed.emit()
+            return preset_id
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("添加配置失败：" + str(error), "codex.preset.add")
+            return None
+
+    def save_codex_official_name(self):
+        try:
+            preset_id = self.codex_store.data["selected_official"]
+            self.codex_store.rename_official_profile(preset_id, self.codex_official_name.text())
+            self.codex_official_name.setText(self.codex_store.data["official_profiles"][preset_id]["name"])
+            self.refresh_named_codex_profiles()
+            self.tray_options_changed.emit()
+            self.report("官方配置名称已保存。", "codex.official.save")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("配置名称保存失败：" + str(error), "codex.official.save")
+
+    def remove_named_codex_profile(self, mode):
+        preset_id = self.codex_store.data[f"selected_{mode}"]
+        preset = self.codex_store.data[f"{mode}_profiles"].get(preset_id)
+        if not preset:
+            return
+        name = self.redacted_text(preset["name"])
+        if QMessageBox.question(self, "移除启动配置", f"确定移除工具箱中的「{name}」启动配置？") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if mode == "official":
+                self.codex_store.delete_official_profile(preset_id)
+            else:
+                self.codex_store.delete_api_profile(preset_id)
+            self._codex_drafts[mode].pop(preset_id, None)
+            self.refresh_named_codex_profiles()
+            self.tray_options_changed.emit()
+            self.report("已移除启动配置。", "codex.preset.remove")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.report("移除配置失败：" + str(error), "codex.preset.remove")
 
     def codex_api_values(self):
         return {"base_url": self.codex_api_url.text().strip(),
@@ -1054,7 +1428,7 @@ class AiAssistantsPage(QWidget):
             self.report(message, event)
 
     def update_codex_api_controls(self):
-        available = self.worker is None and not self.stopping
+        available = self.worker is None and not self.stopping and bool(self.codex_store.data["selected_api"])
         self.codex_api_test_button.setEnabled(available)
         self.codex_api_detect_button.setEnabled(available)
         self.codex_api_models.setEnabled(available and self.codex_api_models.count() > 0)
@@ -1102,9 +1476,16 @@ class AiAssistantsPage(QWidget):
             self.set_codex_api_status("已填入所选模型。保存 API 配置后，启动 Codex 即可使用。")
 
     def save_codex_api(self):
+        preset_id = self.codex_store.data["selected_api"]
+        if not preset_id:
+            self.report("请先添加 API 登录配置。", "codex.api.save")
+            return
         try:
             api = validate_codex_api(self.codex_api_values())
-            self.codex_store.save({**self.codex_store.data, "api": api})
+            self.codex_store.update_api_profile(preset_id, self.codex_api_name.text(), api)
+            self._codex_drafts["api"].pop(preset_id, None)
+            self.refresh_named_codex_profiles()
+            self.tray_options_changed.emit()
             self.set_codex_api_status("API 配置已保存。选择 API 登录后，Codex 启动时会应用此配置。", "codex.api.save")
         except (OSError, ValueError, RuntimeError) as error:
             self.set_codex_api_status("API 配置保存失败：" + str(error), "codex.api.save")
@@ -1117,38 +1498,127 @@ class AiAssistantsPage(QWidget):
             except (OSError, ValueError, RuntimeError) as error:
                 self.report("账号池模型保存失败：" + str(error), "codex.pool.model")
 
-    def launch_profile(self, name, *, environment=None):
+    def launch_route(self, name, environment=None, preset_id=None):
+        if name != "codex":
+            return f"assistant/{name}"
+        mode = environment or self.codex_environment.currentData()
+        if mode == "pool":
+            return "codex/pool"
+        key = preset_id or self.codex_store.data[f"selected_{mode}"]
+        return f"codex/{mode}/{key}" if key else ""
+
+    def refresh_favorite_buttons(self):
+        favorites = self.codex_store.data["favorites"]
+        for name, profile in self.profiles.items():
+            route = self.launch_route(name)
+            selected = route in favorites
+            profile.favorite_button.setEnabled(bool(route))
+            profile.favorite_button.setChecked(selected)
+            profile.favorite_button.setText("取消收藏" if selected else "收藏启动")
+
+    def toggle_launch_favorite(self, name):
+        route = self.launch_route(name)
+        enabled = route not in self.codex_store.data["favorites"]
+        try:
+            self.codex_store.set_favorite(route, enabled)
+            self.tray_options_changed.emit()
+            self.report("已收藏启动配置。" if enabled else "已取消收藏。", "profile.favorite")
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report("收藏设置保存失败：" + str(error), "profile.favorite")
+        self.refresh_favorite_buttons()
+
+    def tray_launch_options(self):
+        options = []
+        for route in self.codex_store.data["favorites"]:
+            if target := self.codex_store.resolve_route(route):
+                options.append((route, self.launch_target_title(target)))
+        return tuple(options)
+
+    def tray_last_launch_option(self):
+        route = self.codex_store.data["last_launch"]
+        if target := self.codex_store.resolve_route(route):
+            return route, self.launch_target_title(target)
+        return None
+
+    def launch_target_title(self, target):
+        title = DESKTOP_ASSISTANTS[target["assistant"]][0]
+        mode = target["environment"]
+        if mode:
+            title += " · " + _CODEX_ENVIRONMENTS[mode]
+            if mode != "pool":
+                title += " / " + target["name"]
+        return self.redacted_text(title)
+
+    def launch_from_tray(self, route):
+        if self.stopping:
+            return False
+        if route != self.codex_store.data["last_launch"] and route not in self.codex_store.data["favorites"]:
+            self.report("启动配置已从托盘菜单移除。", "profile.launch")
+            return False
+        target = self.codex_store.resolve_route(route)
+        if target is None:
+            self.report("所选启动配置已移除。", "profile.launch")
+            return False
+        name = target["assistant"]
+        profile = _desktop_profile(name, self.store.data["profiles"][name])
+        if not valid_desktop_program(name, profile["program"]):
+            self._auto_detection_attempted.discard(name)
+            self.maybe_detect_desktop_program(name)
+            self.report("未找到已保存的程序，请在启动页检测并保存程序位置。", "profile.launch")
+            return False
+        return self.start_launch(route, target, profile, saved_only=True)
+
+    def launch_profile(self, name, *, environment=None, preset_id=None):
+        route = self.launch_route(name, environment, preset_id)
+        target = self.codex_store.resolve_route(route)
+        if target is None:
+            self.report("请先在「API 配置」选择或保存启动配置。", "profile.launch")
+            return False
         profile = self.save_profile(name)
-        if profile:
-            try:
-                title = DESKTOP_ASSISTANTS[name][0]
-                if name == "codex":
-                    mode = environment or self.codex_environment.currentData()
-                    api = self.codex_store.data["api"] if mode == "api" else None
-                    pool = None
-                    if api is not None and not api["api_key"]:
+        return self.start_launch(route, target, profile) if profile else False
+
+    def start_launch(self, route, target, profile, *, saved_only=False):
+        name = target["assistant"]
+        title = self.launch_target_title(target)
+        try:
+            if name == "codex":
+                mode, preset_id = target["environment"], target["profile_id"]
+                api = None
+                pool = None
+                if mode == "api":
+                    saved = self.codex_store.data["api_profiles"][preset_id]
+                    api = {key: saved[key] for key in ("base_url", "model", "api_key")}
+                    if not api["api_key"]:
                         raise ValueError("请先在「API 配置」填写并保存 API 配置。")
-                    if mode == "pool":
-                        if not (self.ready and self.is_running and self.active_pool):
-                            raise ValueError("请先在「高级设置」启动本地账号池。")
-                        model = self.codex_pool_model.text().strip()
-                        if not model:
-                            raise ValueError("请先在「高级设置」填写本地账号池的 Model ID。")
+                if mode == "pool":
+                    if not (self.ready and self.is_running and self.active_pool):
+                        raise ValueError("请先在「高级设置」启动本地账号池。")
+                    model = self.codex_store.data["pool_model"] if saved_only else self.codex_pool_model.text().strip()
+                    if not model:
+                        raise ValueError("请先在「高级设置」填写本地账号池的 Model ID。")
+                    if not saved_only:
                         self.save_codex_pool_model()
-                        pool = {"port": self.active_pool["port"], "model": model,
-                                "api_key": self.active_pool["api_key"]}
-                    pid = launch_codex(profile, root=self.root, environment=mode, api=api, pool=pool)
-                    title += " · " + _CODEX_ENVIRONMENTS[mode]
-                else:
-                    pid = launch_assistant(name, profile, root=self.root)
-                if pid is None:
-                    self.profiles[name].status.setText("已向 Windows 开始菜单发送启动请求。")
-                    self.report(f"已请求 Windows 启动 {title}。", "profile.launch")
-                else:
-                    self.profiles[name].status.setText(f"已启动应用（PID {pid}）。")
-                    self.report(f"已启动 {title}（PID {pid}）。", "profile.launch")
-            except (ValueError, OSError, RuntimeError) as error:
-                self.report(str(error))
+                    pool = {"port": self.active_pool["port"], "model": model, "api_key": self.active_pool["api_key"]}
+                pid = launch_codex(profile, root=self.root, environment=mode, api=api, pool=pool, profile_id=preset_id)
+            else:
+                pid = launch_assistant(name, profile, root=self.root)
+        except (ValueError, OSError, RuntimeError) as error:
+            self.profiles[name].status.setText(self.redacted_text(error))
+            self.report(error, "profile.launch")
+            return False
+
+        if pid is None:
+            self.profiles[name].status.setText("已向 Windows 开始菜单发送启动请求。")
+            self.report(f"已请求 Windows 启动 {title}。", "profile.launch")
+        else:
+            self.profiles[name].status.setText(f"已启动应用（PID {pid}）。")
+            self.report(f"已启动 {title}（PID {pid}）。", "profile.launch")
+        try:
+            self.codex_store.set_last_launch(route)
+            self.tray_options_changed.emit()
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report("最近启动记录保存失败：" + str(error), "profile.launch.recent")
+        return True
 
     def pool_value(self):
         pool = copy.deepcopy(self.store.data["pool"])
@@ -1762,6 +2232,7 @@ class AiAssistantsPage(QWidget):
     def stop(self):
         if self.stopping:
             return
+        self.history_timer.stop()
         saved = self.save_session()
         self.report("退出工具箱，已保存操作与运行状态。" if saved else
                     "退出工具箱，部分状态保存失败；请检查操作记录与数据目录。", "app.close")

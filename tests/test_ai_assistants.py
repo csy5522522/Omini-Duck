@@ -393,12 +393,13 @@ class PageTests(unittest.TestCase):
         program = page.root / "fixture-Codex.exe"
         program.write_bytes(b"MZfixture")
         page.profiles["codex"].program.setText(str(program))
+        page.create_named_codex_profile("official", "测试官方账号")
         with patch("ai_assistants_page.launch_codex", return_value=1234) as launcher:
             page.codex_official_login_button.click()
             self.assertEqual(launcher.call_args.kwargs["environment"], "official")
             launcher.reset_mock()
 
-            selector.setCurrentIndex(selector.findData("api"))
+            page.create_named_codex_profile("api", "测试 API 网关")
             page.codex_api_url.setText("https://fixture.example/v1")
             page.codex_api_model.setText("fixture-model")
             page.codex_api_key.setText("fixture-private-api-key")

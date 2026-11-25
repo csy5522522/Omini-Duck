@@ -11,7 +11,10 @@ a = Analysis(
     ['src/app.py'],
     pathex=[str(Path(SPECPATH)), str(Path(SPECPATH) / 'src')],
     binaries=[],
-    datas=[('assets', 'assets')],
+    datas=[
+        ('assets/desktop-welcome-duck.png', 'assets'),
+        ('assets/omini_icon.ico', 'assets'),
+    ],
     hiddenimports=['socks'],
     hookspath=[],
     hooksconfig={},

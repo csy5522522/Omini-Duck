@@ -7,12 +7,13 @@ import socket
 import tempfile
 import time
 import traceback
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from ai_assistants import AssistantStore, PoolClient, atomic_json
 from codex_quota import parse_codex_quota
-from ai_assistants_page import AiAssistantsPage, ApiMemberDialog
-from assistant_data import AssistantState
+from ai_assistants_page import AiAssistantsPage, ApiMemberDialog, CodexPresetDialog
+from assistant_data import AssistantState, encode_protected
 
 from PySide6.QtCore import QByteArray
 from PySide6.QtTest import QTest
@@ -36,11 +37,54 @@ def run_ai_assistants_test(app_module) -> int:
                 store = AssistantStore(root / "ai-assistants")
                 store.data["pool"]["model"] = "fixture-persisted-model"
                 store.save(store.data)
+                log_dir = root / "ai-assistants" / "history"
+                log_dir.mkdir()
+                now = datetime.now().astimezone()
+                expired = now - timedelta(hours=25)
+                expired_line = encode_protected({"time": expired.isoformat(), "event": "fixture",
+                                                 "message": "expired-run-log-fixture"})
+                (log_dir / f"operations-{expired:%Y-%m}.jsonl").write_bytes(expired_line + b"\n")
+                with (log_dir / f"operations-{now:%Y-%m}.jsonl").open("ab") as logs:
+                    for index in range(120):
+                        logs.write(encode_protected({"time": now.isoformat(), "event": "fixture",
+                                                     "message": f"recent-run-log-fixture-{index:03}"}) + b"\n")
                 window = app_module.MainWindow()
                 window.show()
+                window.nav.setCurrentItem(window.nav_items["history"])
+                QTest.qWait(60)
+                page = window.ai_assistants_page
+                view = page.history_view
+                bar = view.verticalScrollBar()
+                assert bar.maximum() > 0 and bar.value() == bar.maximum()
+                assert "recent-run-log-fixture-119" in view.toPlainText()
+                assert "expired-run-log-fixture" not in view.toPlainText()
+                assert all(expired_line not in path.read_bytes() for path in log_dir.glob("operations-*.jsonl"))
+                bar.setValue(0)
+                page.report("fixture-new-while-reading", "fixture")
+                assert bar.value() == 0
+                window.nav.setCurrentItem(window.nav_items["home"])
+                window.nav.setCurrentItem(window.nav_items["history"])
+                QTest.qWait(60)
+                assert bar.value() == bar.maximum()
+                page.report("fixture-new-at-bottom", "fixture")
+                assert bar.value() == bar.maximum()
+                assert not page.codex_store.data["api_profiles"]
+                assert not page.codex_store.data["official_profiles"]
+                programs = {"codex": page.root / "fixture-Codex.exe",
+                            "claude_desktop": page.root / "fixture-Claude.exe",
+                            "antigravity": page.root / "fixture-Antigravity.exe"}
+                for program in programs.values():
+                    program.write_bytes(b"MZfixture")
+                with patch("ai_assistants_page.detect_program", side_effect=lambda name, **_: str(programs[name])):
+                    page.resume_pool()
+                    for name, program in programs.items():
+                        window.nav.setCurrentItem(window.nav_items[name])
+                        deadline = time.monotonic() + 5
+                        while (page.worker or page.profiles[name].program.text() != str(program)) and time.monotonic() < deadline:
+                            QTest.qWait(20)
+                        assert page.worker is None and page.store.data["profiles"][name]["program"] == str(program)
                 window.nav.setCurrentRow(1)
                 qt.processEvents()
-                page = window.ai_assistants_page
                 assert page.isVisible()
                 assert [page.tabs.tabText(index) for index in range(page.tabs.count())] == [
                     "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
@@ -55,6 +99,45 @@ def run_ai_assistants_test(app_module) -> int:
                 selector = page.codex_environment
                 assert [selector.itemData(index) for index in range(selector.count())] == ["official", "api", "pool"]
                 assert selector.currentData() == "official"
+                saved_api = {"base_url": "https://fixture.example/v1", "model": "fixture-route-model",
+                             "api_key": "fixture-route-key"}
+                page.codex_tabs.setCurrentWidget(page.codex_api_scroll)
+                assert page.codex_empty_label.isVisible()
+
+                def add_named_preset(kind, name):
+                    def accept(dialog):
+                        dialog.kind.setCurrentIndex(dialog.kind.findData(kind))
+                        dialog.name.setText(name)
+                        dialog.accept_nonempty()
+                        return dialog.result()
+                    with patch.object(CodexPresetDialog, "exec", accept):
+                        page.codex_add_button.click()
+                    return page.codex_store.data[f"selected_{kind}"]
+
+                api_preset = add_named_preset("api", "API 样本")
+                assert api_preset and page.codex_api_editor.isVisible() and not page.codex_official_editor.isVisible()
+                page.codex_api_url.setText(saved_api["base_url"])
+                page.codex_api_key.setText(saved_api["api_key"])
+                page.codex_api_model.setText(saved_api["model"])
+                page.codex_api_login_button.click()
+                official_preset = add_named_preset("official", "官方样本")
+                assert official_preset and page.codex_official_editor.isVisible() and not page.codex_api_editor.isVisible()
+                api_route = f"codex/api/{api_preset}"
+                official_route = f"codex/official/{official_preset}"
+                for route in (api_route, official_route):
+                    page.codex_store.set_favorite(route, True)
+                page.refresh_named_codex_profiles()
+                with patch("ai_assistants_page.launch_codex", return_value=1234) as launcher:
+                    window.tray.contextMenu().aboutToShow.emit()
+                    actions = window.tray_favorites_menu.actions()
+                    assert len(actions) == 2
+                    actions[0].trigger()
+                    assert launcher.call_args.kwargs["profile_id"] == api_preset
+                    assert launcher.call_args.kwargs["api"] == saved_api
+                    actions[1].trigger()
+                    assert launcher.call_args.kwargs["profile_id"] == official_preset
+                    assert launcher.call_args.kwargs["environment"] == "official"
+                assert page.tray_last_launch_option()[0] == official_route
                 page.profiles["claude_desktop"].proxy.setText("http://127.0.0.1:7899")
                 page.save_profile("claude_desktop")
                 assert page.profiles["codex"].proxy.text() == "http://127.0.0.1:7890"
@@ -176,6 +259,9 @@ def run_ai_assistants_test(app_module) -> int:
                     assert restarted.store.data["pool"]["api_members"]["api-self-test"]["api_key"] == "fixture-self-test-key"
                     assert all("上次" in restarted.table.item(i, 2).text() for i in range(3))
                     assert restarted.store.data["pool"]["model"] == "fixture-persisted-model"
+                    assert restarted.codex_store.data["api_profiles"][api_preset]["model"] == saved_api["model"]
+                    assert official_preset in restarted.codex_store.data["official_profiles"]
+                    assert {route for route, _ in restarted.tray_launch_options()} == {api_route, official_route}
                     assert restarted.strategy.currentData() == "balanced"
                     assert "额度查询完成" in restarted.history_view.toPlainText()
                     assert "fixture gateway diagnostics" in restarted.history_view.toPlainText()
@@ -214,7 +300,9 @@ def run_ai_assistants_test(app_module) -> int:
                           "offline_members_after_restart": True, "persistent_quotas_and_history": True,
                           "resume_running_service": True, "manual_stop_preserved": True}
                 report["unified_run_log"] = True
+                report["rolling_run_log_and_tail_follow"] = True
                 report["codex_launch_environments"] = True
+                report["named_presets_and_auto_detection"] = True
             finally:
                 if window is not None:
                     window.ai_assistants_page.stop()

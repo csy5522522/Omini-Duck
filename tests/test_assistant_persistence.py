@@ -80,7 +80,7 @@ class DurableStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             history = OperationHistory(Path(directory))
             history.append("fixture-action-before-restart", "service.start")
-            path = next(history.root.iterdir())
+            path = next(history.root.glob("operations-*.jsonl"))
             self.assertNotIn(b"fixture-action-before-restart", path.read_bytes())
             with path.open("ab") as stream:
                 stream.write(b'{"partial":')

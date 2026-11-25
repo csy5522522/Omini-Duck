@@ -77,7 +77,9 @@ class MainWindow(QMainWindow):
         self.pending_update = None
         self.quitting = False
         self.setWindowTitle(WINDOW_TITLE)
-        self.setWindowIcon(QIcon(str(resource_path("assets/omini_icon.ico"))))
+        icon = QIcon(str(resource_path("assets/omini_icon.ico")))
+        QApplication.setWindowIcon(icon)
+        self.setWindowIcon(icon)
         self.resize(1200, 860)
         self.setMinimumSize(900, 640)
         self.ai_assistants_page = AiAssistantsPage(assistant_workspace(settings), self)
@@ -107,29 +109,30 @@ class MainWindow(QMainWindow):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         side = QVBoxLayout(self.sidebar)
-        side.setContentsMargins(10, 15, 10, 12)
+        side.setContentsMargins(10, 0, 10, 12)
         side.setSpacing(8)
 
         self.brand_header = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self.brand_header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.brand_header.setSpacing(6)
+        self.brand_header.setContentsMargins(0, 36, 0, 36)
+        self.brand_header.setSpacing(8)
         self.brand_icon = QLabel()
-        self.brand_icon.setFixedSize(24, 24)
+        self.brand_icon.setFixedSize(36, 36)
+        self.brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_size = self.brand_icon.size()
         self.brand_icon.setPixmap(self.windowIcon().pixmap(icon_size, self.devicePixelRatioF()))
-        self.brand_header.addWidget(self.brand_icon)
+        self.brand_header.addWidget(self.brand_icon, alignment=Qt.AlignmentFlag.AlignCenter)
         self.brand_title = QLabel("Omini Ai工具箱")
         self.brand_title.setObjectName("sidebarBrand")
-        self.brand_header.addWidget(self.brand_title)
+        self.brand_header.addWidget(self.brand_title, alignment=Qt.AlignmentFlag.AlignCenter)
         self.version_button = QToolButton()
         self.version_button.setText(f"v{APP_VERSION}")
         self.version_button.setObjectName("versionButton")
         self.version_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.version_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.version_button.clicked.connect(self.update_controller.open_install_center)
-        self.brand_header.addWidget(self.version_button)
+        self.brand_header.addWidget(self.version_button, alignment=Qt.AlignmentFlag.AlignCenter)
         side.addLayout(self.brand_header)
-        side.addSpacing(12)
+        side.setAlignment(self.brand_header, Qt.AlignmentFlag.AlignHCenter)
 
         tabs = self.ai_assistants_page.tabs
         tabs.tabBar().hide()
@@ -211,13 +214,10 @@ class MainWindow(QMainWindow):
 
     def set_sidebar_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
         self.sidebar_collapsed = collapsed
-        self.sidebar.setFixedWidth(76 if collapsed else 234)
+        self.sidebar.setFixedWidth(76 if collapsed else 256)
         direction = QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
         self.brand_header.setDirection(direction)
         self.brand_title.setVisible(not collapsed)
-        self.brand_header.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.brand_header.setAlignment(self.brand_icon, Qt.AlignmentFlag.AlignCenter)
-        self.brand_header.setAlignment(self.version_button, Qt.AlignmentFlag.AlignCenter)
         for index in range(self.nav.count()):
             item = self.nav.item(index)
             item.setText("" if collapsed else item.toolTip())
@@ -282,11 +282,50 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(WINDOW_TITLE)
         menu = QMenu(self)
         menu.addAction("打开工具箱", self.restore_window)
+        menu.addSeparator()
+        self.tray_recent_action = menu.addAction("启动上次使用的配置", self._start_recent_from_tray)
+        self.tray_favorites_menu = menu.addMenu("启动收藏预设")
+        self.tray_log_action = menu.addAction("打开运行日志", self._open_log_from_tray)
+        menu.addSeparator()
         menu.addAction("退出工具箱", self.quit_from_tray)
+        menu.aboutToShow.connect(self._refresh_tray_presets)
+        self._refresh_tray_presets()
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
+
+    def _refresh_tray_presets(self) -> None:
+        page = self.ai_assistants_page
+        last = page.tray_last_launch_option()
+        action = self.tray_recent_action
+        action.setData(last[0] if last else None)
+        action.setText("启动上次使用 · " + last[1].replace("&", "&&") if last else "启动上次使用的配置")
+        action.setEnabled(last is not None)
+        favorites = self.tray_favorites_menu
+        favorites.clear()
+        for target, label in page.tray_launch_options():
+            action = favorites.addAction(label.replace("&", "&&"))
+            action.triggered.connect(lambda checked=False, target=target: self._start_from_tray(target))
+        if not favorites.actions():
+            favorites.addAction("在程序启动页收藏配置").setEnabled(False)
+
+    def _start_recent_from_tray(self) -> None:
+        target = self.tray_recent_action.data()
+        if isinstance(target, str):
+            self._start_from_tray(target)
+
+    def _start_from_tray(self, target: str) -> None:
+        if self.quitting or self.ai_assistants_page.launch_from_tray(target):
+            return
+        section = target.removeprefix("assistant/").partition("/")[0]
+        if section in self.assistant_sections:
+            self.nav.setCurrentItem(self.nav_items[section])
+        self.restore_window()
+
+    def _open_log_from_tray(self) -> None:
+        self.nav.setCurrentItem(self.nav_items["history"])
+        self.restore_window()
 
     def _tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:

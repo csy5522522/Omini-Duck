@@ -22,6 +22,7 @@ class CodexApiUiTests(unittest.TestCase):
         workspace = tempfile.TemporaryDirectory()
         self.addCleanup(workspace.cleanup)
         self.page = AiAssistantsPage(Path(workspace.name))
+        self.api_id = self.page.create_named_codex_profile("api", "测试网关")
         self.page.codex_api_url.setText("https://fixture.example/v1")
         self.page.codex_api_key.setText("fixture-credential")
         self.result = {
@@ -42,25 +43,28 @@ class CodexApiUiTests(unittest.TestCase):
             QTest.qWait(10)
         self.assertIsNone(self.page.worker)
 
-    def test_login_cards_and_program_launch_selector_stay_in_sync(self):
+    def test_combined_chips_and_program_launch_selector_stay_in_sync(self):
         page = self.page
-        self.assertTrue(page.codex_official_choice.isChecked())
-        page.codex_api_choice.click()
+        official_id = page.create_named_codex_profile("official", "测试官方账号")
+        self.assertEqual(page.codex_launch_preset.currentData(), official_id)
+        self.assertFalse(page.codex_official_editor.isHidden())
+        self.assertTrue(page.codex_api_editor.isHidden())
+
+        page.codex_profile_flow.itemAt(1).widget().click()
         self.assertEqual(page.codex_environment.currentData(), "api")
-        self.assertFalse(page.codex_official_choice.isChecked())
-        self.assertTrue(page.codex_api_choice.isChecked())
+        self.assertEqual(page.codex_launch_preset.currentData(), self.api_id)
+        self.assertTrue(page.codex_official_editor.isHidden())
+        self.assertFalse(page.codex_api_editor.isHidden())
 
         page.codex_environment.setCurrentIndex(page.codex_environment.findData("pool"))
-        self.assertFalse(page.codex_official_choice.isChecked())
-        self.assertFalse(page.codex_api_choice.isChecked())
-        page.codex_environment.setCurrentIndex(page.codex_environment.findData("api"))
-        self.assertTrue(page.codex_api_choice.isChecked())
+        self.assertIsNone(page.codex_launch_preset.currentData())
+        self.assertFalse(page.codex_launch_preset.isEnabled())
 
-        page.codex_official_choice.click()
-        page.codex_official_choice.click()
+        page.codex_environment.setCurrentIndex(page.codex_environment.findData("official"))
         self.assertEqual(page.codex_environment.currentData(), "official")
-        self.assertTrue(page.codex_official_choice.isChecked())
-        self.assertFalse(page.codex_api_choice.isChecked())
+        self.assertEqual(page.codex_launch_preset.currentData(), official_id)
+        self.assertFalse(page.codex_official_editor.isHidden())
+        self.assertTrue(page.codex_api_editor.isHidden())
 
     def test_discovery_uses_codex_proxy_and_explicit_fill_preserves_manual_entry(self):
         page = self.page

@@ -6,11 +6,11 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.1-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/tag/v2.0.1)
+[![版本](https://img.shields.io/badge/版本-v2.0.2-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
-[下载安装](https://github.com/csy5522522/Omini-Duck/releases/tag/v2.0.1) · [快速上手](#快速上手) · [从源码运行](#从源码运行)
+[下载安装](https://github.com/csy5522522/Omini-Duck/releases/latest) · [快速上手](#快速上手) · [从源码运行](#从源码运行)
 
 </div>
 
@@ -20,8 +20,8 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 在发布页下载 `Omini-Toolbox-2.0.1-Setup.exe`，运行并完成安装。系统要求为 Windows 10 或 11，x64。
-2. 打开 Omini Duck，在左侧选中助手，再点击「检测程序」查找已安装的应用。也可以手动选择可执行文件。
+1. 在发布页下载 `Omini-Toolbox-2.0.2-Setup.exe`，运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装 v2.0.1 的用户可以直接覆盖升级。
+2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
 工具箱管理 **Codex 桌面版、Antigravity 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
@@ -30,25 +30,30 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 | 页面 | 用途 |
 | --- | --- |
-| 程序启动 | 设置程序路径、代理和工作目录，选择这次启动用官方登录、API 登录或本地账号池。切换前先退出已打开的 Codex。 |
-| API 配置 | 分别提供「官方登录」和「API 登录」卡片。在官方卡片打开 Codex 登录，在 API 卡片编辑和验证直连配置。 |
+| 程序启动 | 设置程序路径、代理和工作目录，选择官方登录、API 登录或本地账号池及所用档案，也可以收藏常用配置。 |
+| API 配置 | 点击「添加配置」，选择 API 登录或官方登录并输入名称。选择已添加的配置，即可编辑对应的登录设置或模型。 |
 | 高级设置 | 填写本地账号池的端口、代理和模型，管理成员、API 线路、额度和调度。启动账号池后再选择相应的启动环境。 |
 
 ### 使用自己的 API
 
-1. 在「API 配置」的 API 登录卡片选择该方式，填写服务商提供的基础地址（通常以 `/v1` 结尾）和 API Key。
+1. 在「API 配置」点击「添加配置」，选择「API 登录」并输入名称。选中该配置后，填写服务商提供的基础地址（通常以 `/v1` 结尾）和 API Key。
 2. 点击「测试线路」查看连接与 HTTP 状态。需要查询模型时点击「检测模型」，从列表中选中 ID 后点击「填入模型」。网关未开放模型列表时，可以手动填写模型 ID。
-3. 点击「保存 API 配置」，回到「程序启动」，确认启动环境为「API 登录」，再启动 Codex。服务商需支持 OpenAI Responses API。
+3. 点击「保存 API 配置」，回到「程序启动」，选择「API 登录」和这次要用的档案，再启动 Codex。服务商需支持 OpenAI Responses API。
 
 测试线路和检测模型沿用 Codex 的启动代理，通过模型列表接口检查连接和查询目录。请求不会调用生成接口。API Key 由 Windows 加密后保存在本机。可参阅 [Codex 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-provider)。
 
-<img src="docs/images/codex-api.png" alt="API 配置页，依次展示官方登录和 API 登录卡片、线路测试与模型列表" width="900">
+### 使用多个官方账号
+
+点击「添加配置」，选择「官方登录」并输入名称。选中该配置后打开官方登录，在 Codex 桌面端完成登录。新增档案默认使用独立的本机 Codex 数据目录，也可以在添加时主动沿用现有登录。切换时请先通过系统托盘或应用菜单完整退出已打开的 Codex。 [Codex 本地状态目录和登录存储](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)
+
+<img src="docs/images/codex-api.png" alt="Codex API 配置页，展示添加配置、命名后的配置按钮、线路测试和模型选择" width="900">
 
 ## 更新与设置
 
 - **左上角版本号**会在启动时检查 GitHub 正式发布。绿色表示已是最新版本，黄色表示有更新，灰色表示正在检查或还未确认。点击版本号可检查并安装更新，也可选择本地安装包。
 - **设置**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
-- **运行日志**集中展示助手操作与账号池服务输出，可导出 TXT。
+- **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
+- **运行日志**打开时定位到最新一条。停在底部时会跟随新日志，向上滚动时可以继续查看当前内容。应用在本机加密保留最近 24 小时的记录，也可将这段时间的日志导出为 TXT。
 
 <img src="docs/images/settings.png" alt="设置页，展示开机自启和登录时最小化到系统托盘" width="900">
 
@@ -72,11 +77,12 @@ py -3.11 -m venv .venv
 .\build.ps1
 .\scripts\build_installer.ps1
 .\.venv\Scripts\python.exe -m unittest discover -v
-.\.venv\Scripts\python.exe scripts/verify_compact_release.py "artifacts/releases/2.0.1/Omini工具箱" --report "artifacts/verification/compact-release.json"
-.\.venv\Scripts\python.exe scripts/verify_installer.py "artifacts/installers/2.0.1/Omini工具箱-2.0.1-Setup.exe" --isolated-registration --report-dir "artifacts/verification/installer"
+$version = .\.venv\Scripts\python.exe app_version.py
+.\.venv\Scripts\python.exe scripts/verify_compact_release.py "artifacts/releases/$version/Omini工具箱" --report "artifacts/verification/compact-release.json"
+.\.venv\Scripts\python.exe scripts/verify_installer.py "artifacts/installers/$version/Omini工具箱-$version-Setup.exe" --isolated-registration --report-dir "artifacts/verification/installer"
 ```
 
-安装包需要 Inno Setup 6.7.3 或更新版本，脚本可用 `-Compiler` 指定 `ISCC.exe`。安装包和 SHA-256 校验文件生成在 `artifacts/installers/2.0.1/`。便携版需要保留 EXE、`_internal` 和 `tools` 的配套结构。Windows 自检支持 `--self-test-desktop`、`--self-test-ai-assistants` 和 `--self-test-update`。
+安装包需要 Inno Setup 6.7.3 或更新版本，脚本可用 `-Compiler` 指定 `ISCC.exe`。安装包和 SHA-256 校验文件生成在 `artifacts/installers/` 下对应版本的目录。便携版需要保留 EXE、`_internal` 和 `tools` 的配套结构。Windows 自检支持 `--self-test-desktop`、`--self-test-ai-assistants` 和 `--self-test-update`。
 
 ## 版本和数据
 

@@ -63,9 +63,11 @@ def main():
             if name == 'desktop':
                 assert all(data.get(key) for key in ('single_ai_window', 'ai_sidebar_navigation', 'version_update_button',
                                                     'theme_toggle_persistence', 'legacy_local_data_preserved',
-                                                    'welcome_page')), data
+                                                    'welcome_page', 'tray_launch_presets')), data
             if name == 'ai-assistants':
                 assert data.get('unified_run_log') and data.get('codex_launch_environments'), data
+                assert data.get('rolling_run_log_and_tail_follow'), data
+                assert data.get('named_presets_and_auto_detection'), data
             checks[name] = True
             print('PASS', name, flush=True)
         report.update(ok=True, checks=checks,
