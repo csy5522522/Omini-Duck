@@ -1758,6 +1758,8 @@ class AiAssistantsPage(QWidget):
             self.maybe_detect_desktop_program(name)
             self.report("未找到已保存的程序，请在启动页检测并保存程序位置。", "profile.launch")
             return False
+        if name == "antigravity":
+            return self._launch_antigravity(route, target, profile)
         return self.start_launch(route, target, profile, saved_only=True)
 
     def launch_profile(self, name, *, environment=None, preset_id=None, with_plugin=False):

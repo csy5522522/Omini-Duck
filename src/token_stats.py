@@ -862,16 +862,18 @@ def scan_codex_usage(
     daily_period: dict[str, dict[str, Any]] = {}
     models_map: dict[str, dict[str, Any]] = {}
     workspaces_map: dict[str, dict[str, Any]] = {}
-    sessions_list: list[dict[str, Any]] = []
+    session_totals: dict[Path | str, dict[str, Any]] = {}
     seen_files: set[Path] = set()
+    seen_events: set[tuple] = set()
+    homes_scanned = []
     total_input = total_cache = total_output = total_reasoning = total_tokens = total_calls = 0
     total_cost_usd = 0.0
     priced_calls = 0
-    period_session_ids: set[str] = set()
 
     for scope, home in homes:
         if scope_filter in ("native", "isolated") and scope != scope_filter:
             continue
+        homes_scanned.append(str(home))
         for folder_name in ("sessions", "archived_sessions"):
             folder = home / folder_name
             if not folder.is_dir():
@@ -886,11 +888,10 @@ def scan_codex_usage(
                 seen_files.add(resolved)
 
                 session_id = jsonl.stem
+                session_key: Path | str = resolved
                 cwd = ""
                 current_model = "unknown"
-                latest_call: tuple[datetime, str, str, int, int] | None = None
-                prev_total_sig: tuple[int, int, int, int] | None = None
-                sess_input = sess_cache = sess_output = sess_reasoning = sess_total = sess_calls = 0
+                prev_total_sig: tuple[int, ...] | None = None
                 ctx_window = 0
 
                 try:
@@ -912,7 +913,7 @@ def scan_codex_usage(
                             if entry_type == "session_meta":
                                 sid = payload.get("id") or payload.get("session_id")
                                 if isinstance(sid, str) and sid:
-                                    session_id = sid
+                                    session_id = session_key = sid
                                 if not cwd and isinstance(payload.get("cwd"), str):
                                     cwd = payload["cwd"]
                             elif entry_type == "turn_context":
@@ -930,8 +931,11 @@ def scan_codex_usage(
                                     _safe_int(total_usage.get("input_tokens")),
                                     _safe_int(total_usage.get("cached_input_tokens")),
                                     _safe_int(total_usage.get("output_tokens")),
+                                    _safe_int(total_usage.get("reasoning_output_tokens")),
                                     _safe_int(total_usage.get("total_tokens")),
                                 )
+                                if not any(total_sig):
+                                    total_sig = None
                                 if prev_total_sig is not None and total_sig == prev_total_sig:
                                     continue
                                 prev_total_sig = total_sig
@@ -949,6 +953,15 @@ def scan_codex_usage(
                                 cw = _safe_int(info.get("model_context_window"))
                                 if cw > 0:
                                     ctx_window = cw
+
+                                # Match copied events only with an explicit session ID, timestamp,
+                                # cumulative counters and per-call usage. A matching filename alone
+                                # cannot distinguish independent calls or identify shorter copies.
+                                if isinstance(session_key, str) and ts is not None and total_sig is not None:
+                                    event_key = (session_key, ts, total_sig, raw_inp, cached, out, reasoning, tot)
+                                    if event_key in seen_events:
+                                        continue
+                                    seen_events.add(event_key)
 
                                 event_ts = ts
                                 if event_ts is None:
@@ -972,14 +985,18 @@ def scan_codex_usage(
                                 if not _date_in_period(date_str, period, current_now):
                                     continue
 
-                                if latest_call is None or event_ts >= latest_call[0]:
-                                    latest_call = (event_ts, current_model, cwd, raw_inp + out, ctx_window)
-                                sess_input += uncached_inp
-                                sess_cache += cached
-                                sess_output += out
-                                sess_reasoning += reasoning
-                                sess_total += tot
-                                sess_calls += 1
+                                session = session_totals.setdefault(session_key, {
+                                    "id": session_id, "input_tokens": 0, "cache_tokens": 0, "output_tokens": 0,
+                                    "reasoning_tokens": 0, "total_tokens": 0, "calls": 0,
+                                })
+                                if "latest" not in session or event_ts >= session["latest"][0]:
+                                    session["latest"] = (event_ts, current_model, cwd, raw_inp + out, ctx_window, scope)
+                                session["input_tokens"] += uncached_inp
+                                session["cache_tokens"] += cached
+                                session["output_tokens"] += out
+                                session["reasoning_tokens"] += reasoning
+                                session["total_tokens"] += tot
+                                session["calls"] += 1
 
                                 cost, priced = estimate_cost_usd(
                                     current_model,
@@ -997,8 +1014,6 @@ def scan_codex_usage(
                                 total_cost_usd += cost
                                 if priced:
                                     priced_calls += 1
-                                period_session_ids.add(session_id)
-
                                 pb = daily_period.setdefault(date_str, {
                                     "date": date_str, "input": 0, "cache": 0, "output": 0,
                                     "reasoning": 0, "total": 0, "calls": 0, "cost_usd": 0.0,
@@ -1031,31 +1046,9 @@ def scan_codex_usage(
                                 wb["calls"] += 1
                                 wb["total"] += tot
                                 wb["cost_usd"] += cost
-                                wb["sessions"].add(session_id)
+                                wb["sessions"].add(session_key)
                 except OSError:
                     continue
-
-                if latest_call is not None:
-                    last_ts, last_model, last_workspace, latest_ctx, last_window = latest_call
-                    effective_window = last_window or default_context_window(last_model)
-                    sessions_list.append({
-                        "id": session_id,
-                        "title": Path(last_workspace).name if last_workspace else session_id[:16],
-                        "model": last_model,
-                        "workspace": last_workspace,
-                        "source": scope,
-                        "last_active": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                        "last_active_ts": last_ts.timestamp(),
-                        "total_tokens": sess_total,
-                        "input_tokens": sess_input,
-                        "cache_tokens": sess_cache,
-                        "output_tokens": sess_output,
-                        "reasoning_tokens": sess_reasoning,
-                        "calls": sess_calls,
-                        "context_tokens": latest_ctx,
-                        "context_limit": effective_window,
-                        "context_percent": round(min(999.0, latest_ctx / max(1, effective_window) * 100.0), 1),
-                    })
 
     for row in models_map.values():
         prompt_sum = row["input"] + row["cache"]
@@ -1073,9 +1066,20 @@ def scan_codex_usage(
         for row in workspaces_map.values()
     ]
     workspaces_rows.sort(key=lambda r: r["total"], reverse=True)
-    sessions_list.sort(key=lambda r: r["last_active_ts"], reverse=True)
-    for item in sessions_list:
-        item.pop("last_active_ts", None)
+    sessions_list = sorted(session_totals.values(), key=lambda row: row["latest"][0], reverse=True)[:100]
+    for session in sessions_list:
+        last_ts, last_model, last_workspace, latest_ctx, last_window, scope = session.pop("latest")
+        effective_window = last_window or default_context_window(last_model)
+        session.update({
+            "title": Path(last_workspace).name if last_workspace else session["id"][:16],
+            "model": last_model,
+            "workspace": last_workspace,
+            "source": scope,
+            "last_active": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "context_tokens": latest_ctx,
+            "context_limit": effective_window,
+            "context_percent": round(min(999.0, latest_ctx / max(1, effective_window) * 100.0), 1),
+        })
 
     prompt_total = total_input + total_cache
     cache_hit_rate = round(total_cache / prompt_total * 100.0, 1) if prompt_total > 0 else 0.0
@@ -1085,7 +1089,7 @@ def scan_codex_usage(
         "period": period,
         "source_filter": scope_filter,
         "generated_at": current_now.strftime("%Y-%m-%d %H:%M:%S"),
-        "homes_scanned": [str(path) for _, path in homes],
+        "homes_scanned": homes_scanned,
         "summary": {
             "total_tokens": total_tokens,
             "input_tokens": total_input,
@@ -1094,7 +1098,7 @@ def scan_codex_usage(
             "reasoning_tokens": total_reasoning,
             "cache_hit_rate": cache_hit_rate,
             "calls": total_calls,
-            "sessions": len(period_session_ids),
+            "sessions": len(session_totals),
             "cost_usd": round(total_cost_usd, 4),
             "priced_calls": priced_calls,
             "active_days": len(daily_period),
@@ -1103,7 +1107,7 @@ def scan_codex_usage(
         "workspaces": workspaces_rows,
         "daily": sorted(daily_period.values(), key=lambda r: r["date"], reverse=True),
         "heatmap": daily_all,
-        "sessions": sessions_list[:100],
+        "sessions": sessions_list,
     }
 
 

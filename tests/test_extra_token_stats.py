@@ -103,6 +103,32 @@ class ExtraTokenStatsTests(unittest.TestCase):
         self.assertEqual(import_extra_usage(mode, self.source, workspace_root=self.root, action="append"), 0)
         self.assertEqual(scan_extra_usage(mode, workspace_root=self.root)["summary"]["calls"], 5)
 
+    def test_damaged_snapshot_requires_confirmed_replacement_and_keeps_original(self):
+        mode = "claude_desktop"
+        self.write_usage("deepseek", [self.call(model="other-client")])
+        import_extra_usage("deepseek", self.source, workspace_root=self.root)
+        folder = self.root / "token-usage"
+        other = (folder / "deepseek.json").read_bytes()
+        damaged = folder / f"{mode}.json"
+        damaged.write_bytes(b"{")
+        self.write_usage(mode, [self.call()])
+        preview = preview_extra_usage(mode, self.source, workspace_root=self.root)
+        self.assertTrue(preview.snapshot_damaged)
+        with self.assertRaisesRegex(ValueError, "确认替换"):
+            import_extra_usage(mode, self.source, workspace_root=self.root, action="append", preview=preview)
+        with self.assertRaisesRegex(ValueError, "确认替换"):
+            import_extra_usage(mode, self.source, workspace_root=self.root)
+        damaged.write_bytes(b"[")
+        with self.assertRaisesRegex(ValueError, "预览后已变更"):
+            import_extra_usage(mode, self.source, workspace_root=self.root, action="replace", preview=preview)
+        self.assertEqual(damaged.read_bytes(), b"[")
+        self.assertFalse((folder / "recovery").exists())
+        preview = preview_extra_usage(mode, self.source, workspace_root=self.root)
+        self.assertEqual(import_extra_usage(mode, self.source, workspace_root=self.root, action="replace", preview=preview), 1)
+        self.assertEqual([path.read_bytes() for path in (folder / "recovery").iterdir()], [b"["])
+        self.assertEqual(scan_extra_usage(mode, workspace_root=self.root)["summary"]["calls"], 1)
+        self.assertEqual((folder / "deepseek.json").read_bytes(), other)
+
     def test_append_conflicts_and_stale_previews_preserve_existing_bytes(self):
         mode = "deepseek"
         self.write_usage(mode, [self.call(call_id="same")])

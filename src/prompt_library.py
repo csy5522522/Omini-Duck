@@ -4,11 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QPointF, QRect, QSignalBlocker, QSize, QTimer, Qt
+from PySide6.QtCore import QLockFile, QPoint, QPointF, QRect, QSignalBlocker, QSize, QTimer, Qt
 from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
+    QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
@@ -147,12 +147,17 @@ class _PromptCardDelegate(QStyledItemDelegate):
         painter.setPen(ink)
         title_metrics = QFontMetrics(title_font)
         title_rect = QRect(rect.left() + 14, rect.top() + 42, rect.width() - 28, title_metrics.height())
-        name = title_metrics.elidedText(index.data(CARD_NAME_ROLE), Qt.TextElideMode.ElideRight, title_rect.width())
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+        name = index.data(CARD_NAME_ROLE)
+        visible_name = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, title_rect.width())
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, visible_name)
+        preview_text = index.data(_CARD_PREVIEW_ROLE)
+        if not preview_text and visible_name != name:
+            # A single-line prompt should still be readable when it exceeds the heading width.
+            preview_text = index.data(Qt.ItemDataRole.DisplayRole)
         preview = rect.adjusted(14, title_rect.bottom() - rect.top() + 8, -14, -14)
         painter.setClipRect(preview)
         painter.setFont(option.font)
-        self._draw_preview(painter, preview, index.data(_CARD_PREVIEW_ROLE))
+        self._draw_preview(painter, preview, preview_text)
         painter.restore()
 
     @staticmethod
@@ -252,6 +257,7 @@ class PromptLibraryPage(QWidget):
         self.prompt_list.setFrameShape(QFrame.Shape.NoFrame)
         self.prompt_list.setMouseTracking(True)
         self.prompt_list.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prompt_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.prompt_list.setStyleSheet("QListWidget { background: transparent; }")
         self.prompt_list.setItemDelegate(_PromptCardDelegate(self.prompt_list))
         library_layout.addWidget(self.prompt_list, 1)
@@ -288,6 +294,7 @@ class PromptLibraryPage(QWidget):
         self.search.returnPressed.connect(self._open_first_match)
         self.prompt_list.itemClicked.connect(self._open_card)
         self.prompt_list.itemActivated.connect(self._open_card)
+        self.prompt_list.customContextMenuRequested.connect(self._show_card_menu)
         self.body.textChanged.connect(self._editor_changed)
         self.add_button.clicked.connect(self.new_prompt)
         self.back_button.clicked.connect(self._return_to_library)
@@ -328,6 +335,27 @@ class PromptLibraryPage(QWidget):
     def _open_card(self, item: QListWidgetItem) -> None:
         if self._pages.currentWidget() is self.library_view:
             self._open_editor(item.data(Qt.ItemDataRole.UserRole))
+
+    def _show_card_menu(self, position: QPoint) -> None:
+        item = self.prompt_list.itemAt(position)
+        if item is None or not self._store.writable:
+            return
+        prompt_id = item.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self.prompt_list)
+        menu.addAction("编辑")
+        rename = menu.addAction("重命名")
+        delete = menu.addAction("删除")
+        action = menu.exec(self.prompt_list.viewport().mapToGlobal(position))
+        menu.deleteLater()
+        if action is None or self._pages.currentWidget() is not self.library_view:
+            return
+        self._open_editor(prompt_id)
+        if self._active_id != prompt_id:
+            return
+        if action is rename and self._rename_prompt():
+            self._show_library()
+        elif action is delete and self._delete_prompt() and self._pages.currentWidget() is self.editor_view:
+            self._show_library()
 
     def new_prompt(self) -> None:
         if self._store.writable and self._pages.currentWidget() is self.library_view:
@@ -415,9 +443,9 @@ class PromptLibraryPage(QWidget):
         self.status.setText("原提示词已在其他窗口更新或删除。你的编辑已另存为冲突副本。" if conflict else "已保存")
         return True
 
-    def _rename_prompt(self) -> None:
+    def _rename_prompt(self) -> bool:
         if not self.flush() or self._baseline is None:
-            return
+            return False
         current_name = _saved_card_name(self._baseline)
         name, accepted = QInputDialog.getText(
             self, "重命名卡片", "名称（留空时使用正文首行）", text=current_name,
@@ -425,16 +453,17 @@ class PromptLibraryPage(QWidget):
         name = name.strip()
         if accepted and name != current_name:
             self._pending_card_name = name
-            self.flush()
+            return self.flush()
+        return True
 
     def _copy_prompt(self) -> None:
         QApplication.clipboard().setText(self._body_text())
         self.status.setText("已复制提示词内容。")
 
-    def _delete_prompt(self) -> None:
+    def _delete_prompt(self) -> bool:
         prompt_id = self._active_id
         if prompt_id is None:
-            return
+            return False
         autosave_pending = self._save_timer.isActive()
         self._save_timer.stop()
         confirmation = QMessageBox(
@@ -450,7 +479,7 @@ class PromptLibraryPage(QWidget):
         if not confirmed:
             if autosave_pending:
                 self._save_timer.start()
-            return
+            return True
         try:
             conflict = False
             if self._baseline is not None:
@@ -459,12 +488,14 @@ class PromptLibraryPage(QWidget):
             self.status.setText("删除失败，请重试。")
             if autosave_pending:
                 self._save_timer.start()
-            return
+            return False
         if conflict:
-            if self.flush():
-                preserved = self._active_id != prompt_id
-                self._open_editor(prompt_id)
-                self.status.setText("已保留其他窗口更新后的提示词。" + ("你的编辑已另存为冲突副本。" if preserved else ""))
-            return
+            if not self.flush():
+                return False
+            preserved = self._active_id != prompt_id
+            self._open_editor(prompt_id)
+            self.status.setText("已保留其他窗口更新后的提示词。" + ("你的编辑已另存为冲突副本。" if preserved else ""))
+            return True
         self._show_library()
         self.status.setText("已删除提示词。")
+        return True

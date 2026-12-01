@@ -33,6 +33,7 @@ class ExtraUsageImportPreview:
     append_count: int
     duplicate_count: int
     append_conflict_count: int
+    snapshot_damaged: bool
     _source_digest: bytes
     _snapshot_digest: bytes
 
@@ -86,7 +87,7 @@ def _parse_call(record: dict) -> dict:
     return call
 
 
-def _read_calls(path: Path, mode: str) -> list[dict]:
+def _read_usage_bytes(path: Path) -> bytes:
     try:
         with Path(path).open("rb") as stream:
             data = stream.read(_MAX_JSON_BYTES + 1)
@@ -94,6 +95,10 @@ def _read_calls(path: Path, mode: str) -> list[dict]:
         raise ValueError("读取用量文件失败，请确认文件仍可访问。") from None
     if len(data) > _MAX_JSON_BYTES:
         raise ValueError("用量 JSON 超过 16 MiB。")
+    return data
+
+
+def _parse_calls(data: bytes, mode: str) -> list[dict]:
     try:
         payload = json.loads(data.decode("utf-8-sig"))
     except (ValueError, RecursionError):
@@ -137,12 +142,19 @@ def _call_key(call: dict) -> tuple:
     )
 
 
-def _prepare_import(mode: str, source_path: Path, snapshot: Path) -> tuple[ExtraUsageImportPreview, list[dict], list[dict], list[dict]]:
+def _prepare_import(mode: str, source_path: Path, snapshot: Path) -> tuple[ExtraUsageImportPreview, list[dict], list[dict], list[dict], bytes | None]:
     _client_label(mode)
-    incoming = _read_calls(source_path, mode)
+    incoming = _parse_calls(_read_usage_bytes(source_path), mode)
     if not incoming:
         raise ValueError("用量 JSON 没有调用记录。请先在 records 填入实际记录。")
-    existing = _read_calls(snapshot, mode) if snapshot.exists() else []
+    existing = []
+    damaged = None
+    snapshot_bytes = _read_usage_bytes(snapshot) if snapshot.exists() else None
+    if snapshot_bytes is not None:
+        try:
+            existing = _parse_calls(snapshot_bytes, mode)
+        except ValueError:
+            damaged = snapshot_bytes
     existing_ids = {call["call_id"]: _call_key(call) for call in existing if "call_id" in call}
     anonymous_counts = Counter(_call_key(call) for call in existing if "call_id" not in call)
     additions = []
@@ -166,16 +178,16 @@ def _prepare_import(mode: str, source_path: Path, snapshot: Path) -> tuple[Extra
             additions.append(call)
     preview = ExtraUsageImportPreview(
         mode, len(incoming), first_date.isoformat(), last_date.isoformat(), len(existing),
-        len(additions), duplicates, conflicts,
+        len(additions), duplicates, conflicts, damaged is not None,
         hashlib.sha256(_snapshot_bytes(mode, incoming)).digest(),
-        hashlib.sha256(_snapshot_bytes(mode, existing)).digest(),
+        hashlib.sha256(snapshot_bytes or b"").digest(),
     )
-    return preview, existing, incoming, additions
+    return preview, existing, incoming, additions, damaged
 
 
 def preview_extra_usage(mode: str, source_path: Path, *, workspace_root: Path) -> ExtraUsageImportPreview:
     """Validate the incoming records and show the effect of appending or replacing."""
-    preview, _, _, _ = _prepare_import(mode, source_path, _snapshot_path(mode, workspace_root))
+    preview, _, _, _, _ = _prepare_import(mode, source_path, _snapshot_path(mode, workspace_root))
     return preview
 
 
@@ -193,9 +205,11 @@ def import_extra_usage(
     if not lock.tryLock(0):
         raise ValueError("此客户端的用量记录正在更新，请稍后重试。")
     try:
-        current, existing, incoming, additions = _prepare_import(mode, source_path, snapshot)
+        current, existing, incoming, additions, damaged = _prepare_import(mode, source_path, snapshot)
         if preview is not None and preview != current:
             raise ValueError("源文件或本机记录在预览后已变更，请重新预览。")
+        if damaged is not None and (action != "replace" or preview is None):
+            raise ValueError("本机用量记录损坏。请预览有效文件并确认替换。")
         if action == "append" and current.append_conflict_count:
             raise ValueError("call_id 与本机记录冲突。请修正后重新导入，或选择替换全部记录。")
         if action == "append" and not additions:
@@ -204,6 +218,9 @@ def import_extra_usage(
         payload = _snapshot_bytes(mode, records)
         if len(payload) > _MAX_JSON_BYTES:
             raise ValueError("导入后的用量总文件超过 16 MiB，现有记录已保留。")
+        if damaged is not None:
+            backup = snapshot.parent / "recovery" / f"{snapshot.name}.{current._snapshot_digest.hex()}.corrupt"
+            atomic_bytes(backup, damaged)
         atomic_bytes(snapshot, payload)
         return len(additions) if action == "append" else len(incoming)
     finally:
@@ -240,7 +257,7 @@ def scan_extra_usage(
         snapshot = _snapshot_path(mode, workspace_root)
         if snapshot.exists():
             path = snapshot
-    calls = _read_calls(path, mode) if path is not None else []
+    calls = _parse_calls(_read_usage_bytes(path), mode) if path is not None else []
     current = (now or datetime.now()).astimezone()
     start = _period_start(period, current)
     totals = _empty_totals()

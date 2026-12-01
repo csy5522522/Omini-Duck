@@ -266,6 +266,64 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
             self.assertEqual(report["models"][0]["model"], "gpt-6.2-sol")
             self.assertEqual(report["workspaces"][0]["workspace"], r"C:\Work\OminiDuck")
 
+    def test_codex_copied_rollouts_merge_overlaps_without_losing_new_calls(self):
+        now = datetime(2026, 11, 30, 12).astimezone()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native, isolated = root / "native", root / "isolated"
+            _write_codex_fixtures(native, now)
+            live = next((native / "sessions").rglob("*.jsonl"))
+            archive = isolated / "archived_sessions" / "rollout-renamed.jsonl"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(live.read_bytes())
+            homes = [("native", native), ("isolated", isolated)]
+
+            exact = scan_codex_usage(codex_homes=homes, now=now)
+            self.assertEqual(exact["summary"]["total_tokens"], 52_000)
+            self.assertEqual(exact["summary"]["calls"], 2)
+            self.assertEqual(len(exact["sessions"]), 1)
+
+            events = [json.loads(line) for line in live.read_text(encoding="utf-8").splitlines()]
+            new_call = {"timestamp": now.isoformat(), "type": "event_msg", "payload": {
+                "type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 51_000, "output_tokens": 2_020, "total_tokens": 53_020},
+                    "last_token_usage": {"input_tokens": 1_000, "output_tokens": 20, "total_tokens": 1_020},
+                    "model_context_window": 400_000,
+                },
+            }}
+            archive.write_text("\n".join(map(json.dumps, [events[0], events[1], events[-1], new_call])), encoding="utf-8")
+
+            report = scan_codex_usage(codex_homes=homes, now=now)
+            self.assertEqual(report["summary"]["total_tokens"], 53_020)
+            self.assertEqual(report["summary"]["calls"], 3)
+            self.assertEqual(report["summary"]["sessions"], 1)
+            self.assertEqual(report["daily"][0]["total"], 53_020)
+            self.assertEqual(report["heatmap"][now.date().isoformat()]["calls"], 3)
+            self.assertEqual(len(report["sessions"]), 1)
+            self.assertEqual(report["sessions"][0]["total_tokens"], 53_020)
+            self.assertEqual(report["sessions"][0]["context_tokens"], 1_020)
+            self.assertEqual(report["workspaces"][0]["sessions"], 1)
+
+            isolated_report = scan_codex_usage(codex_homes=homes, scope_filter="isolated", now=now)
+            self.assertEqual(isolated_report["summary"]["total_tokens"], 32_220)
+            self.assertEqual(isolated_report["homes_scanned"], [str(isolated)])
+
+    def test_codex_without_cumulative_counts_keeps_distinct_calls(self):
+        now = datetime(2026, 11, 30, 12).astimezone()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / ".codex"
+            _write_codex_fixtures(home, now)
+            rollout = next((home / "sessions").rglob("*.jsonl"))
+            events = [json.loads(line) for line in rollout.read_text(encoding="utf-8").splitlines()]
+            events.pop(3)
+            for event in events[2:]:
+                del event["payload"]["info"]["total_token_usage"]
+            rollout.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+            report = scan_codex_usage(codex_homes=[("native", home)], now=now)
+            self.assertEqual(report["summary"]["calls"], 2)
+            self.assertEqual(report["summary"]["total_tokens"], 52_000)
+
     def test_codex_session_totals_follow_the_selected_day(self):
         now = datetime(2026, 11, 30, 12).astimezone()
         with tempfile.TemporaryDirectory() as directory:
@@ -557,6 +615,39 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         QTimer.singleShot(timeout_ms, loop.quit)
         loop.exec()
         poll.stop()
+
+    def test_failed_filter_refresh_keeps_previous_display_but_blocks_wrong_scope_export(self):
+        panel = self.page.codex_token_stats
+        native = self.root / "native"
+        _write_codex_fixtures(native, datetime.now().astimezone())
+        panel._codex_homes = [("native", native)]
+        panel.refresh()
+        self._wait_until(lambda: panel._worker is None)
+        self.assertEqual(panel.last_report["source_filter"], "all")
+        self.assertTrue(panel.export_csv_button.isEnabled())
+        self.assertTrue(panel.export_json_button.isEnabled())
+
+        with patch("token_stats_panel.scan_codex_usage", side_effect=ValueError("fixture scan failure")):
+            panel.scope_combo.setCurrentIndex(panel.scope_combo.findData("isolated"))
+            self._wait_until(lambda: panel._worker is None)
+        self.assertEqual(panel.scope_combo.currentData(), "isolated")
+        self.assertEqual(panel.last_report["source_filter"], "all")
+        self.assertIn("上次成功的统计", panel.status_label.text())
+        self.assertTrue(panel.refresh_button.isEnabled())
+        self.assertFalse(panel.export_csv_button.isEnabled())
+        self.assertFalse(panel.export_json_button.isEnabled())
+        with patch.object(QFileDialog, "getSaveFileName") as choose_destination:
+            panel.export_data("json")
+        choose_destination.assert_not_called()
+
+        panel.refresh()
+        self._wait_until(lambda: panel._worker is None)
+        self.assertEqual(panel.last_report["source_filter"], "isolated")
+        self.assertTrue(panel.export_json_button.isEnabled())
+        destination = self.root / "isolated.json"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "JSON")):
+            panel.export_json_button.click()
+        self.assertEqual(json.loads(destination.read_text(encoding="utf-8"))["source_filter"], "isolated")
 
     def test_token_panels_render_fixture_reports_in_background(self):
         now = datetime.now().astimezone()

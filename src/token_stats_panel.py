@@ -443,6 +443,7 @@ class TokenStatsPanel(QWidget):
 
         self.period_combo.currentIndexChanged.connect(self.refresh)
         self.scope_combo.currentIndexChanged.connect(self.refresh)
+        self._set_scanning(False)
         self.sync_appearance()
 
     def _make_table(self, headers: list[str]) -> QTableWidget:
@@ -496,12 +497,21 @@ class TokenStatsPanel(QWidget):
     def refresh(self) -> None:
         self._start_scan()
 
+    def _selected_filters(self) -> tuple[str, str]:
+        return self.period_combo.currentData() or "30d", self.scope_combo.currentData() or "all"
+
+    def _report_matches_filters(self) -> bool:
+        period, scope = self._selected_filters()
+        report = self.last_report
+        return report is not None and report.get("period") == period and (
+            self._supports_import or report.get("source_filter") == scope
+        )
+
     def _start_scan(self, selection: tuple[Path, str, ExtraUsageImportPreview] | None = None) -> None:
         if self._stopping or self._worker is not None:
             return
         self._loaded_once = True
-        period = self.period_combo.currentData() or "30d"
-        scope = self.scope_combo.currentData() or "all"
+        period, scope = self._selected_filters()
         settings = self._current_settings()
 
         def load() -> dict[str, Any]:
@@ -541,10 +551,12 @@ class TokenStatsPanel(QWidget):
         worker.start()
 
     def _set_scanning(self, scanning: bool) -> None:
-        for control in (self.refresh_button, self.period_combo, self.scope_combo,
-                        self.import_button, self.export_csv_button, self.export_json_button):
+        for control in (self.refresh_button, self.period_combo, self.scope_combo, self.import_button):
             if control is not None:
                 control.setEnabled(not scanning)
+        can_export = not scanning and self._report_matches_filters()
+        self.export_csv_button.setEnabled(can_export)
+        self.export_json_button.setEnabled(can_export)
 
     def _on_worker_finished(self) -> None:
         worker = self.sender()
@@ -552,12 +564,19 @@ class TokenStatsPanel(QWidget):
             return
         self._worker = None
         worker.deleteLater()
-        if not self._stopping:
-            self._set_scanning(False)
+        if self._stopping:
+            return
+        try:
             if worker.error is not None:
-                self.status_label.setText("Token 数据处理失败：" + worker.error)
+                message = "Token 数据处理失败：" + worker.error
+                if self.last_report is not None:
+                    message += "。下方保留上次成功的统计。"
+                self.status_label.setText(message)
             else:
                 worker.on_result(worker.result)
+        finally:
+            if self._worker is None and not self._stopping:
+                self._set_scanning(False)
 
     def _on_report(self, report: dict[str, Any]) -> None:
         if self._stopping:
@@ -729,13 +748,15 @@ class TokenStatsPanel(QWidget):
             f"当前有 {preview.existing_count:,} 条记录。追加将新增 {preview.append_count:,} 条，"
             f"跳过 {preview.duplicate_count:,} 条重复记录。替换将用本文件覆盖该客户端的已有记录。"
         )
-        if preview.append_conflict_count:
+        if preview.snapshot_damaged:
+            description = "本机用量记录已损坏。选择替换会先将原文件备份到 token-usage/recovery，再导入本次记录。"
+        elif preview.append_conflict_count:
             description += f" 有 {preview.append_conflict_count:,} 条调用编号冲突，请检查源文件或选择替换。"
         dialog.setInformativeText(description)
         append = dialog.addButton("追加记录", QMessageBox.ButtonRole.AcceptRole)
         replace = dialog.addButton("替换全部记录", QMessageBox.ButtonRole.DestructiveRole)
         cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
-        append.setEnabled(preview.append_conflict_count == 0)
+        append.setEnabled(not preview.snapshot_damaged and preview.append_conflict_count == 0)
         dialog.setDefaultButton(append if append.isEnabled() else cancel)
         dialog.setEscapeButton(cancel)
         dialog.exec()
@@ -774,8 +795,10 @@ class TokenStatsPanel(QWidget):
             self.status_label.setText("模板保存失败：" + str(error))
 
     def export_data(self, fmt: str) -> None:
-        if not self.last_report:
-            self.status_label.setText("暂无可导出的数据，请先刷新统计。")
+        if self._worker is not None:
+            return
+        if not self._report_matches_filters():
+            self.status_label.setText("当前筛选暂无可导出的统计，请先刷新。")
             return
         prefix = f"Omini-{self._export_name}-Token"
         if fmt == "csv":

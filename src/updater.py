@@ -74,12 +74,18 @@ def _desktop_directory():
 
 def find_local_installer(version):
     version = ".".join(map(str, version_tuple(version)))
-    relative = Path("artifacts") / "installers" / version
-    folders = [PROJECT_ROOT / relative]
+    roots = [PROJECT_ROOT, _desktop_directory() / "Omini Duck"]
+    folders = []
     if getattr(sys, "frozen", False):
         executable_dir = Path(sys.executable).parent
-        folders.extend((executable_dir, executable_dir / relative))
-    folders.append(_desktop_directory() / "Omini Duck" / relative)
+        roots.insert(0, executable_dir)
+        folders.append(executable_dir)
+    for root in dict.fromkeys(roots):
+        artifacts = root / "artifacts"
+        runs = artifacts / "windows-release" / f"v{version}"
+        for manifest in sorted(runs.glob("*/release-manifest.json"), reverse=True):
+            folders.append(manifest.parent / "assets")
+        folders.append(artifacts / "installers" / version)
     for folder in folders:
         for name in _local_installer_names(version):
             path = folder / name

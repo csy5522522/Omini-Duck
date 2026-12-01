@@ -1,6 +1,6 @@
 """Windows desktop release version."""
 
-APP_VERSION = "2.0.9"
+APP_VERSION = "2.0.10"
 
 
 if __name__ == "__main__":

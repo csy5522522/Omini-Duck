@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.9-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.0.10-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.9-Setup.exe`（本地构建名为 `Omini工具箱-2.0.9-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
+1. 登录有仓库访问权限的 GitHub 账号，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
@@ -50,7 +50,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 提示词工程
 
-从左侧打开「提示词工程」。新建时直接写正文，卡片默认显示正文第一行，也可以在编辑页点击「重命名」。已有标题的卡片会显示原来的标题。点击正方形卡片即可编辑，停笔后自动保存，返回卡片库时也会立即保存。搜索支持名称和正文。文档加密保存在本机，两个窗口的编辑发生冲突时会保留副本。
+从左侧打开「提示词工程」。新建时直接写正文，卡片默认显示正文第一行，也可以在编辑页点击「重命名」。已有标题的卡片会显示原来的标题。点击正方形卡片即可编辑，停笔后自动保存，返回卡片库时也会立即保存。右键卡片可编辑、重命名或删除，删除前会弹出确认。搜索支持名称和正文。文档加密保存在本机，两个窗口的编辑发生冲突时会保留副本。
 
 ## 使用自己的 Codex API
 
@@ -95,7 +95,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.9
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.10
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。
@@ -121,15 +121,25 @@ Omini Duck/
 ├─ Omini工具箱.spec           # PyInstaller 打包配置
 ├─ Start-Omini-Desktop.cmd    # Windows 双击启动脚本
 ├─ requirements.txt           # Python 依赖声明
-├─ src/                       # 桌面端全部核心源码（PySide6 UI、账号池、Antigravity 插件管理、Token 统计、自动更新）
+├─ src/                       # 桌面界面、助手启动、Token 统计、提示词库和更新
+│  └─ self_tests/              # 应用入口调用的桌面、助手和更新自检
 ├─ tests/                     # 单元测试与 Qt UI 回归测试（unittest）
 ├─ scripts/                   # 发布构建、Inno Setup 编译、引擎拉取与发布包/安装器校验脚本
 ├─ installer/                 # Inno Setup 安装脚本、简体中文语言包与安装版使用说明
 ├─ assets/                    # 应用图标（.ico / 多尺寸 .png）与首页黑金鸭插画
 ├─ docs/images/               # README 文档配图
-├─ tools/                     # CLIProxyAPI 引擎二进制（忽略于 Git）及许可证/版本说明
-└─ artifacts/                 # 本地构建输出（忽略于 Git，仅保留最新版本的 releases/installers/verification）
+├─ tools/                     # CLIProxyAPI 引擎、许可证和版本说明
+├─ .cache/                    # 本地构建缓存
+└─ artifacts/                 # 本地构建、验证与发布材料
+   ├─ windows-release/        # 完整流程按版本和运行编号保存的产物
+   ├─ installers/             # 单独打包生成的安装程序及 SHA-256 文件
+   ├─ releases/               # 单独打包生成的便携版
+   ├─ verification/           # 单独执行的验证报告和截图
+   ├─ screenshots/            # 按版本保存的界面截图
+   └─ github/                 # 历史 GitHub 发布附件副本
 ```
+
+要找完整流程生成的安装包，先在 `artifacts/windows-release/<版本>/<运行编号>/` 找含有 `release-manifest.json` 的运行记录。`assets/` 内有可分发的安装包和同名 SHA-256 文件，`verification/` 内有自检和升级报告。使用上一版做升级验证时，将该版安装包和同名校验文件放在同一目录。Git 忽略 `artifacts/`、`.cache/` 和本机引擎二进制。
 
 ## 版本和数据
 

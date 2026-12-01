@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ai_assistants as core
 
@@ -254,3 +254,66 @@ class DesktopLauncherTests(unittest.TestCase):
             self.assertEqual(reloaded["codex"]["program"], "Codex.exe")
             for key, value in legacy.items():
                 self.assertEqual(reloaded["codex_cli"][key], value)
+
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
+    def test_antigravity_tray_applies_plain_restore_policy_to_saved_profile(self):
+        from PySide6.QtWidgets import QApplication
+
+        from ai_assistants_page import AiAssistantsPage
+
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / "Antigravity.exe"
+            executable.touch()
+            page = AiAssistantsPage(root)
+            try:
+                route = page.launch_route("antigravity")
+                page.codex_store.data["last_launch"] = route
+                page.store.data["profiles"]["antigravity"].update(
+                    program=str(executable), cwd=folder, args=["--saved"]
+                )
+                page.profiles["antigravity"].args.setPlainText("--draft")
+                for enabled, clean, should_restore in (
+                    (True, False, True), (True, True, False), (False, False, False)
+                ):
+                    settings = page.antigravity_plugin_store.data
+                    settings["restore_clean_on_plain_launch"] = enabled
+                    with self.subTest(enabled=enabled, clean=clean), \
+                            patch("ai_assistants_page.inspect_antigravity_host_integrity",
+                                  return_value={"found": True, "clean": clean}) as inspect, \
+                            patch("ai_assistants_page.restore_antigravity_plugin") as restore, \
+                            patch.object(page.antigravity_plugin_controls, "refresh_status"), \
+                            patch.object(page, "run_action", return_value=True) as schedule, \
+                            patch.object(page, "start_launch", return_value=True) as launch:
+                        self.assertTrue(page.launch_from_tray(route))
+                        if enabled:
+                            inspect.assert_called_once_with(str(executable))
+                        else:
+                            inspect.assert_not_called()
+                        if should_restore:
+                            launch.assert_not_called()
+                            schedule.assert_called_once()
+                            restore_step, restored = schedule.call_args.args
+                            worker = Mock()
+                            result = restore_step(worker)
+                            restore.assert_called_once_with(
+                                root, str(executable), settings=settings, restore_all=True,
+                                progress=worker.progress.emit,
+                            )
+                            restored(result)
+                        else:
+                            schedule.assert_not_called()
+                            restore.assert_not_called()
+                        launch.assert_called_once()
+                        actual_route, target, profile = launch.call_args.args
+                        self.assertEqual(actual_route, route)
+                        self.assertEqual(target["assistant"], "antigravity")
+                        self.assertEqual(profile["program"], str(executable))
+                        self.assertEqual(profile["args"], ["--saved"])
+            finally:
+                page.stop()
+                page.close()
+                page.deleteLater()
+                qt.processEvents()

@@ -442,12 +442,12 @@ def main() -> None:
 
 if __name__ == "__main__":
     if "--self-test-desktop" in sys.argv:
-        from settings_self_test import run_desktop_test
+        from self_tests.desktop import run_desktop_test
         sys.exit(run_desktop_test(sys.modules[__name__]))
     if "--self-test-ai-assistants" in sys.argv:
-        from ai_assistants_self_test import run_ai_assistants_test
+        from self_tests.ai_assistants import run_ai_assistants_test
         sys.exit(run_ai_assistants_test(sys.modules[__name__]))
     if "--self-test-update" in sys.argv:
-        from update_self_test import run_update_test
+        from self_tests.update import run_update_test
         sys.exit(run_update_test(sys.modules[__name__]))
     main()

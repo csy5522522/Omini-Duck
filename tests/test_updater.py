@@ -217,6 +217,23 @@ class UpdaterTest(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "校验文件"):
             local_installer(installed, "1.1.2")
 
+    def test_discover_latest_completed_release_with_matching_sidecar(self):
+        runs = self.root / "artifacts" / "windows-release" / "v1.1.2"
+        candidates = []
+        for run_id in ("20260101-a", "20260102-b", "20260103-c", "20260104-d"):
+            run = runs / run_id
+            asset = run / "assets" / NAME
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(PAYLOAD)
+            candidates.append(asset)
+            if run_id != "20260104-d":
+                (run / "release-manifest.json").write_text("{}", encoding="utf-8")
+            if run_id != "20260103-c":
+                asset.with_suffix(".exe.sha256").write_text(HASH, encoding="ascii")
+        with patch("updater.PROJECT_ROOT", self.root), patch("updater._desktop_directory", return_value=self.root):
+            self.assertEqual(find_local_installer("1.1.2"), candidates[1])
+            self.assertIsNone(find_local_installer("1.1.3"))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows version resource")
     def test_other_product_is_rejected_even_with_a_matching_checksum(self):
         installer = self.root / NAME
