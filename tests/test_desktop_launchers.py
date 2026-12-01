@@ -257,6 +257,41 @@ class DesktopLauncherTests(unittest.TestCase):
 
 
     @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
+    def test_antigravity_detection_keeps_a_program_chosen_while_waiting(self):
+        from PySide6.QtWidgets import QApplication, QFileDialog
+
+        from ai_assistants_page import AiAssistantsPage
+
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            detected = str(root / "detected" / "Antigravity.exe")
+            chosen = str(root / "chosen" / "Antigravity.exe")
+            page = AiAssistantsPage(root)
+            try:
+                profile = page.profiles["antigravity"]
+                with patch.object(page, "run_action") as schedule, \
+                        patch("ai_assistants_page.detect_program", return_value=detected), \
+                        patch.object(QFileDialog, "getOpenFileName", return_value=(chosen, "*.exe")):
+                    profile.detect_button.click()
+                    detect, completed = schedule.call_args.args
+                    profile.choose_program()
+                    status = profile.status.text()
+                    completed(detect(None))
+                    self.assertEqual(profile.program.text(), chosen)
+                    self.assertEqual(profile.status.text(), status)
+
+                    profile.detect_button.click()
+                    detect, completed = schedule.call_args.args
+                    completed(detect(None))
+                    self.assertEqual(profile.program.text(), detected)
+            finally:
+                page.stop()
+                page.close()
+                page.deleteLater()
+                qt.processEvents()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
     def test_antigravity_tray_applies_plain_restore_policy_to_saved_profile(self):
         from PySide6.QtWidgets import QApplication
 

@@ -405,7 +405,11 @@ class AssistantProfile(QWidget):
         }
 
     def detect(self):
+        revision = self.program_revision
+
         def found(value):
+            if self.program_revision != revision:
+                return
             if value:
                 self.program.setText(value)
                 self.status.setText("已找到开始菜单应用。" if is_shell_program(self.name, value) else "已找到程序，可以启动应用。")
