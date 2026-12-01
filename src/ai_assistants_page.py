@@ -40,7 +40,7 @@ from assistant_data import (
 )
 from api_members import (API_PROTOCOLS, api_member_rows, models_text, parse_models,
                          probe_api_member, validate_api_member, validate_api_members)
-from antigravity_panel import AntigravityContextTab, AntigravityPluginSettingsTab
+from antigravity_panel import AntigravityContextStatus, AntigravityPluginControls
 from antigravity_plugin import (
     AntigravityPluginStore, inspect_antigravity_host_integrity,
     install_antigravity_plugin, restore_antigravity_plugin,
@@ -53,7 +53,7 @@ _LEGACY_SECTIONS = ("codex", "gemini", "antigravity", "claude", "codex", "histor
 _LEGACY_MEMBERS_TAB = 4
 _CODEX_ENVIRONMENTS = {"official": "官方登录", "api": "API 登录", "pool": "本地账号池"}
 _CODEX_SECTIONS = ("launch", "api", "tokens", "advanced")
-_ANTIGRAVITY_SECTIONS = ("launch", "context", "tokens", "plugin")
+_ANTIGRAVITY_SECTIONS = ("launch", "tokens")
 _MAX_ENGINE_LINE = 65_536
 
 
@@ -191,6 +191,14 @@ class AssistantProfile(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 6, 12, 16)
         layout.setSpacing(16)
+        compact = plugin_launch_callback is not None
+        options_layout = layout
+        if compact:
+            self.advanced_options = QWidget()
+            options_layout = QVBoxLayout(self.advanced_options)
+            options_layout.setContentsMargins(0, 0, 0, 0)
+            options_layout.setSpacing(14)
+            self.advanced_options.hide()
         connection = QGroupBox("独立代理环境")
         form = _settings_form(connection)
         self.mode = FormComboBox()
@@ -207,7 +215,7 @@ class AssistantProfile(QWidget):
         self.shell_note.setObjectName("muted")
         self.shell_note.setWordWrap(True)
         form.addRow(self.shell_note)
-        layout.addWidget(connection)
+        options_layout.addWidget(connection)
         program_box = QGroupBox("启动程序")
         launch_form = _settings_form(program_box)
         if launch_environment is not None:
@@ -248,14 +256,12 @@ class AssistantProfile(QWidget):
         row.addWidget(self.test_button)
         self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
         self.launch_button.setObjectName("primary")
-        row.addWidget(self.launch_button)
-        if plugin_launch_callback is not None:
+        if compact:
             self.favorite_button = None
-            self.launch_button.setToolTip("纯净启动 Antigravity（若已安装插件将自动还原官方原版）")
+            self.launch_button.setToolTip("通过高级设置管理插件和纯净启动。")
             self.plugin_launch_button = _action_button("带插件启动", plugin_launch_callback)
-            self.plugin_launch_button.setToolTip("自动安装 antigravity-context-viewer 插件并启动 Antigravity")
-            row.addWidget(self.plugin_launch_button)
         else:
+            row.addWidget(self.launch_button)
             self.plugin_launch_button = None
             self.favorite_button = _action_button("收藏启动", lambda: owner.toggle_launch_favorite(name))
             self.favorite_button.setCheckable(True)
@@ -263,20 +269,54 @@ class AssistantProfile(QWidget):
         self.copy_button = _action_button("复制 PowerShell 环境", self.copy_environment)
         row.addWidget(self.copy_button)
         launch_form.addRow(row)
-        self.status = QLabel("选好程序后即可启动。" if self.program.text() else "请先检测或选择程序。")
+        missing = "可等待自动检测，或在高级设置中选择程序。" if compact else "请先检测或选择程序。"
+        self.status = QLabel("选好程序后即可启动。" if self.program.text() else missing)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
-        launch_form.addRow(self.status)
-        layout.addWidget(program_box)
+        options_layout.addWidget(program_box)
         self.restart_note = QLabel("如需应用新的启动代理，请先退出已打开的客户端，再重新启动。")
         self.restart_note.setWordWrap(True)
         self.restart_note.setObjectName("muted")
-        layout.addWidget(self.restart_note)
+        if compact:
+            self.advanced_toggle = QPushButton("高级设置")
+            self.advanced_toggle.setCheckable(True)
+            self.advanced_toggle.toggled.connect(self._toggle_advanced)
+            actions = QHBoxLayout()
+            actions.addWidget(self.launch_button)
+            actions.addWidget(self.advanced_toggle)
+            actions.addStretch()
+            layout.addLayout(actions)
+            layout.addWidget(self.status)
+            self.context_status = AntigravityContextStatus(owner.antigravity_plugin_store)
+            layout.addWidget(self.context_status)
+            self.plugin_controls = AntigravityPluginControls(
+                owner.antigravity_plugin_store,
+                program_provider=lambda: self.program.text().strip(),
+                launch_button=self.plugin_launch_button,
+                install_callback=owner.install_antigravity_plugin_manual,
+                restore_callback=owner.restore_antigravity_plugin_manual,
+            )
+            self.program.textChanged.connect(self._refresh_plugin_controls)
+            options_layout.addWidget(self.plugin_controls)
+            options_layout.addWidget(self.restart_note)
+            layout.addWidget(self.advanced_options)
+        else:
+            launch_form.addRow(self.status)
+            layout.addWidget(self.restart_note)
         layout.addStretch()
         self.mode.currentIndexChanged.connect(self.update_mode)
         self.program.textChanged.connect(self.bump_program_revision)
         self.program.textChanged.connect(self.update_mode)
         self.update_mode()
+
+    def _toggle_advanced(self, expanded: bool) -> None:
+        self.advanced_options.setVisible(expanded)
+        self.advanced_toggle.setText("收起高级设置" if expanded else "高级设置")
+
+    def _refresh_plugin_controls(self) -> None:
+        if self.plugin_controls.isVisible():
+            self.plugin_controls.refresh_status()
 
     def bump_program_revision(self):
         self.program_revision += 1
@@ -559,6 +599,8 @@ class AiAssistantsPage(QWidget):
                 self.codex_tabs.addTab(scroll, "程序启动")
                 tab = self.tabs.addTab(self.codex_tabs, title)
             elif name == "antigravity":
+                self.antigravity_context = profile.context_status
+                self.antigravity_plugin_controls = profile.plugin_controls
                 self.antigravity_tabs.addTab(scroll, "程序启动")
                 tab = self.tabs.addTab(self.antigravity_tabs, title)
             else:
@@ -583,13 +625,6 @@ class AiAssistantsPage(QWidget):
         self.codex_tabs.addTab(self.codex_token_stats, "Token 统计")
         self.codex_tabs.addTab(self.build_pool(), "高级设置")
 
-        self.antigravity_context_tab = AntigravityContextTab(
-            self.antigravity_plugin_store,
-            profile_provider=lambda: self.profiles["antigravity"].value(),
-            report_callback=self.report,
-            open_dashboard_callback=self.open_antigravity_dashboard,
-            parent=self,
-        )
         self.antigravity_token_stats = TokenStatsPanel(
             "antigravity",
             workspace_root=self.root,
@@ -598,21 +633,7 @@ class AiAssistantsPage(QWidget):
             parent=self,
         )
         self.token_stats["antigravity"] = self.antigravity_token_stats
-        self.antigravity_plugin_tab = AntigravityPluginSettingsTab(
-            self.antigravity_plugin_store,
-            root_dir=self.root,
-            program_provider=lambda: self.profiles["antigravity"].program.text().strip(),
-            install_plugin_callback=self.install_antigravity_plugin_manual,
-            restore_plugin_callback=self.restore_antigravity_plugin_manual,
-            launch_cli_callback=self.antigravity_context_tab.launch_cli,
-            report_callback=self.report,
-            parent=self,
-        )
-        self.antigravity_tabs.addTab(self.antigravity_context_tab, "上下文看板")
         self.antigravity_tabs.addTab(self.antigravity_token_stats, "Token 统计")
-        self.antigravity_tabs.addTab(self.antigravity_plugin_tab, "插件与设置")
-        self.antigravity_plugin_tab.settings_saved.connect(self.on_antigravity_settings_changed)
-        self.antigravity_context_tab.settings_changed.connect(self.on_antigravity_settings_changed)
 
         self.build_history()
         layout.addWidget(self.tabs, 1)
@@ -646,33 +667,8 @@ class AiAssistantsPage(QWidget):
         QTimer.singleShot(500, self.resume_pool)
 
     def sync_theme(self, dark: bool):
-        self.antigravity_context_tab.apply_theme(dark)
         for stats in self.token_stats.values():
             stats.sync_appearance(dark=dark)
-
-    def on_antigravity_settings_changed(self):
-        dark = self.palette().color(self.palette().ColorRole.Window).lightness() < 128
-        self.antigravity_context_tab.apply_language()
-        self.antigravity_token_stats.sync_appearance(dark=dark)
-        if self.antigravity_token_stats.last_report is not None:
-            self.antigravity_token_stats.refresh()
-
-    def open_antigravity_dashboard(self):
-        top = self.window()
-        if hasattr(top, "nav") and hasattr(top, "nav_items") and "antigravity" in top.nav_items:
-            top.nav.setCurrentItem(top.nav_items["antigravity"])
-        else:
-            for idx in range(self.tabs.count()):
-                if self.tabs.tabBar().tabData(idx) == "antigravity":
-                    self.tabs.setCurrentIndex(idx)
-                    break
-        self.antigravity_tabs.setCurrentWidget(self.antigravity_context_tab)
-        if hasattr(top, "restore_window"):
-            top.restore_window()
-        else:
-            top.showNormal()
-            top.raise_()
-            top.activateWindow()
 
     def update_heading(self):
         index = self.tabs.currentIndex()
@@ -688,14 +684,15 @@ class AiAssistantsPage(QWidget):
                 self.pool_scroll: "管理本地账号池和成员 API 线路。",
             }.get(self.codex_tabs.currentWidget(), subtitle)
         elif section == "antigravity":
-            subtitle = {
-                self.antigravity_context_tab: "实时监控 Antigravity 会话上下文、生成速度、构成明细与模型预算。",
-                self.antigravity_token_stats: "统计 Antigravity 桌面端与 CLI 的历史 Token 用量、热力图与费用参考。",
-                self.antigravity_plugin_tab: "配置「带插件启动」加载项、面板语言、热力图配色与客户端洁净度检测。",
-            }.get(self.antigravity_tabs.currentWidget(), subtitle)
+            subtitle = (
+                "查看所选来源的 Token 用量与活跃趋势。"
+                if self.antigravity_tabs.currentWidget() is self.antigravity_token_stats
+                else "启动 Antigravity，或展开高级设置管理代理和插件。"
+            )
         elif section in self.extra_stats_tabs and self.extra_stats_tabs[section].currentWidget() is self.token_stats[section]:
             subtitle = "查看此客户端的 Token 用量记录和按日汇总。"
         self.subtitle.setText(subtitle)
+        self.status.setVisible(section != "antigravity")
 
     def build_codex_api_tab(self):
         content = QWidget()
@@ -1324,7 +1321,10 @@ class AiAssistantsPage(QWidget):
             if value is None or profile.program_revision != revision:
                 return
             if not value:
-                profile.status.setText("未检测到桌面程序，请手动选择程序文件。")
+                profile.status.setText(
+                    "未检测到桌面程序，请展开高级设置选择程序文件。" if name == "antigravity"
+                    else "未检测到桌面程序，请手动选择程序文件。"
+                )
                 return
             # Save only the detected path so a tray launch never commits unrelated form edits.
             config = copy.deepcopy(self.store.data)
@@ -1348,6 +1348,7 @@ class AiAssistantsPage(QWidget):
             self.report(DESKTOP_ASSISTANTS[name][0] + "：启动配置已保存。", "profile.save")
             return profile
         except (ValueError, OSError, RuntimeError) as error:
+            self.profiles[name].status.setText(self.redacted_text(error))
             self.report(str(error))
             return None
 
@@ -1357,8 +1358,11 @@ class AiAssistantsPage(QWidget):
             def success(value):
                 self.profiles[name].status.setText(self.redacted_text(value["message"]))
                 self.report(DESKTOP_ASSISTANTS[name][0] + " 网络测试：" + value["message"], "profile.test")
-            self.run_action(lambda _: test_connection(name, profile),
-                            success, lambda message: self.report(DESKTOP_ASSISTANTS[name][0] + " 网络测试：" + message, "profile.test"))
+            def failed(message):
+                self.profiles[name].status.setText(self.redacted_text(message))
+                self.report(DESKTOP_ASSISTANTS[name][0] + " 网络测试：" + message, "profile.test")
+
+            self.run_action(lambda _: test_connection(name, profile), success, failed)
 
     def open_codex_official_login(self):
         profile = self.profiles["codex"]
@@ -1717,40 +1721,42 @@ class AiAssistantsPage(QWidget):
         ag_profile = self.profiles["antigravity"]
 
         if with_plugin:
-            if cfg.get("install_viewer_on_plugin_launch", True):
-                integrity = inspect_antigravity_host_integrity(program)
-                if not integrity.get("installed"):
-                    ag_profile.status.setText("正在下载并安装 antigravity-context-viewer 插件，安装完成后将自动启动…")
+            integrity = inspect_antigravity_host_integrity(program)
+            if not integrity.get("installed"):
+                if not cfg.get("install_viewer_on_plugin_launch", True):
+                    message = "尚未安装插件。请在高级设置中安装或重置插件安装设置。"
+                    ag_profile.status.setText(message)
+                    self.report(message, "antigravity.plugin.install")
+                    return False
+                ag_profile.status.setText("正在下载并安装 antigravity-context-viewer 插件，安装完成后将自动启动…")
 
-                    def install_step(worker):
-                        return install_antigravity_plugin(
-                            self.root,
-                            program,
-                            settings=cfg,
-                            profile=profile,
-                            progress=worker.progress.emit,
-                        )
+                def install_step(worker):
+                    return install_antigravity_plugin(
+                        self.root,
+                        program,
+                        settings=cfg,
+                        profile=profile,
+                        progress=worker.progress.emit,
+                    )
 
-                    def installed(result):
-                        self.antigravity_plugin_tab.refresh_plugin_status(quiet=True)
-                        self._finish_antigravity_launch(
-                            route,
-                            target,
-                            profile,
-                            with_plugin=True,
-                            installed_now=True,
-                            plugin_version=result.get("version", ""),
-                        )
+                def installed(result):
+                    self.antigravity_plugin_controls.refresh_status()
+                    self._finish_antigravity_launch(
+                        route,
+                        target,
+                        profile,
+                        with_plugin=True,
+                        installed_now=True,
+                        plugin_version=result.get("version", ""),
+                    )
 
-                    def failed(message):
-                        ag_profile.status.setText(message)
-                        self.report(message, "antigravity.plugin.install")
+                def failed(message):
+                    ag_profile.status.setText(message)
+                    self.report(message, "antigravity.plugin.install")
 
-                    return self.run_action(install_step, installed, failure=failed)
+                return self.run_action(install_step, installed, failure=failed)
             return self._finish_antigravity_launch(route, target, profile, with_plugin=True, installed_now=False)
 
-        # Clean launch ("启动应用"): never load HUD, and restore clean app.asar if plugin was installed.
-        self.antigravity_context_tab.deactivate_plugin_session()
         if cfg.get("restore_clean_on_plain_launch", True):
             integrity = inspect_antigravity_host_integrity(program)
             if integrity.get("found") and not integrity.get("clean"):
@@ -1766,7 +1772,7 @@ class AiAssistantsPage(QWidget):
                     )
 
                 def restored(_result):
-                    self.antigravity_plugin_tab.refresh_plugin_status(quiet=True)
+                    self.antigravity_plugin_controls.refresh_status()
                     self._finish_antigravity_launch(route, target, profile, with_plugin=False, restored_now=True)
 
                 def failed(message):
@@ -1791,10 +1797,9 @@ class AiAssistantsPage(QWidget):
         if not launched:
             return False
         ag_profile = self.profiles["antigravity"]
+        if self.antigravity_context.isVisible():
+            self.antigravity_context.refresh()
         if with_plugin:
-            self.antigravity_context_tab.activate_plugin_session()
-            if self.antigravity_plugin_store.data.get("auto_open_context_tab"):
-                self.antigravity_tabs.setCurrentWidget(self.antigravity_context_tab)
             ver = f" v{plugin_version}" if plugin_version else ""
             if installed_now:
                 msg = f"已安装 antigravity-context-viewer{ver} 插件并启动 Antigravity（若旧窗口仍在运行，请完全退出后重开）。"
@@ -1815,7 +1820,7 @@ class AiAssistantsPage(QWidget):
         profile = self.profiles["antigravity"].raw_value()
         program = profile.get("program", "")
         cfg = copy.deepcopy(self.antigravity_plugin_store.data)
-        self.antigravity_plugin_tab.integrity_label.setText("正在从仓库拉取并安装 antigravity-context-viewer 插件…")
+        self.antigravity_plugin_controls.integrity_label.setText("正在从仓库拉取并安装 antigravity-context-viewer 插件…")
 
         def action(worker):
             return install_antigravity_plugin(
@@ -1828,14 +1833,14 @@ class AiAssistantsPage(QWidget):
             )
 
         def done(result):
-            self.antigravity_plugin_tab.refresh_plugin_status(quiet=True)
+            self.antigravity_plugin_controls.refresh_status()
             ver = f" v{result.get('version')}" if result.get("version") else ""
             msg = f"antigravity-context-viewer{ver} 插件已安装完成；完全退出并重新启动 Antigravity 后即可生效。"
             self.profiles["antigravity"].status.setText(msg)
             self.report(msg, "antigravity.plugin.install")
 
         def failed(message):
-            self.antigravity_plugin_tab.integrity_label.setText(message)
+            self.antigravity_plugin_controls.integrity_label.setText(message)
             self.report(message, "antigravity.plugin.install")
 
         self.run_action(action, done, failure=failed)
@@ -1844,7 +1849,7 @@ class AiAssistantsPage(QWidget):
         profile = self.profiles["antigravity"].raw_value()
         program = profile.get("program", "")
         cfg = copy.deepcopy(self.antigravity_plugin_store.data)
-        self.antigravity_plugin_tab.integrity_label.setText("正在卸载插件并还原官方纯净版 Antigravity…")
+        self.antigravity_plugin_controls.integrity_label.setText("正在卸载插件并还原官方纯净版 Antigravity…")
 
         def action(worker):
             return restore_antigravity_plugin(
@@ -1856,7 +1861,7 @@ class AiAssistantsPage(QWidget):
             )
 
         def done(result):
-            self.antigravity_plugin_tab.refresh_plugin_status(quiet=True)
+            self.antigravity_plugin_controls.refresh_status()
             msg = (
                 "Antigravity 当前已是官方纯净原版，无需还原。"
                 if result.get("already_clean")
@@ -1866,7 +1871,7 @@ class AiAssistantsPage(QWidget):
             self.report(msg, "antigravity.plugin.restore")
 
         def failed(message):
-            self.antigravity_plugin_tab.integrity_label.setText(message)
+            self.antigravity_plugin_controls.integrity_label.setText(message)
             self.report(message, "antigravity.plugin.restore")
 
         self.run_action(action, done, failure=failed)
@@ -2452,15 +2457,15 @@ class AiAssistantsPage(QWidget):
         self.member_rule_button.setEnabled(selected and not busy and not self.stopping)
         self.prefer_button.setEnabled(selected and not busy and not self.stopping
                                      and not self.selected_account().get("disabled", False))
-        plugin_tab = getattr(self, "antigravity_plugin_tab", None)
-        ag_profile = self.profiles.get("antigravity")
+        ag_profile = self.profiles["antigravity"]
         for button in (
-            getattr(plugin_tab, "install_plugin_btn", None),
-            getattr(plugin_tab, "restore_plugin_btn", None),
-            getattr(ag_profile, "plugin_launch_button", None),
+            self.antigravity_plugin_controls.install_button,
+            self.antigravity_plugin_controls.restore_button,
+            self.antigravity_plugin_controls.reset_install_button,
+            ag_profile.launch_button,
+            ag_profile.plugin_launch_button,
         ):
-            if button is not None:
-                button.setEnabled(not busy and not self.stopping)
+            button.setEnabled(not busy and not self.stopping)
         path = engine_path(self.root)
         self.install_button.setText("重新安装引擎" if path else "安装代理引擎")
         self.engine_status.setText((f"CLIProxyAPI v{ENGINE_VERSION} · " + ("运行中" if self.ready else "正在启动" if running else "服务未启动 · 本地成员已保留"))
@@ -2535,7 +2540,7 @@ class AiAssistantsPage(QWidget):
     def active_workers(self):
         return (
             self.worker,
-            self.antigravity_context_tab._worker,
+            self.antigravity_context._worker,
             *(stats._worker for stats in self.token_stats.values()),
         )
 
@@ -2543,7 +2548,7 @@ class AiAssistantsPage(QWidget):
         if self.stopping:
             return
         self.history_timer.stop()
-        self.antigravity_context_tab.stop()
+        self.antigravity_context.stop()
         for stats in self.token_stats.values():
             stats.stop()
         saved = self.save_session()

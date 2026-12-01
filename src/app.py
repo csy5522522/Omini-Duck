@@ -348,7 +348,9 @@ class MainWindow(QMainWindow):
         self.close()
 
     def restore_window(self) -> None:
-        self.showNormal()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 

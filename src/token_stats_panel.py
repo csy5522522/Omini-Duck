@@ -9,12 +9,12 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy,
+    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTableWidget, QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget,
 )
 
 from antigravity_plugin import HEATMAP_PALETTES, active_heatmap_colors
-from extra_token_stats import import_extra_usage, scan_extra_usage
+from extra_token_stats import ExtraUsageImportPreview, import_extra_usage, preview_extra_usage, scan_extra_usage
 from token_stats import (
     PERIOD_OPTIONS, export_usage_csv, export_usage_json, format_currency,
     format_tokens, scan_antigravity_usage, scan_codex_usage,
@@ -50,18 +50,18 @@ class _StatsComboBox(QComboBox):
 
 
 class _StatsScanWorker(QThread):
-    finished_report = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, loader: Callable[[], dict[str, Any]], parent=None):
+    def __init__(self, loader: Callable[[], Any], on_result: Callable[[Any], None], parent=None):
         super().__init__(parent)
         self._loader = loader
+        self.on_result = on_result
+        self.result = None
+        self.error = None
 
     def run(self) -> None:
         try:
-            self.finished_report.emit(self._loader())
+            self.result = self._loader()
         except Exception as error:
-            self.failed.emit(str(error))
+            self.error = str(error)
 
 
 class ActivityHeatmapWidget(QWidget):
@@ -256,6 +256,7 @@ class TokenStatsPanel(QWidget):
     ):
         super().__init__(parent)
         self.mode = mode
+        self._compact = mode == "antigravity"
         self._export_name = _CLIENT_EXPORT_NAMES[mode]
         self._supports_import = mode in _IMPORTED_USAGE_CLIENTS
         self.workspace_root = Path(workspace_root)
@@ -276,7 +277,7 @@ class TokenStatsPanel(QWidget):
         layout.setSpacing(14)
 
         # Toolbar
-        bar_box = QGroupBox("统计筛选与导出")
+        bar_box = QGroupBox("用量范围" if self._compact else "统计筛选与导出")
         bar_layout = QVBoxLayout(bar_box)
         bar_layout.setSpacing(8)
         controls = FlowLayout(spacing=8)
@@ -299,11 +300,14 @@ class TokenStatsPanel(QWidget):
         else:
             self.scope_combo.hide()
 
-        self.palette_combo = _StatsComboBox()
-        for key, (label, _) in HEATMAP_PALETTES.items():
-            self.palette_combo.addItem("热力图：" + label, key)
-        self.palette_combo.addItem("热力图：自定义", "custom")
-        controls.addWidget(self.palette_combo)
+        self.palette_combo = None
+        if not self._compact:
+            self.palette_combo = _StatsComboBox()
+            for key, (label, _) in HEATMAP_PALETTES.items():
+                self.palette_combo.addItem("热力图：" + label, key)
+            self.palette_combo.addItem("热力图：自定义", "custom")
+            self.palette_combo.currentIndexChanged.connect(self._palette_changed)
+            controls.addWidget(self.palette_combo)
 
         self.refresh_button = QPushButton("立即刷新")
         self.refresh_button.setObjectName("primary")
@@ -313,7 +317,7 @@ class TokenStatsPanel(QWidget):
         self.import_button = None
         if self._supports_import:
             self.import_button = QPushButton("导入用量 JSON")
-            self.import_button.setToolTip("导入会替换此客户端之前导入的用量快照。")
+            self.import_button.setToolTip("先预览用量，再选择追加或替换。")
             self.import_button.clicked.connect(self.import_data)
             controls.addWidget(self.import_button)
             template_button = QPushButton("保存导入模板")
@@ -322,11 +326,13 @@ class TokenStatsPanel(QWidget):
 
         self.export_csv_button = QPushButton("导出 CSV")
         self.export_csv_button.clicked.connect(lambda: self.export_data("csv"))
-        controls.addWidget(self.export_csv_button)
+
 
         self.export_json_button = QPushButton("导出 JSON")
         self.export_json_button.clicked.connect(lambda: self.export_data("json"))
-        controls.addWidget(self.export_json_button)
+        if not self._compact:
+            controls.addWidget(self.export_csv_button)
+            controls.addWidget(self.export_json_button)
         bar_layout.addLayout(controls)
 
         self.status_label = QLabel("点击「立即刷新」扫描本机 Token 使用记录。")
@@ -335,18 +341,20 @@ class TokenStatsPanel(QWidget):
         bar_layout.addWidget(self.status_label)
         layout.addWidget(bar_box)
 
-        # KPI Cards
-        kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(10)
-        self.card_total = _MetricCard("总 Token 消耗")
-        self.card_input = _MetricCard("输入与缓存读取")
-        self.card_output = _MetricCard("输出 Token" if mode == "antigravity" else "输出与推理 Token")
-        self.card_cost = _MetricCard("参考 API 费用与订阅对比" if mode == "antigravity" else "参考 API 费用")
-        kpi_grid.addWidget(self.card_total, 0, 0)
-        kpi_grid.addWidget(self.card_input, 0, 1)
-        kpi_grid.addWidget(self.card_output, 1, 0)
-        kpi_grid.addWidget(self.card_cost, 1, 1)
-        layout.addLayout(kpi_grid)
+        self.card_total = _MetricCard("总 Token 用量")
+        if self._compact:
+            layout.addWidget(self.card_total)
+        else:
+            self.card_input = _MetricCard("输入与缓存读取")
+            self.card_output = _MetricCard("输出与推理 Token")
+            self.card_cost = _MetricCard("参考 API 费用")
+            kpi_grid = QGridLayout()
+            kpi_grid.setSpacing(10)
+            kpi_grid.addWidget(self.card_total, 0, 0)
+            kpi_grid.addWidget(self.card_input, 0, 1)
+            kpi_grid.addWidget(self.card_output, 1, 0)
+            kpi_grid.addWidget(self.card_cost, 1, 1)
+            layout.addLayout(kpi_grid)
 
         # Activity Heatmap
         heat_box = QGroupBox("活跃热力图（近 20 周每日 Token 消耗）")
@@ -373,18 +381,20 @@ class TokenStatsPanel(QWidget):
         # Detail Tables
         self.detail_tabs = QTabWidget()
         self.models_table = self._make_table(
-            ["模型", "调用数", "输入", "缓存读取", "缓存命中", "输出",
-             "均速 (tok/s)" if mode == "antigravity" else "推理", "总 Token", "预估费用"],
+            ["模型", "调用数", "总 Token"] if self._compact
+            else ["模型", "调用数", "输入", "缓存读取", "缓存命中", "输出", "推理", "总 Token", "预估费用"],
         )
         self.detail_tabs.addTab(self.models_table, "按模型统计")
 
         self.sessions_table = self._make_table(
-            ["会话 / 项目", "模型", "来源", "总 Token", "最新上下文占比", "最后活跃时间"],
+            ["会话 / 项目", "来源", "总 Token", "最后活跃时间"] if self._compact
+            else ["会话 / 项目", "模型", "来源", "总 Token", "最新上下文占比", "最后活跃时间"],
         )
         self.detail_tabs.addTab(self.sessions_table, "最近会话")
 
         self.daily_table = self._make_table(
-            ["日期", "调用数", "输入", "缓存读取", "输出", "总 Token", "预估费用"],
+            ["日期", "调用数", "总 Token"] if self._compact
+            else ["日期", "调用数", "输入", "缓存读取", "输出", "总 Token", "预估费用"],
         )
         self.detail_tabs.addTab(self.daily_table, "按日期汇总")
 
@@ -395,15 +405,32 @@ class TokenStatsPanel(QWidget):
             self.workspaces_table = None
 
         self.detail_tabs.setMinimumHeight(250)
-        layout.addWidget(self.detail_tabs, 1)
-
-        note = QLabel(
-            "导入会替换此客户端之前导入的用量快照。请从导入模板查看字段。"
-            if self._supports_import else "费用按参考单价估算，实际金额请以服务商账单为准。"
-        )
-        note.setObjectName("muted")
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        if self._compact:
+            self.details_button = QPushButton("明细和导出")
+            self.details_button.setCheckable(True)
+            details = QWidget()
+            details_layout = QVBoxLayout(details)
+            details_layout.setContentsMargins(0, 0, 0, 0)
+            details_layout.addWidget(self.detail_tabs)
+            export_actions = QHBoxLayout()
+            export_actions.addWidget(self.export_csv_button)
+            export_actions.addWidget(self.export_json_button)
+            export_actions.addStretch()
+            details_layout.addLayout(export_actions)
+            details.hide()
+            self.details_button.toggled.connect(details.setVisible)
+            layout.addWidget(self.details_button, alignment=Qt.AlignmentFlag.AlignLeft)
+            layout.addWidget(details)
+            layout.addStretch()
+        else:
+            layout.addWidget(self.detail_tabs, 1)
+            note = QLabel(
+                "用量导入支持追加和替换。请从导入模板查看字段。"
+                if self._supports_import else "费用按参考单价估算，实际金额请以服务商账单为准。"
+            )
+            note.setObjectName("muted")
+            note.setWordWrap(True)
+            layout.addWidget(note)
 
         scroll = QScrollArea()
         scroll.setObjectName("assistantFormScroll")
@@ -416,7 +443,6 @@ class TokenStatsPanel(QWidget):
 
         self.period_combo.currentIndexChanged.connect(self.refresh)
         self.scope_combo.currentIndexChanged.connect(self.refresh)
-        self.palette_combo.currentIndexChanged.connect(self._palette_changed)
         self.sync_appearance()
 
     def _make_table(self, headers: list[str]) -> QTableWidget:
@@ -438,6 +464,9 @@ class TokenStatsPanel(QWidget):
         return self._settings_provider() if self._settings_provider else {}
 
     def sync_appearance(self, *, dark: bool = True) -> None:
+        if self.palette_combo is None:
+            self._apply_palette_colors(active_heatmap_colors({}, dark=dark))
+            return
         settings = self._current_settings()
         theme_key = settings.get("heatmap_theme", "gold")
         idx = self.palette_combo.findData(theme_key)
@@ -467,43 +496,47 @@ class TokenStatsPanel(QWidget):
     def refresh(self) -> None:
         self._start_scan()
 
-    def _start_scan(self, import_path: Path | None = None) -> None:
+    def _start_scan(self, selection: tuple[Path, str, ExtraUsageImportPreview] | None = None) -> None:
         if self._stopping or self._worker is not None:
             return
         self._loaded_once = True
         period = self.period_combo.currentData() or "30d"
         scope = self.scope_combo.currentData() or "all"
         settings = self._current_settings()
-        custom_pricing = settings.get("custom_pricing")
-        custom_limits = settings.get("model_context_limits")
 
         def load() -> dict[str, Any]:
             if self._supports_import:
-                if import_path is not None:
-                    import_extra_usage(self.mode, import_path, workspace_root=self.workspace_root)
+                if selection is not None:
+                    path, action, preview = selection
+                    import_extra_usage(self.mode, path, workspace_root=self.workspace_root,
+                                       action=action, preview=preview)
                 return scan_extra_usage(self.mode, workspace_root=self.workspace_root, period=period)
-            if self.mode == "antigravity":
+            if self._compact:
                 return scan_antigravity_usage(
                     ag_dir=self._ag_dir,
                     period=period,
                     source_filter=scope,
-                    custom_pricing=custom_pricing,
-                    custom_context_limits=custom_limits,
+                    custom_pricing=settings.get("custom_pricing"),
+                    custom_context_limits=settings.get("model_context_limits"),
                 )
             return scan_codex_usage(
                 codex_homes=self._codex_homes,
                 workspace_root=self.workspace_root,
                 period=period,
                 scope_filter=scope,
-                custom_pricing=custom_pricing,
+                custom_pricing=settings.get("custom_pricing"),
             )
 
+        status = "正在导入用量…" if selection else "正在读取本机 Token 用量…"
+        self._start_work(load, status, self._on_report)
+
+    def _start_work(self, loader, status: str, on_result) -> None:
+        if self._stopping or self._worker is not None:
+            return
         self._set_scanning(True)
-        self.status_label.setText("正在导入用量…" if import_path else "正在读取本机 Token 用量…")
-        worker = _StatsScanWorker(load, self)
+        self.status_label.setText(status)
+        worker = _StatsScanWorker(loader, on_result, self)
         self._worker = worker
-        worker.finished_report.connect(self._on_report)
-        worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
         worker.start()
 
@@ -515,17 +548,16 @@ class TokenStatsPanel(QWidget):
 
     def _on_worker_finished(self) -> None:
         worker = self.sender()
-        if self._worker is worker:
-            self._worker = None
-        if worker is not None:
-            worker.deleteLater()
+        if worker is not self._worker or worker is None:
+            return
+        self._worker = None
+        worker.deleteLater()
         if not self._stopping:
             self._set_scanning(False)
-
-    def _on_failed(self, message: str) -> None:
-        if self._stopping:
-            return
-        self.status_label.setText("Token 数据处理失败：" + message)
+            if worker.error is not None:
+                self.status_label.setText("Token 数据处理失败：" + worker.error)
+            else:
+                worker.on_result(worker.result)
 
     def _on_report(self, report: dict[str, Any]) -> None:
         if self._stopping:
@@ -536,9 +568,6 @@ class TokenStatsPanel(QWidget):
         sub = settings.get("subscription", {}) if isinstance(settings.get("subscription"), dict) else {}
         currency = sub.get("currency", "USD")
         rate = float(sub.get("usd_to_cny", 7.2))
-        monthly_usd = float(sub.get("monthly_usd", 0.0))
-        plan_name = str(sub.get("plan_name", ""))
-
         total = summary.get("total_tokens", 0)
         calls = summary.get("calls", 0)
         sessions = summary.get("sessions", 0)
@@ -548,40 +577,22 @@ class TokenStatsPanel(QWidget):
             f"{sessions} 个会话 · {calls:,} 次调用 · 活跃 {active_days} 天",
         )
 
-        inp = summary.get("input_tokens", 0)
-        cache = summary.get("cache_tokens", 0)
-        hit = summary.get("cache_hit_rate", 0.0)
-        self.card_input.set_metric(
-            f"{format_tokens(inp)} / {format_tokens(cache)}",
-            f"未命中输入 {format_tokens(inp)} · 缓存命中率 {hit:.1f}%",
-        )
-
-        out = summary.get("output_tokens", 0)
-        reasoning = summary.get("reasoning_tokens", 0)
-        if self.mode != "antigravity":
-            self.card_output.set_metric(
-                format_tokens(out),
-                f"含推理思考 Token：{format_tokens(reasoning)}",
+        if not self._compact:
+            inp = summary.get("input_tokens", 0)
+            cache = summary.get("cache_tokens", 0)
+            hit = summary.get("cache_hit_rate", 0.0)
+            self.card_input.set_metric(
+                f"{format_tokens(inp)} / {format_tokens(cache)}",
+                f"未命中输入 {format_tokens(inp)} · 缓存命中率 {hit:.1f}%",
             )
-        else:
-            sources = report.get("sources", {})
-            desk = sources.get("desktop", {}).get("output", 0)
-            cli = sources.get("cli", {}).get("output", 0)
-            unknown = sources.get("unknown", {}).get("output", 0)
-            breakdown = f"桌面端 {format_tokens(desk)} · CLI {format_tokens(cli)}"
-            if unknown:
-                breakdown += f" · 来源未标记 {format_tokens(unknown)}"
-            self.card_output.set_metric(format_tokens(out), breakdown)
+            out = summary.get("output_tokens", 0)
+            reasoning = summary.get("reasoning_tokens", 0)
+            self.card_output.set_metric(format_tokens(out), f"含推理 Token {format_tokens(reasoning)}")
 
-        cost_usd = float(summary.get("cost_usd") or 0.0)
-        priced_calls = summary.get("priced_calls", 0)
-        cost_text = format_currency(cost_usd, currency, rate) if priced_calls else "—"
-        if monthly_usd > 0 and cost_usd > 0:
-            ratio = cost_usd / monthly_usd
-            cost_detail = f"对比 {plan_name}（{format_currency(monthly_usd, currency, rate)}/月）：约 {ratio:.1f}x 等值"
-        else:
-            cost_detail = f"已计价调用：{priced_calls:,} / {calls:,}"
-        self.card_cost.set_metric(cost_text, cost_detail)
+            cost_usd = float(summary.get("cost_usd") or 0.0)
+            priced_calls = summary.get("priced_calls", 0)
+            cost_text = format_currency(cost_usd, currency, rate) if priced_calls else "—"
+            self.card_cost.set_metric(cost_text, f"已计价调用 {priced_calls:,} / {calls:,}")
 
         self.heatmap.set_data(report.get("heatmap", {}))
         self._populate_models(report.get("models", []), currency, rate)
@@ -602,20 +613,18 @@ class TokenStatsPanel(QWidget):
         table = self.models_table
         table.setRowCount(len(rows))
         for idx, row in enumerate(rows):
-            extra = (
-                format_tokens(row.get("reasoning", 0))
-                if self.mode != "antigravity"
-                else (f"{row.get('avg_tps', 0):.1f}" if row.get("avg_tps", 0) > 0 else "—")
-            )
-            values = (
-                row.get("model", "unknown"),
-                f"{row.get('calls', 0):,}",
+            model = row.get("model", "unknown")
+            calls = f"{row.get('calls', 0):,}"
+            total = format_tokens(row.get("total", 0))
+            values = (model, calls, total) if self._compact else (
+                model,
+                calls,
                 format_tokens(row.get("input", 0)),
                 format_tokens(row.get("cache", 0)),
                 f"{row.get('cache_hit_rate', 0.0):.1f}%",
                 format_tokens(row.get("output", 0)),
-                extra,
-                format_tokens(row.get("total", 0)),
+                format_tokens(row.get("reasoning", 0)),
+                total,
                 format_currency(row["cost_usd"], currency, rate) if row.get("cost_usd") is not None else "—",
             )
             for col, text in enumerate(values):
@@ -637,13 +646,13 @@ class TokenStatsPanel(QWidget):
                 f"{format_tokens(row.get('context_tokens', 0))} / {format_tokens(limit)} "
                 f"({row.get('context_percent', 0):.1f}%)" if limit else "—"
             )
-            values = (
-                row.get("title") or row.get("id", "")[:12],
-                row.get("model", "unknown"),
-                source_labels.get(row.get("source", ""), row.get("source", "")),
-                format_tokens(row.get("total_tokens", 0)),
-                ctx_text,
-                row.get("last_active", ""),
+            title = row.get("title") or row.get("id", "")[:12]
+            source = row.get("source", "")
+            source = source_labels.get(source, source)
+            total = format_tokens(row.get("total_tokens", 0))
+            last_active = row.get("last_active", "")
+            values = (title, source, total, last_active) if self._compact else (
+                title, row.get("model", "unknown"), source, total, ctx_text, last_active,
             )
             for col, text in enumerate(values):
                 item = QTableWidgetItem(str(text))
@@ -656,13 +665,15 @@ class TokenStatsPanel(QWidget):
         table = self.daily_table
         table.setRowCount(len(rows))
         for idx, row in enumerate(rows):
-            values = (
-                row.get("date", ""),
-                f"{row.get('calls', 0):,}",
+            date = row.get("date", "")
+            calls = f"{row.get('calls', 0):,}"
+            total = format_tokens(row.get("total", 0))
+            values = (date, calls, total) if self._compact else (
+                date, calls,
                 format_tokens(row.get("input", 0)),
                 format_tokens(row.get("cache", 0)),
                 format_tokens(row.get("output", 0)),
-                format_tokens(row.get("total", 0)),
+                total,
                 format_currency(row["cost_usd"], currency, rate) if row.get("cost_usd") is not None else "—",
             )
             for col, text in enumerate(values):
@@ -698,7 +709,44 @@ class TokenStatsPanel(QWidget):
     def import_data(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "导入此客户端的用量记录", "", "JSON 文件 (*.json)")
         if path:
-            self._start_scan(Path(path))
+            source = Path(path)
+            self._start_work(
+                lambda: preview_extra_usage(self.mode, source, workspace_root=self.workspace_root),
+                "正在检查用量文件…",
+                lambda preview: self._confirm_import(source, preview),
+            )
+
+    def _confirm_import(self, source: Path, preview: ExtraUsageImportPreview) -> None:
+        label = "Claude 桌面端" if self.mode == "claude_desktop" else "DeepSeek Harness"
+        date_range = preview.first_date
+        if preview.last_date != preview.first_date:
+            date_range += " 至 " + preview.last_date
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("预览用量导入")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"{label} · {preview.record_count:,} 条用量记录\n日期 {date_range}")
+        description = (
+            f"当前有 {preview.existing_count:,} 条记录。追加将新增 {preview.append_count:,} 条，"
+            f"跳过 {preview.duplicate_count:,} 条重复记录。替换将用本文件覆盖该客户端的已有记录。"
+        )
+        if preview.append_conflict_count:
+            description += f" 有 {preview.append_conflict_count:,} 条调用编号冲突，请检查源文件或选择替换。"
+        dialog.setInformativeText(description)
+        append = dialog.addButton("追加记录", QMessageBox.ButtonRole.AcceptRole)
+        replace = dialog.addButton("替换全部记录", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        append.setEnabled(preview.append_conflict_count == 0)
+        dialog.setDefaultButton(append if append.isEnabled() else cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        chosen = dialog.clickedButton()
+        dialog.deleteLater()
+        if chosen is append:
+            self._start_scan((source, "append", preview))
+        elif chosen is replace:
+            self._start_scan((source, "replace", preview))
+        elif not self._stopping:
+            self.status_label.setText("已取消导入，原记录已保留。")
 
     def save_import_template(self) -> None:
         name = f"Omini-{self._export_name}-Usage-Template.json"
@@ -716,6 +764,7 @@ class TokenStatsPanel(QWidget):
                 "cached_input_tokens": 0,
                 "reasoning_tokens": 0,
                 "session_id": "session-id",
+                "call_id": "unique-call-id",
             },
         }
         try:

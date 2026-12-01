@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QSignalBlocker, Qt
+from PySide6.QtCore import QLockFile, QSignalBlocker, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -13,6 +13,11 @@ from PySide6.QtWidgets import (
 )
 
 from assistant_data import READ_ERRORS, read_protected, write_protected
+
+
+_UNTITLED = "未命名提示词"
+_EMPTY_PROMPT = {"title": "", "body": ""}
+_AUTOSAVE_DELAY_MS = 650
 
 
 def _valid_library(data: dict) -> bool:
@@ -40,7 +45,8 @@ class PromptLibraryStore:
     def _read(self) -> tuple[dict, str]:
         return read_protected(self.path, {"prompts": {}}, _valid_library)
 
-    def update(self, prompt_id: str, value: dict | None) -> None:
+    def update(self, prompt_id: str, value: dict | None, *, expected: dict | None) -> tuple[str, bool]:
+        """Return the resulting prompt ID and whether the loaded version had changed."""
         if not self.writable:
             raise ValueError(self.notice)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,12 +56,22 @@ class PromptLibraryStore:
         try:
             data, recovered = self._read()
             prompts = data["prompts"]
+            previous = prompts.get(prompt_id)
+            conflict = previous != expected and previous != value
+            if conflict and value is None:
+                self.prompts = prompts
+                return prompt_id, True
+            if conflict:
+                prompt_id = uuid4().hex
+                value = {**value, "title": value["title"] + "（冲突副本）"}
             if value is None:
                 prompts.pop(prompt_id, None)
             else:
                 prompts[prompt_id] = value
-            write_protected(self.path, data, recovered=bool(recovered))
+            if conflict or previous != value or recovered:
+                write_protected(self.path, data, recovered=bool(recovered))
             self.prompts = prompts
+            return prompt_id, conflict
         finally:
             lock.unlock()
 
@@ -65,6 +81,11 @@ class PromptLibraryPage(QWidget):
         super().__init__(parent)
         self._store = PromptLibraryStore(data_dir)
         self._active_id: str | None = None
+        self._baseline: dict | None = None
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(_AUTOSAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self.flush)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 22, 28, 20)
@@ -102,6 +123,10 @@ class PromptLibraryPage(QWidget):
 
         editor_group = QGroupBox("编辑提示词")
         editor_layout = QVBoxLayout(editor_group)
+        self.filter_notice = QLabel("当前打开的提示词未匹配搜索。可从左侧打开搜索结果。")
+        self.filter_notice.setObjectName("muted")
+        self.filter_notice.setWordWrap(True)
+        editor_layout.addWidget(self.filter_notice)
         self.title = QLineEdit()
         self.title.setAccessibleName("提示词标题")
         self.title.setPlaceholderText("标题")
@@ -131,6 +156,7 @@ class PromptLibraryPage(QWidget):
         layout.addWidget(self.status)
 
         self.search.textChanged.connect(self._refresh_list)
+        self.search.returnPressed.connect(self._open_first_search_match)
         self.prompt_list.currentItemChanged.connect(self._select_prompt)
         self.title.textChanged.connect(self._editor_changed)
         self.body.textChanged.connect(self._editor_changed)
@@ -156,15 +182,25 @@ class PromptLibraryPage(QWidget):
                     self.prompt_list.setCurrentItem(item)
         self.empty_label.setText("没有匹配的提示词。" if query else "尚未添加提示词。")
         self.empty_label.setVisible(self._store.writable and self.prompt_list.count() == 0)
+        self.filter_notice.setVisible(bool(query and self._active_id and self.prompt_list.currentItem() is None))
+
+    def _open_first_search_match(self) -> None:
+        first = self.prompt_list.item(0)
+        if first is not None:
+            prompt_id = first.data(Qt.ItemDataRole.UserRole)
+            self.prompt_list.setCurrentItem(first)
+            if self._active_id == prompt_id:
+                self.prompt_list.setFocus()
 
     def _open_first_match(self) -> None:
         self._refresh_list()
         first = self.prompt_list.item(0)
         self._open_editor(first.data(Qt.ItemDataRole.UserRole) if first is not None else None)
 
-    def _open_editor(self, prompt_id: str | None) -> None:
-        self._active_id = prompt_id
-        value = self._store.prompts.get(prompt_id, {})
+    def _open_editor(self, prompt_id: str | None, *, new=False) -> None:
+        self._baseline = self._store.prompts.get(prompt_id)
+        self._active_id = prompt_id if new or self._baseline is not None else None
+        value = self._baseline or _EMPTY_PROMPT
         with QSignalBlocker(self.title), QSignalBlocker(self.body):
             self.title.setText(value.get("title", ""))
             self.body.setPlainText(value.get("body", ""))
@@ -183,28 +219,34 @@ class PromptLibraryPage(QWidget):
             self._refresh_list()
 
     def new_prompt(self) -> None:
+        previous_id = self._active_id
         if self.flush():
+            saved_conflict_copy = self._active_id != previous_id
             self.search.clear()
-            self._open_editor(uuid4().hex)
-            self.status.clear()
+            self._open_editor(uuid4().hex, new=True)
+            if not saved_conflict_copy:
+                self.status.clear()
             self.title.setFocus()
 
     def _editor_value(self) -> dict:
-        return {"title": self.title.text().strip(), "body": self._body_text()}
+        title = self.title.text().strip()
+        body = self._body_text()
+        if not title and (self._baseline is not None or body):
+            title = _UNTITLED
+        return {"title": title, "body": body}
 
     def _body_text(self) -> str:
         # Qt uses paragraph separators internally and normalizes spaces in toPlainText().
         return self.body.document().toRawText().replace("\u2029", "\n")
 
     def _has_edits(self, value: dict) -> bool:
-        if self._active_id is None:
-            return False
-        saved = self._store.prompts.get(self._active_id, {"title": "", "body": ""})
-        return value != saved
+        saved = self._baseline or _EMPTY_PROMPT
+        return self._active_id is not None and any(value[key] != saved[key] for key in _EMPTY_PROMPT)
 
     def _update_controls(self) -> None:
         has_prompt = self._active_id is not None
         self.title.setEnabled(has_prompt)
+        self.title.setPlaceholderText(_UNTITLED if self._baseline is not None else "标题")
         self.body.setEnabled(has_prompt)
         value = self._editor_value()
         self.save_button.setEnabled(self._has_edits(value))
@@ -214,27 +256,31 @@ class PromptLibraryPage(QWidget):
     def _editor_changed(self) -> None:
         self._update_controls()
         if self.save_button.isEnabled():
-            self.status.setText("有未保存的更改。切换提示词或离开页面时会自动保存。")
-        elif self._active_id is not None:
-            self.status.clear()
+            self._save_timer.start()
+            self.status.setText("有未保存的更改，稍后自动保存。")
+        else:
+            self._save_timer.stop()
+            if self._active_id is not None:
+                self.status.clear()
 
     def flush(self) -> bool:
-        """Save pending edits before switching prompts or closing the desktop window."""
+        """Save pending edits on demand or when the idle timer fires."""
+        self._save_timer.stop()
         value = self._editor_value()
-        if not self._has_edits(value):
+        if self._active_id is None or not self._has_edits(value):
             return True
-        if not value["title"]:
-            value["title"] = "未命名提示词"
         try:
-            self._store.update(self._active_id, value)
+            self._active_id, conflict = self._store.update(self._active_id, value, expected=self._baseline)
         except READ_ERRORS:
             self.status.setText("提示词保存失败，当前编辑已保留。请重试。")
             return False
-        with QSignalBlocker(self.title):
-            self.title.setText(value["title"])
+        self._baseline = self._store.prompts[self._active_id]
+        if conflict:
+            with QSignalBlocker(self.title):
+                self.title.setText(self._baseline["title"])
         self._refresh_list()
         self._update_controls()
-        self.status.setText("已保存提示词。")
+        self.status.setText("原提示词已在其他窗口更新或删除。你的编辑已另存为冲突副本。" if conflict else "已保存提示词。")
         return True
 
     def _copy_prompt(self) -> None:
@@ -245,17 +291,34 @@ class PromptLibraryPage(QWidget):
         prompt_id = self._active_id
         if prompt_id is None:
             return
-        if QMessageBox.question(
-            self, "删除提示词", "确定删除这篇提示词吗？",
+        autosave_pending = self._save_timer.isActive()
+        self._save_timer.stop()
+        title = self._editor_value()["title"] or _UNTITLED
+        confirmation = QMessageBox(
+            QMessageBox.Icon.Question, "删除提示词", f"确定删除「{title}」吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
+            self,
+        )
+        confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        confirmed = confirmation.exec() == QMessageBox.StandardButton.Yes
+        confirmation.deleteLater()
+        if not confirmed:
+            if autosave_pending:
+                self._save_timer.start()
             return
         try:
-            if prompt_id in self._store.prompts:
-                self._store.update(prompt_id, None)
+            conflict = False
+            if self._baseline is not None:
+                _, conflict = self._store.update(prompt_id, None, expected=self._baseline)
         except READ_ERRORS:
             self.status.setText("提示词删除失败，请重试。")
+            return
+        if conflict:
+            if self.flush():
+                preserved = self._active_id != prompt_id
+                self._open_editor(prompt_id)
+                self.status.setText("已保留其他窗口更新后的提示词。" + ("你的编辑已另存为冲突副本。" if preserved else ""))
             return
         self._open_first_match()
         self.status.setText("已删除提示词。")

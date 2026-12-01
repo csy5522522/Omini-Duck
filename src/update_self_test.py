@@ -172,6 +172,21 @@ def run_update_test(app_module):
                 report["confirmed_local_handoff"] = len(received) == 1 and received[0].path == fixture
                 verify_installer(received[0])
 
+                upgrade = fixture.with_name(f"Omini工具箱-{next_version}-Setup.exe")
+                upgrade.write_bytes(payload)
+                upgrade.with_suffix(".exe.sha256").write_text(
+                    f"{digest}  {upgrade.name}\n", encoding="utf-8-sig"
+                )
+                updater._windows_installer_metadata = lambda _path: ("Omini工具箱", next_version)
+                controller.verify_local(upgrade)
+                wait_for(lambda: controller.message is not None)
+                report["offline_local_upgrade_confirmation"] = (
+                    controller.message.windowTitle() == "本地安装包已准备好"
+                    and f"升级到 v{next_version}" in controller.message.text()
+                    and len(requests) == calls_before_local and window.pending_update is None
+                )
+                controller.message.button(QMessageBox.StandardButton.No).click()
+
                 image_path = os.environ.get("OMINI_SELF_TEST_IMAGE")
                 if image_path:
                     from desktop_theme import apply_desktop_theme

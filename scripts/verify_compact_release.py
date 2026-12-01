@@ -23,7 +23,10 @@ def main():
     parser.add_argument('release', type=Path)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--skip-ui', action='store_true', help='Only check packaged files after a separate UI run')
+    parser.add_argument('--expected-version', help='Check the version reported by the packaged application')
     args = parser.parse_args()
+    if args.skip_ui and args.expected_version:
+        parser.error('--expected-version needs the packaged desktop self-test')
     release = args.release.resolve()
     executable = release / 'Omini工具箱.exe'
     report = {'ok': False, 'release': str(release)}
@@ -64,6 +67,10 @@ def main():
                 assert all(data.get(key) for key in ('single_ai_window', 'ai_sidebar_navigation', 'version_update_button',
                                                     'theme_toggle_persistence', 'legacy_local_data_preserved',
                                                     'welcome_page', 'tray_launch_presets')), data
+                if args.expected_version:
+                    assert data.get('app_version') == args.expected_version, data
+                    checks['packaged_app_version'] = True
+                    report['app_version'] = data['app_version']
             if name == 'ai-assistants':
                 assert data.get('unified_run_log') and data.get('codex_launch_environments'), data
                 assert data.get('rolling_run_log_and_tail_follow'), data

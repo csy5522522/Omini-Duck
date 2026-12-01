@@ -169,6 +169,19 @@ class DesktopShellTests(unittest.TestCase):
         restored.set_sidebar_collapsed(False)
         self.assertEqual(restored.sidebar.width(), expanded_width)
 
+    def test_restore_from_tray_preserves_maximized_state(self):
+        window = self.create_window()
+        window.showMaximized()
+        self.qt.processEvents()
+        window.hide()
+        window.restore_window()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window.isMaximized())
+        window.setWindowState(window.windowState() | Qt.WindowState.WindowMinimized)
+        window.restore_window()
+        self.assertFalse(window.isMinimized())
+        self.assertTrue(window.isMaximized())
+
     def test_tray_dispatches_saved_presets_and_opens_run_logs(self):
         window = self.create_window()
         page = window.ai_assistants_page

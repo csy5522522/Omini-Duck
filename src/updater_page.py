@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QProgressDialog, QPushButton, QVBoxLayout,
 )
 
-from updater import GitHubUpdater, UpdateCancelled, UpdateError, find_local_installer, local_installer
+from updater import GitHubUpdater, UpdateCancelled, UpdateError, find_local_installer, local_installer, version_tuple
 
 
 class InstallCenter(QDialog):
@@ -27,7 +27,7 @@ class InstallCenter(QDialog):
 
         local = QGroupBox("本地安装包")
         local_layout = QVBoxLayout(local)
-        detail = QLabel(path.name if path else "选择安装包，校验文件需放在同一目录。")
+        detail = QLabel(path.name if path else "选择当前版本或新版安装包，校验文件需放在同一目录。")
         detail.setObjectName("muted")
         detail.setTextFormat(Qt.TextFormat.PlainText)
         detail.setWordWrap(True)
@@ -231,8 +231,11 @@ class DesktopUpdateController(QObject):
             title = "本地安装包校验失败" if worker.local_path is not None else "更新失败"
             self.show_message(QMessageBox.Icon.Warning, title, worker.error)
         elif worker.local_path is not None:
+            target = worker.result.version
+            action = (f"升级到 v{target}" if version_tuple(target) > version_tuple(self.version)
+                      else f"重新安装 v{target}")
             self.show_message(QMessageBox.Icon.Information, "本地安装包已准备好",
-                              f"已核对 v{worker.result.version} 安装包的完整性。现在退出工具箱并重新安装？",
+                              f"已核对 v{target} 安装包的完整性。现在退出工具箱并{action}？",
                               worker.result)
         elif worker.result is None:
             self.show_message(QMessageBox.Icon.Information, "暂无更新",

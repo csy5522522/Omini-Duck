@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from heapq import nlargest
 import json
 import math
 from pathlib import Path
@@ -55,16 +57,6 @@ DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     "o3": 200_000,
     "o4-mini": 200_000,
 }
-
-CONTEXT_LIMIT_PRESETS = (128_000, 200_000, 256_000, 512_000, 1_000_000)
-
-_TEXT_EXTENSIONS = frozenset({
-    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonl", ".yaml", ".yml",
-    ".toml", ".ini", ".cfg", ".xml", ".html", ".css", ".scss", ".sql", ".sh", ".ps1", ".cmd",
-    ".bat", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php",
-    ".csv", ".log", ".iss", ".spec",
-})
-
 
 def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool) or value is None:
@@ -206,7 +198,7 @@ def _date_in_period(date_str: str, period: str, now: datetime) -> bool:
         return True
     if not date_str or len(date_str) < 10:
         return False
-    return date_str[:10] >= start.strftime("%Y-%m-%d")
+    return start.strftime("%Y-%m-%d") <= date_str[:10] <= now.strftime("%Y-%m-%d")
 
 
 def _estimate_text_tokens(text: str) -> int:
@@ -257,52 +249,6 @@ def _read_antigravity_summaries(ag_dir: Path) -> dict[str, dict[str, Any]]:
     except (sqlite3.Error, OSError):
         return {}
     return result
-
-
-def _scan_conversation_attachments(conv_dir: Path) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    if not conv_dir.is_dir():
-        return items
-    try:
-        for path in sorted(conv_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(conv_dir).as_posix()
-            if rel.startswith(".system_generated/"):
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            ext = path.suffix.lower()
-            if ext in _TEXT_EXTENSIONS and size <= 2 * 1024 * 1024:
-                try:
-                    est = _estimate_text_tokens(path.read_text(encoding="utf-8", errors="replace"))
-                    kind = "文本/代码"
-                except OSError:
-                    est = max(1, size // 4)
-                    kind = "文件"
-            elif ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-                est = 768
-                kind = "图片"
-            elif ext == ".pdf":
-                est = max(256, size // 6)
-                kind = "PDF"
-            else:
-                est = max(1, size // 8)
-                kind = "二进制/附件"
-            items.append({
-                "name": rel,
-                "size_bytes": size,
-                "estimated_tokens": est,
-                "kind": kind,
-            })
-            if len(items) >= 60:
-                break
-    except OSError:
-        pass
-    items.sort(key=lambda entry: entry["estimated_tokens"], reverse=True)
-    return items
 
 
 def _parse_antigravity_transcript(
@@ -408,15 +354,17 @@ def _parse_antigravity_transcript(
                             if est_tps <= 500.0:
                                 duration = delta
                                 tps = est_tps
+                    sample = None
                     if tps > 0 and out > 0:
-                        speed_samples.append({
+                        sample = {
                             "step_index": step_index,
                             "model": model or latest_model or "unknown",
                             "output_tokens": out,
                             "duration_sec": round(duration, 2),
                             "ttft_sec": round(ttft, 2),
                             "tps": round(tps, 1),
-                        })
+                        }
+                        speed_samples.append(sample)
 
                     steps.append({
                         "call_id": call_key,
@@ -431,6 +379,7 @@ def _parse_antigravity_transcript(
                         "date": ts.strftime("%Y-%m-%d") if ts else "",
                         "source": call_source if call_source != "unknown" else session_source,
                         "speed_tps": round(tps, 1) if out > 0 else 0.0,
+                        "speed": sample,
                     })
 
                 if ts is not None:
@@ -499,6 +448,144 @@ def _load_json_quiet(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _antigravity_call_records(ledger):
+    entries = ledger.get("calls")
+    if not isinstance(entries, dict):
+        return {}
+    return {str(entry.get("callId") or key): entry for key, entry in entries.items() if isinstance(entry, dict)}
+
+
+def _antigravity_call_session(call_id, call):
+    return str(call.get("cascadeId") or call_id.rpartition("#")[0])
+
+
+def _antigravity_ledger_sources(ledger_calls):
+    sources: dict[str, set[str]] = {}
+    for call_id, entry in ledger_calls.items():
+        conv_id = _antigravity_call_session(call_id, entry)
+        src = _antigravity_source(entry.get("source"))
+        if conv_id and src != "unknown":
+            sources.setdefault(conv_id, set()).add(src)
+    return sources
+
+
+def _antigravity_session_source(source, known_sources):
+    source = _antigravity_source(source)
+    if source == "unknown" and len(known_sources) == 1:
+        return next(iter(known_sources))
+    return "unknown" if known_sources - {source} else source
+
+
+@lru_cache(maxsize=4)
+def _cached_antigravity_ledger_sources(path: Path, _modified_ns: int, _size: int):
+    return _antigravity_ledger_sources(_antigravity_call_records(_load_json_quiet(path)))
+
+
+_CONTEXT_TAIL_BYTES = 1024 * 1024
+
+
+def _read_last_antigravity_context(transcript: Path) -> tuple[int, str, datetime | None] | None:
+    with transcript.open("rb") as stream:
+        start = max(0, stream.seek(0, 2) - _CONTEXT_TAIL_BYTES)
+        stream.seek(start)
+        data = stream.read(_CONTEXT_TAIL_BYTES)
+    lines = data.splitlines()
+    if start:
+        lines = lines[1:]
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        context = sum(max(0, _safe_int(entry.get(key))) for key in ("input_tokens", "cache_read_tokens", "output_tokens"))
+        if context:
+            model = str(entry.get("model") or "unknown")
+            return context, model, parse_iso_timestamp(entry.get("created_at"))
+    return None
+
+
+def read_latest_antigravity_context(*, ag_dir=None, custom_context_limits=None) -> dict[str, Any] | None:
+    """Read the latest bounded desktop transcript tail without loading its full history."""
+    root = Path(ag_dir) if ag_dir is not None else _default_antigravity_dir()
+    summaries = _read_antigravity_summaries(root)
+    ledger_path = root / "pricing_ledger_v1.json"
+    try:
+        ledger_info = ledger_path.stat()
+        ledger_sources = _cached_antigravity_ledger_sources(ledger_path, ledger_info.st_mtime_ns, ledger_info.st_size)
+    except OSError:
+        ledger_sources = {}
+
+    candidates = []
+    for conv_id in summaries.keys() | ledger_sources.keys():
+        if not conv_id or Path(conv_id).name != conv_id or conv_id in (".", ".."):
+            continue
+        classified = _antigravity_session_source(summaries.get(conv_id, {}).get("source"), ledger_sources.get(conv_id, set()))
+        if classified != "desktop":
+            continue
+        transcript = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            modified = transcript.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((modified, transcript))
+
+    for modified, transcript in nlargest(8, candidates, key=lambda item: item[0]):
+        try:
+            snapshot = _read_last_antigravity_context(transcript)
+        except OSError:
+            continue
+        if snapshot is not None:
+            context, model, timestamp = snapshot
+            limit = default_context_window(model, custom_context_limits)
+            last_active = timestamp or datetime.fromtimestamp(modified).astimezone()
+            return {
+                "context_tokens": context, "context_limit": limit,
+                "context_percent": round(min(999.0, context / limit * 100.0), 1),
+                "model": model, "last_active": last_active.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+    return None
+
+
+def _antigravity_session_row(calls, parsed, summary, source_filter, period, custom_context_limits):
+    latest = max(calls, key=lambda c: (c["date"], c["timestamp"].timestamp() if c["timestamp"] else 0))
+    conversation_id = latest["conversation_id"]
+    measured_sources = {call["source"] for call in calls}
+    source = next(iter(measured_sources)) if len(measured_sources) == 1 else "unknown"
+    if source_filter == "all" and parsed:
+        source = parsed["source"]
+    full_transcript = bool(parsed) and period == "all" and (source_filter == "all" or parsed["source"] == source_filter)
+    model = latest["model"]
+    context = latest["total_tokens"] if latest.get("is_transcript") else 0
+    limit = default_context_window(model, custom_context_limits) if context > 0 else 0
+    speeds = [call["speed_tps"] for call in calls if call["speed_tps"] > 0]
+    last_active = latest["timestamp"].strftime("%Y-%m-%d %H:%M:%S") if latest["timestamp"] else latest["date"]
+    return {
+        "id": conversation_id,
+        "title": parsed.get("title") or summary.get("title") or conversation_id[:12],
+        "model": model,
+        "workspace": parsed.get("workspace") or summary.get("workspace") or "",
+        "source": source,
+        "last_active": last_active,
+        "total_tokens": sum(call["total_tokens"] for call in calls),
+        "input_tokens": sum(call["input_tokens"] for call in calls),
+        "cache_tokens": sum(call["cache_read_tokens"] for call in calls),
+        "output_tokens": sum(call["output_tokens"] for call in calls),
+        "context_tokens": context,
+        "context_limit": limit,
+        "context_percent": round(min(999.0, context / limit * 100.0), 1) if limit else 0.0,
+        "user_steps": parsed.get("user_steps") if full_transcript else None,
+        "model_steps": len(calls),
+        "tool_calls_count": parsed.get("tool_calls_count") if full_transcript else None,
+        "checkpoints": parsed.get("checkpoints") if full_transcript else None,
+        "avg_tps": parsed["avg_tps"] if full_transcript else round(sum(speeds) / len(speeds), 1) if speeds else 0.0,
+        "last_speed": parsed["last_speed"] if full_transcript else latest.get("speed"),
+        "composition": parsed.get("composition", {}) if full_transcript else {},
+        "transcript_path": parsed.get("transcript_path", ""),
+    }
+
+
 def scan_antigravity_usage(
     *,
     ag_dir: Path | None = None,
@@ -515,19 +602,10 @@ def scan_antigravity_usage(
     ledger = _load_json_quiet(root / "pricing_ledger_v1.json")
     archive = _load_json_quiet(root / "token_usage_archive_v2.json")
 
-    ledger_entries = ledger.get("calls") if isinstance(ledger.get("calls"), dict) else {}
-    ledger_calls = {
-        str(entry.get("callId") or key): entry for key, entry in ledger_entries.items()
-        if isinstance(entry, dict)
-    }
-    ledger_sources: dict[str, set[str]] = {}
-    for call_id, entry in ledger_calls.items():
-        conv_id = str(entry.get("cascadeId") or (call_id.rsplit("#", 1)[0] if "#" in call_id else ""))
-        src = _antigravity_source(entry.get("source"))
-        if conv_id and src != "unknown":
-            ledger_sources.setdefault(conv_id, set()).add(src)
+    ledger_calls = _antigravity_call_records(ledger)
+    ledger_sources = _antigravity_ledger_sources(ledger_calls)
 
-    sessions: list[dict[str, Any]] = []
+    sessions: dict[str, dict[str, Any]] = {}
     seen_call_ids: set[str] = set()
     all_calls: list[dict[str, Any]] = []
 
@@ -536,13 +614,7 @@ def scan_antigravity_usage(
         for transcript in brain_dir.glob("*/.system_generated/logs/transcript.jsonl"):
             conv_id = transcript.parent.parent.parent.name
             summary = summaries.get(conv_id, {})
-            src = _antigravity_source(summary.get("source"))
-            known_sources = ledger_sources.get(conv_id, set())
-            if src != "unknown" and known_sources - {src}:
-                # The whole-session totals cannot be assigned to either client.
-                src = "unknown"
-            elif src == "unknown" and len(known_sources) == 1:
-                src = next(iter(known_sources))
+            src = _antigravity_session_source(summary.get("source"), ledger_sources.get(conv_id, set()))
             parsed = _parse_antigravity_transcript(
                 transcript,
                 conv_id=conv_id,
@@ -550,12 +622,10 @@ def scan_antigravity_usage(
                 session_source=src,
                 ledger_calls=ledger_calls,
             )
-            limit = default_context_window(parsed["model"], custom_context_limits)
-            parsed["context_limit"] = limit
-            parsed["context_percent"] = round(min(999.0, parsed["latest_context_tokens"] / max(1, limit) * 100.0), 1)
-            sessions.append(parsed)
+            sessions[conv_id] = parsed
             for step in parsed["steps"]:
                 seen_call_ids.add(step["call_id"])
+                step["is_transcript"] = True
                 all_calls.append(step)
 
     # Backfill older calls recorded in pricing_ledger_v1.json that are no longer in brain/
@@ -569,13 +639,13 @@ def scan_antigravity_usage(
         if total <= 0:
             continue
         ts = parse_iso_timestamp(entry.get("created_at"))
-        date_str = str(entry.get("date") or (ts.strftime("%Y-%m-%d") if ts else ""))
+        date_str = ts.strftime("%Y-%m-%d") if ts else str(entry.get("date") or "")
         speed = entry.get("speedArchive")
         speed_tps = _safe_float(speed.get("streamingTps") or speed.get("tps")) if isinstance(speed, dict) else 0.0
         model = str(entry.get("model") or entry.get("modelKey") or entry.get("requestedModel") or "unknown")
         all_calls.append({
             "call_id": call_key,
-            "conversation_id": str(entry.get("cascadeId") or ""),
+            "conversation_id": _antigravity_call_session(call_key, entry),
             "model": model,
             "input_tokens": inp,
             "cache_read_tokens": cache,
@@ -589,12 +659,9 @@ def scan_antigravity_usage(
             "speed_tps": speed_tps,
         })
 
-    if source_filter in ("desktop", "cli"):
-        sessions = [session for session in sessions if session["source"] == source_filter]
-    sessions.sort(key=lambda item: item["last_active"], reverse=True)
-
     # Aggregate daily, model, source, and totals
     daily_all: dict[str, dict[str, Any]] = {}
+    observed_source_days: set[tuple[str, str]] = set()
     daily_period: dict[str, dict[str, Any]] = {}
     models_map: dict[str, dict[str, Any]] = {}
     sources_map = {
@@ -602,7 +669,7 @@ def scan_antigravity_usage(
         for src in ("desktop", "cli", "unknown")
     }
     model_speeds: dict[str, list[float]] = {}
-    period_sessions: set[str] = set()
+    period_sessions: dict[str, list[dict[str, Any]]] = {}
     total_input = total_cache = total_output = total_tokens = total_calls = 0
     total_cost_usd = 0.0
     priced_calls = 0
@@ -617,6 +684,7 @@ def scan_antigravity_usage(
         out = _safe_int(call.get("output_tokens"))
         tot = _safe_int(call.get("total_tokens"), inp + cache + out)
         if date_str:
+            observed_source_days.add((src, date_str))
             bucket = daily_all.setdefault(date_str, {"date": date_str, "input": 0, "cache": 0, "output": 0, "total": 0, "calls": 0, "cost_usd": 0.0})
             bucket["input"] += inp
             bucket["cache"] += cache
@@ -647,8 +715,8 @@ def scan_antigravity_usage(
         total_cost_usd += cost
         if priced:
             priced_calls += 1
-        if call.get("conversation_id"):
-            period_sessions.add(call["conversation_id"])
+        if call["conversation_id"]:
+            period_sessions.setdefault(call["conversation_id"], []).append(call)
 
         sources_map[src]["input"] += inp
         sources_map[src]["cache"] += cache
@@ -687,7 +755,7 @@ def scan_antigravity_usage(
         row["cache_hit_rate"] = round(row["cache"] / prompt_sum * 100.0, 1) if prompt_sum > 0 else 0.0
         row["cost_usd"] = round(row["cost_usd"], 4)
 
-    # Also backfill daily_all from archive if there were pre-transcript days
+    # A day-level archive can fill a missing source/day, but cannot safely overlap a measured one.
     if isinstance(archive.get("dailyMapBySource"), dict):
         for src in ("desktop", "cli", "unknown"):
             if source_filter in ("desktop", "cli") and src != source_filter:
@@ -696,24 +764,26 @@ def scan_antigravity_usage(
             if not isinstance(src_map, dict):
                 continue
             for date_str, item in src_map.items():
-                if not isinstance(item, dict) or date_str in daily_all:
+                if not isinstance(item, dict) or (src, date_str) in observed_source_days:
                     continue
                 tot = _safe_int(item.get("total"))
                 if tot > 0:
-                    daily_all[date_str] = {
-                        "date": date_str,
-                        "input": _safe_int(item.get("input")),
-                        "cache": _safe_int(item.get("cache")),
-                        "output": _safe_int(item.get("output")),
-                        "total": tot,
-                        "calls": _safe_int(item.get("steps")),
-                        "cost_usd": 0.0,
-                    }
+                    bucket = daily_all.setdefault(date_str, {"date": date_str, "input": 0, "cache": 0, "output": 0,
+                                                              "total": 0, "calls": 0, "cost_usd": 0.0})
+                    for key in ("input", "cache", "output", "total"):
+                        bucket[key] += _safe_int(item.get(key))
+                    bucket["calls"] += _safe_int(item.get("steps"))
 
     prompt_total = total_input + total_cache
     cache_hit_rate = round(total_cache / prompt_total * 100.0, 1) if prompt_total > 0 else 0.0
 
     plan_status = archive.get("planStatus") if isinstance(archive.get("planStatus"), dict) else {}
+    session_rows = [
+        _antigravity_session_row(calls, sessions.get(conv_id, {}), summaries.get(conv_id, {}), source_filter,
+                                 period, custom_context_limits)
+        for conv_id, calls in period_sessions.items()
+    ]
+    session_rows.sort(key=lambda row: row["last_active"], reverse=True)
     return {
         "kind": "antigravity",
         "period": period,
@@ -736,45 +806,13 @@ def scan_antigravity_usage(
         "models": sorted(models_map.values(), key=lambda r: r["total"], reverse=True),
         "daily": sorted(daily_period.values(), key=lambda r: r["date"], reverse=True),
         "heatmap": daily_all,
-        "sessions": [
-            {
-                "id": s["conversation_id"],
-                "title": s["title"],
-                "model": s["model"],
-                "workspace": s["workspace"],
-                "source": s["source"],
-                "last_active": s["last_active_text"],
-                "total_tokens": s["total_tokens"],
-                "input_tokens": s["total_input"],
-                "cache_tokens": s["total_cache"],
-                "output_tokens": s["total_output"],
-                "context_tokens": s["latest_context_tokens"],
-                "context_limit": s["context_limit"],
-                "context_percent": s["context_percent"],
-                "user_steps": s["user_steps"],
-                "model_steps": s["model_steps"],
-                "tool_calls_count": s["tool_calls_count"],
-                "checkpoints": s["checkpoints"],
-                "avg_tps": s["avg_tps"],
-                "last_speed": s["last_speed"],
-                "composition": s["composition"],
-                "transcript_path": s["transcript_path"],
-            }
-            for s in sessions[:100]
-        ],
+        "sessions": session_rows[:100],
         "plan_status": {
             "status": str(plan_status.get("status") or ""),
             "tier": str(plan_status.get("tierKey") or plan_status.get("planName") or ""),
         },
         "data_root": str(root),
     }
-
-
-def analyze_antigravity_session_attachments(ag_dir: Path | None, conversation_id: str) -> list[dict[str, Any]]:
-    root = Path(ag_dir) if ag_dir is not None else _default_antigravity_dir()
-    if not conversation_id or "/" in conversation_id or "\\" in conversation_id or ".." in conversation_id:
-        return []
-    return _scan_conversation_attachments(root / "brain" / conversation_id)
 
 
 def discover_codex_homes(extra_root: Path | None = None) -> list[tuple[str, Path]]:
@@ -850,12 +888,10 @@ def scan_codex_usage(
                 session_id = jsonl.stem
                 cwd = ""
                 current_model = "unknown"
-                last_ts: datetime | None = None
+                latest_call: tuple[datetime, str, str, int, int] | None = None
                 prev_total_sig: tuple[int, int, int, int] | None = None
                 sess_input = sess_cache = sess_output = sess_reasoning = sess_total = sess_calls = 0
-                latest_ctx = 0
                 ctx_window = 0
-                in_period_any = False
 
                 try:
                     with jsonl.open("r", encoding="utf-8", errors="replace") as stream:
@@ -873,9 +909,6 @@ def scan_codex_usage(
                             if not isinstance(payload, dict):
                                 continue
                             ts = parse_iso_timestamp(obj.get("timestamp"))
-                            if ts is not None and (last_ts is None or ts > last_ts):
-                                last_ts = ts
-
                             if entry_type == "session_meta":
                                 sid = payload.get("id") or payload.get("session_id")
                                 if isinstance(sid, str) and sid:
@@ -913,7 +946,6 @@ def scan_codex_usage(
                                 if tot <= 0:
                                     continue
 
-                                latest_ctx = raw_inp + out
                                 cw = _safe_int(info.get("model_context_window"))
                                 if cw > 0:
                                     ctx_window = cw
@@ -937,6 +969,11 @@ def scan_codex_usage(
                                 bucket["total"] += tot
                                 bucket["calls"] += 1
 
+                                if not _date_in_period(date_str, period, current_now):
+                                    continue
+
+                                if latest_call is None or event_ts >= latest_call[0]:
+                                    latest_call = (event_ts, current_model, cwd, raw_inp + out, ctx_window)
                                 sess_input += uncached_inp
                                 sess_cache += cached
                                 sess_output += out
@@ -944,10 +981,6 @@ def scan_codex_usage(
                                 sess_total += tot
                                 sess_calls += 1
 
-                                if not _date_in_period(date_str, period, current_now):
-                                    continue
-
-                                in_period_any = True
                                 cost, priced = estimate_cost_usd(
                                     current_model,
                                     input_tokens=uncached_inp,
@@ -1002,18 +1035,14 @@ def scan_codex_usage(
                 except OSError:
                     continue
 
-                if sess_calls > 0 and in_period_any:
-                    if last_ts is None:
-                        try:
-                            last_ts = datetime.fromtimestamp(jsonl.stat().st_mtime).astimezone()
-                        except OSError:
-                            last_ts = current_now
-                    effective_window = ctx_window or default_context_window(current_model)
+                if latest_call is not None:
+                    last_ts, last_model, last_workspace, latest_ctx, last_window = latest_call
+                    effective_window = last_window or default_context_window(last_model)
                     sessions_list.append({
                         "id": session_id,
-                        "title": Path(cwd).name if cwd else session_id[:16],
-                        "model": current_model,
-                        "workspace": cwd,
+                        "title": Path(last_workspace).name if last_workspace else session_id[:16],
+                        "model": last_model,
+                        "workspace": last_workspace,
                         "source": scope,
                         "last_active": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
                         "last_active_ts": last_ts.timestamp(),

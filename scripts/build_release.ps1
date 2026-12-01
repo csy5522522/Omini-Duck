@@ -1,7 +1,8 @@
 param(
     [string]$DistDir = '',
     [string]$WorkDir = '',
-    [string]$Python = ''
+    [string]$Python = '',
+    [switch]$RequirePinnedEngine
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,9 +34,15 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'tools/cli-proxy-api.exe') -PathType Leaf)) {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py')
     }
+    if ($RequirePinnedEngine) {
+        Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $root 'tools/cli-proxy-api.exe'))
+    }
     Invoke-DesktopPython @('-m', 'PyInstaller', '--noconfirm', '--distpath', $dist, '--workpath', $work, $spec)
     $release = Join-Path $dist $appName
     Invoke-DesktopPython @('src/release_packaging.py', '--copy-tools', (Join-Path $release 'tools'))
+    if ($RequirePinnedEngine) {
+        Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $release 'tools/cli-proxy-api.exe'))
+    }
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $release 'README.md') -Force
     Write-Output ('Built: ' + (Join-Path $release ($appName + '.exe')))
 } finally {

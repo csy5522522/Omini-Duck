@@ -204,8 +204,15 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual(find_local_installer("1.1.2"), installed)
         with self.assertRaisesRegex(UpdateError, "另一个文件"):
             local_installer(installed, "1.1.2")
-        with self.assertRaisesRegex(UpdateError, "1.1.1"):
-            local_installer(installed, "1.1.1")
+        checksum.write_text(f"{HASH}  {installed.name}\n", encoding="utf-8-sig")
+        with patch("updater._windows_installer_metadata", return_value=("Omini工具箱", "1.1.2")):
+            self.assertEqual(local_installer(installed, "1.1.1"), Installer(installed, HASH, "1.1.2"))
+            self.assertEqual(local_installer(installed, "1.1.2"), Installer(installed, HASH, "1.1.2"))
+            with self.assertRaisesRegex(UpdateError, "低于当前版本 v1.1.3"):
+                local_installer(installed, "1.1.3")
+        with patch("updater._windows_installer_metadata", return_value=("Omini工具箱", "1.1.1")):
+            with self.assertRaisesRegex(UpdateError, "产品与版本必须匹配 Omini 工具箱 v1.1.2"):
+                local_installer(installed, "1.1.1")
         checksum.unlink()
         with self.assertRaisesRegex(UpdateError, "校验文件"):
             local_installer(installed, "1.1.2")
@@ -226,7 +233,7 @@ class UpdaterTest(unittest.TestCase):
         installer.with_suffix(".exe.sha256").write_text(f"{HASH}  {NAME}\n", encoding="utf-8")
         window = QWidget()
         window.show()
-        controller = DesktopUpdateController("1.1.2", self.root / "ui", window)
+        controller = DesktopUpdateController("1.1.1", self.root / "ui", window)
         requested = []
         controller.install_requested.connect(requested.append)
         try:
@@ -239,6 +246,7 @@ class UpdaterTest(unittest.TestCase):
                 choose.assert_called_once()
                 self.wait_panel(controller)
                 self.assertEqual(controller.message.windowTitle(), "本地安装包已准备好")
+                self.assertIn("升级到 v1.1.2", controller.message.text())
                 self.assertEqual(requested, [])
                 controller.message.button(QMessageBox.StandardButton.Yes).click()
                 self.assertEqual(requested, [Installer(installer, HASH, "1.1.2")])

@@ -127,14 +127,21 @@ def _windows_installer_metadata(path):
     raise UpdateError("安装包缺少 Windows 产品版本信息。")
 
 
-def local_installer(path, version):
-    version = ".".join(map(str, version_tuple(version)))
+def local_installer(path, current_version):
+    current = version_tuple(current_version)
     try:
         path = Path(path).resolve(strict=True)
     except OSError as error:
         raise UpdateError("找不到选中的本地安装包。") from error
-    if not path.is_file() or path.name.casefold() not in {name.casefold() for name in _local_installer_names(version)}:
-        raise UpdateError(f"请选择 Omini 工具箱 v{version} 的安装包。")
+    filename_version = re.search(r"-([0-9]+\.[0-9]+\.[0-9]+)-setup\.exe$", path.name.casefold())
+    if not path.is_file() or not filename_version:
+        raise UpdateError("请选择 Omini 工具箱的正式安装包。")
+    target = version_tuple(filename_version[1])
+    version = ".".join(map(str, target))
+    if path.name.casefold() not in {name.casefold() for name in _local_installer_names(version)}:
+        raise UpdateError("请选择 Omini 工具箱的正式安装包。")
+    if target < current:
+        raise UpdateError(f"安装包 v{version} 低于当前版本 v{'.'.join(map(str, current))}。请选择当前版本或更新版本。")
     sidecar = path.with_name(path.name + ".sha256")
     try:
         with sidecar.open("rb") as stream:

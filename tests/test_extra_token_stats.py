@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from extra_token_stats import import_extra_usage, scan_extra_usage
+from extra_token_stats import import_extra_usage, preview_extra_usage, scan_extra_usage
 
 
 class ExtraTokenStatsTests(unittest.TestCase):
@@ -72,13 +72,55 @@ class ExtraTokenStatsTests(unittest.TestCase):
         self.assertEqual(report["daily"][0]["reasoning"], 10)
         json.dumps(report)
 
-    def test_template_and_unlisted_fields_do_not_enter_the_ledger(self):
-        self.write_usage("claude_desktop", [], example_record=self.call())
-        self.assertEqual(import_extra_usage("claude_desktop", self.source, workspace_root=self.root), 0)
-        self.write_usage("claude_desktop", [self.call(prompt="ignored", response="ignored")])
-        import_extra_usage("claude_desktop", self.source, workspace_root=self.root)
+    def test_empty_template_and_unlisted_fields_do_not_enter_the_ledger(self):
+        self.write_usage("claude_desktop", [self.call(prompt="ignored", response="ignored")], example_record=self.call())
+        preview = preview_extra_usage("claude_desktop", self.source, workspace_root=self.root)
+        import_extra_usage("claude_desktop", self.source, workspace_root=self.root, action="replace", preview=preview)
         snapshot = self.root / "token-usage" / "claude_desktop.json"
         self.assertEqual(json.loads(snapshot.read_text(encoding="utf-8"))["records"], [self.call()])
+        self.write_usage("claude_desktop", [], example_record=self.call())
+        healthy = snapshot.read_bytes()
+        for action in ("append", "replace"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "没有调用记录"):
+                import_extra_usage("claude_desktop", self.source, workspace_root=self.root, action=action)
+        with self.assertRaisesRegex(ValueError, "没有调用记录"):
+            preview_extra_usage("claude_desktop", self.source, workspace_root=self.root)
+        self.assertEqual(snapshot.read_bytes(), healthy)
+
+    def test_append_preserves_distinct_identical_calls_and_skips_overlap(self):
+        mode = "deepseek"
+        same = self.call()
+        older = self.call(timestamp=(self.now - timedelta(days=2)).isoformat(), call_id="old")
+        self.write_usage(mode, [same, self.call(call_id="a"), older])
+        import_extra_usage(mode, self.source, workspace_root=self.root, action="append")
+
+        self.write_usage(mode, [same, same, self.call(call_id="a"), self.call(call_id="b"), older])
+        preview = preview_extra_usage(mode, self.source, workspace_root=self.root)
+        self.assertEqual((preview.client, preview.record_count, preview.existing_count), (mode, 5, 3))
+        self.assertEqual((preview.first_date, preview.last_date), (older["timestamp"][:10], self.now.date().isoformat()))
+        self.assertEqual((preview.append_count, preview.duplicate_count, preview.append_conflict_count), (2, 3, 0))
+        self.assertEqual(import_extra_usage(mode, self.source, workspace_root=self.root, action="append", preview=preview), 2)
+        self.assertEqual(import_extra_usage(mode, self.source, workspace_root=self.root, action="append"), 0)
+        self.assertEqual(scan_extra_usage(mode, workspace_root=self.root)["summary"]["calls"], 5)
+
+    def test_append_conflicts_and_stale_previews_preserve_existing_bytes(self):
+        mode = "deepseek"
+        self.write_usage(mode, [self.call(call_id="same")])
+        import_extra_usage(mode, self.source, workspace_root=self.root, action="replace")
+        snapshot = self.root / "token-usage" / f"{mode}.json"
+        healthy = snapshot.read_bytes()
+
+        self.write_usage(mode, [self.call(call_id="same", model="different")])
+        preview = preview_extra_usage(mode, self.source, workspace_root=self.root)
+        self.assertEqual(preview.append_conflict_count, 1)
+        with self.assertRaisesRegex(ValueError, "call_id.*冲突"):
+            import_extra_usage(mode, self.source, workspace_root=self.root, action="append", preview=preview)
+        self.assertEqual(snapshot.read_bytes(), healthy)
+
+        self.write_usage(mode, [self.call(call_id="other", model="changed again")])
+        with self.assertRaisesRegex(ValueError, "预览后已变更"):
+            import_extra_usage(mode, self.source, workspace_root=self.root, action="replace", preview=preview)
+        self.assertEqual(snapshot.read_bytes(), healthy)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ import winreg
 
 APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{87C65C31-3F6B-4D75-A698-ED691D22FA37}_is1"
 VERIFICATION_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
+PROMPT_FIXTURE = {"title": "升级验证提示词", "body": "升级和卸载后保留这条提示。"}
+TOKEN_FIXTURES = {"claude_desktop": 12345, "deepseek": 23456}
 
 
 def uninstall_entry(app_key=APP_KEY):
@@ -37,18 +39,63 @@ def run(command, environment=None):
         raise RuntimeError(f"Verification command exited with {result.returncode}: {command[0]}" + detail)
 
 
+def installer_version(path):
+    match = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)-Setup\.exe$", path.name, flags=re.IGNORECASE)
+    if not path.is_file() or not match:
+        raise ValueError(f"Expected an existing versioned Windows installer: {path}")
+    return match[1]
+
+
+def seed_desktop_feature_data(data_dir, scratch):
+    from extra_token_stats import import_extra_usage
+    from prompt_library import PromptLibraryStore
+
+    PromptLibraryStore(data_dir).update("installer-verification", PROMPT_FIXTURE, expected=None)
+    for client, expected in TOKEN_FIXTURES.items():
+        usage = scratch / f"{client}-fixture.json"
+        usage.write_text(json.dumps({"client": client, "records": [{
+            "timestamp": "2026-11-01T12:34:00+00:00", "model": f"{client}-fixture",
+            "input_tokens": expected - 34, "output_tokens": 34,
+        }]}), encoding="utf-8")
+        assert import_extra_usage(client, usage, workspace_root=data_dir / "ai-assistants") == 1
+
+
+def verify_desktop_feature_data(data_dir, report, operation):
+    from extra_token_stats import scan_extra_usage
+    from prompt_library import PromptLibraryStore
+
+    prompts = PromptLibraryStore(data_dir).prompts
+    report[f"{operation}_preserves_prompt_library"] = prompts.get("installer-verification") == PROMPT_FIXTURE
+    report[f"{operation}_preserves_imported_token_usage"] = all(
+        scan_extra_usage(client, workspace_root=data_dir / "ai-assistants")["summary"]["total_tokens"] == expected
+        for client, expected in TOKEN_FIXTURES.items()
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installer", type=Path)
     parser.add_argument("--release-dir", type=Path, help="Compare against a release built in a custom directory")
     parser.add_argument("--report-dir", type=Path, help="Write verification reports without replacing earlier ones")
+    parser.add_argument("--previous-installer", type=Path,
+                        help="Install this older official Setup first and verify an in-place upgrade")
     parser.add_argument("--isolated-registration", action="store_true", required=True,
                         help="Use the installer's separate verification AppId, preserving existing installations")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(root / "src"))
     setup = args.installer.resolve()
-    assert setup.is_file()
-    version = re.search(r"(\d+\.\d+\.\d+)-Setup\.exe$", setup.name)[1]
+    version = installer_version(setup)
+    previous = args.previous_installer.resolve() if args.previous_installer else None
+    if previous:
+        from updater import local_installer, version_tuple
+
+        previous_version = installer_version(previous)
+        if version_tuple(previous_version) >= version_tuple(version):
+            parser.error("--previous-installer must be older than the candidate")
+        local_installer(previous, previous_version)
+        local_installer(setup, version)
     source = (args.release_dir or root / f"artifacts/releases/{version}/Omini工具箱").resolve()
     reports = (args.report_dir or root / "artifacts/verification").resolve()
     reports.mkdir(parents=True, exist_ok=True)
@@ -76,13 +123,25 @@ def main():
         synced = temp_root / "my-synced-folder/document.txt"
         synced.parent.mkdir()
         synced.write_text("keep-synced-files", encoding="utf-8")
+        user_data = data.parent.parent
         installed = False
         try:
-            command = [str(setup), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/TASKS=",
-                       f"/DIR={target}", f"/GROUP={group}", f"/LOG={reports / 'installer-install.log'}"]
-            command.extend(["/OMINIVERIFY=1", "/NOCLOSEAPPLICATIONS"])
-            run(command, environment)
+            switches = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/TASKS=",
+                        f"/DIR={target}", f"/GROUP={group}", "/OMINIVERIFY=1", "/NOCLOSEAPPLICATIONS"]
+            command = [str(setup), *switches, f"/LOG={reports / 'installer-install.log'}"]
+            if previous:
+                installed = True
+                run([str(previous), *switches, f"/LOG={reports / 'installer-previous.log'}"], environment)
+                entry = uninstall_entry(app_key)
+                assert entry and Path(entry["InstallLocation"]).resolve() == target.resolve()
+                assert entry["DisplayVersion"] == previous_version, entry
+                assert (target / "Omini工具箱.exe").is_file()
+            seed_desktop_feature_data(user_data, temp_root)
             installed = True
+            run(command, environment)
+            if previous:
+                report["previous_version_upgraded_in_place"] = True
+            verify_desktop_feature_data(user_data, report, "upgrade")
             entry = uninstall_entry(app_key)
             assert entry and Path(entry["InstallLocation"]).resolve() == target.resolve()
             report["installed_app_registration"] = entry["DisplayName"] == "Omini工具箱" and entry["DisplayVersion"] == version
@@ -129,6 +188,8 @@ def main():
                 "theme_toggle_persistence", "legacy_local_data_preserved", "welcome_page", "tray_launch_presets",
             )), desktop_report
             report["installed_desktop_smoke"] = True
+            if previous or "app_version" in desktop_report:
+                report["installed_program_version_matches_setup"] = desktop_report.get("app_version") == version
             ai_environment = environment.copy()
             ai_environment.pop("QT_QPA_PLATFORM", None)
             ai_environment["OMINI_SELF_TEST_LOG"] = str(temp_root / "ai-check.json")
@@ -147,11 +208,8 @@ def main():
             report["installed_ai_quota_scheduling_smoke"] = True
             report["installed_ai_restart_history_smoke"] = True
             # Real encrypted user data lives outside the installation directory.
-            sys.path.insert(0, str(root))
-            sys.path.insert(0, str(root / "src"))
             from ai_assistants import AssistantStore, atomic_json
             from assistant_data import AssistantState, OperationHistory
-            user_data = data.parent.parent
             ai_data = user_data / "ai-assistants"
             ai_store = AssistantStore(ai_data); ai_store.save(ai_store.data)
             atomic_json(ai_data / "auths/codex-sentinel.json", {"type": "codex", "email": "fixture@example.com",
@@ -219,6 +277,7 @@ def main():
                 and legacy_cache.read_text(encoding='utf-8') == 'legacy-encrypted-cache-sentinel')
             report["uninstall_preserves_ai_members_state_history"] = all((ai_data / path).read_bytes() == content
                                                                          for path, content in ai_original.items())
+            verify_desktop_feature_data(user_data, report, "uninstall")
             (reports / "installer-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             assert all(value is True for key, value in report.items() if key != "installer"), report
         finally:

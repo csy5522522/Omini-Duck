@@ -11,7 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from ai_assistants_page import AiAssistantsPage
 from antigravity_plugin import (
@@ -22,7 +22,7 @@ from antigravity_plugin import (
 )
 from extra_token_stats import import_extra_usage
 from token_stats import (
-    export_usage_csv, export_usage_json, scan_antigravity_usage, scan_codex_usage,
+    export_usage_csv, export_usage_json, read_latest_antigravity_context, scan_antigravity_usage, scan_codex_usage,
 )
 
 
@@ -197,7 +197,8 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
             self.assertEqual(desktop["models"][0]["avg_tps"], 150.0)
 
             cli = scan_antigravity_usage(ag_dir=root, source_filter="cli", now=now)
-            self.assertEqual({s["id"] for s in cli["sessions"]}, {"cli"})
+            self.assertEqual({s["id"] for s in cli["sessions"]}, {"cli", "conflicted", "old-conv"})
+            self.assertTrue(all(s["source"] == "cli" for s in cli["sessions"]))
             self.assertEqual(cli["summary"]["total_tokens"], 15_500 + 120)
             self.assertEqual(next(row["avg_tps"] for row in cli["models"] if row["model"] == model), 36.0)
 
@@ -206,6 +207,46 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
                              {"unknown", "conflicted"})
             self.assertEqual(combined["sources"]["unknown"]["total"], 60)
             self.assertEqual(combined["summary"]["calls"], 5)
+
+            context = read_latest_antigravity_context(
+                ag_dir=root, custom_context_limits={model: 100_000},
+            )
+            self.assertEqual(context["context_tokens"], 61_500)
+            self.assertEqual(context["context_limit"], 100_000)
+            self.assertEqual(context["context_percent"], 61.5)
+
+    def test_antigravity_period_and_archive_heatmap_use_consistent_sources(self):
+        now = datetime(2026, 11, 30, 12).astimezone()
+        today, yesterday = now.date().isoformat(), (now - timedelta(days=1)).date().isoformat()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = _write_antigravity_fixtures(root, now)
+            transcript = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            earlier = {
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": (now - timedelta(days=1)).isoformat(), "model": "old-model",
+                "input_tokens": 100, "output_tokens": 20,
+            }
+            transcript.write_text(json.dumps(earlier) + "\n" + transcript.read_text(encoding="utf-8"), encoding="utf-8")
+            legacy_day = (now - timedelta(days=2)).date().isoformat()
+            archive = {"dailyMapBySource": {
+                "desktop": {today: {"total": 5_000}, yesterday: {"total": 900}, legacy_day: {"total": 800}},
+                "cli": {today: {"total": 25}, legacy_day: {"total": 200}},
+                "unknown": {legacy_day: {"total": 50}},
+            }}
+            (root / "token_usage_archive_v2.json").write_text(json.dumps(archive), encoding="utf-8")
+
+            report = scan_antigravity_usage(ag_dir=root, period="today", now=now)
+            self.assertEqual(report["summary"]["total_tokens"], 61_500)
+            self.assertEqual(report["daily"][0]["total"], 61_500)
+            self.assertEqual([session["id"] for session in report["sessions"]], [conv_id])
+            self.assertEqual(report["sessions"][0]["total_tokens"], 61_500)
+            self.assertEqual(report["heatmap"][today]["total"], 61_500 + 25)
+            self.assertEqual(report["heatmap"][yesterday]["total"], 120)
+            self.assertEqual(report["heatmap"][legacy_day]["total"], 1_050)
+            cli_report = scan_antigravity_usage(ag_dir=root, source_filter="cli", period="today", now=now)
+            self.assertEqual(cli_report["heatmap"][legacy_day]["total"], 200)
+            self.assertEqual(cli_report["sessions"], [])
 
     def test_codex_usage_deduplicates_repeated_snapshots_and_counts_reasoning(self):
         now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -224,6 +265,25 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
             self.assertEqual(summary["total_tokens"], 52_000)
             self.assertEqual(report["models"][0]["model"], "gpt-6.2-sol")
             self.assertEqual(report["workspaces"][0]["workspace"], r"C:\Work\OminiDuck")
+
+    def test_codex_session_totals_follow_the_selected_day(self):
+        now = datetime(2026, 11, 30, 12).astimezone()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / ".codex"
+            _write_codex_fixtures(home, now)
+            rollout = next((home / "sessions").rglob("*.jsonl"))
+            records = [json.loads(line) for line in rollout.read_text(encoding="utf-8").splitlines()]
+            for index in (2, 3):
+                records[index]["timestamp"] = (now - timedelta(days=1)).isoformat()
+            rollout.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+
+            report = scan_codex_usage(codex_homes=[("native", home)], period="today", now=now)
+            self.assertEqual(report["summary"]["total_tokens"], 31_200)
+            self.assertEqual(report["daily"][0]["total"], 31_200)
+            self.assertEqual(report["sessions"][0]["total_tokens"], 31_200)
+            self.assertEqual(report["sessions"][0]["calls"], 1)
+            self.assertEqual(report["workspaces"][0]["total"], 31_200)
+            self.assertEqual(len(report["heatmap"]), 2)
             self.assertEqual(report["sessions"][0]["context_tokens"], 31_200)
             self.assertEqual(report["sessions"][0]["context_limit"], 400_000)
 
@@ -335,8 +395,9 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
 
     def tearDown(self):
         self.page.stop()
-        if self.page.worker is not None:
-            self.page.worker.wait(5000)
+        for worker in self.page.active_workers():
+            if worker is not None:
+                worker.wait(5000)
         self.page.close()
         self.page.deleteLater()
         self.qt.processEvents()
@@ -349,7 +410,7 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         )
         self.assertEqual(
             [page.antigravity_tabs.tabText(i) for i in range(page.antigravity_tabs.count())],
-            ["程序启动", "上下文看板", "Token 统计", "插件与设置"],
+            ["程序启动", "Token 统计"],
         )
 
         ag_profile = page.profiles["antigravity"]
@@ -357,6 +418,11 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         self.assertIsNotNone(ag_profile.plugin_launch_button)
         self.assertEqual(ag_profile.plugin_launch_button.text(), "带插件启动")
         self.assertEqual(ag_profile.launch_button.text(), "启动应用")
+        self.assertTrue(ag_profile.advanced_options.isHidden())
+        ag_profile.advanced_toggle.click()
+        self.assertFalse(ag_profile.advanced_options.isHidden())
+        ag_profile.advanced_toggle.click()
+        self.assertTrue(ag_profile.advanced_options.isHidden())
 
         fake_app = self.root / "FakeAntigravity"
         exe = fake_app / "Antigravity.exe"
@@ -395,20 +461,32 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
             self.qt.processEvents()
         launcher.assert_called_once()
         self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
-        self.assertFalse(page.antigravity_context_tab.plugin_session_active)
-        self.assertFalse(page.antigravity_context_tab.hud.isVisible())
-        self.assertFalse(page.antigravity_context_tab.poll_timer.isActive())
+        self.assertFalse(page.antigravity_context.poll_timer.isActive())
+
+        controls = page.antigravity_plugin_controls
+        page.antigravity_plugin_store.save({
+            **page.antigravity_plugin_store.data,
+            "plugin_local_dir": str(self.root / "missing-plugin"),
+            "install_viewer_on_plugin_launch": False,
+        })
+        controls.refresh_status()
+        self.assertFalse(controls.reset_install_button.isHidden())
+        with patch("ai_assistants_page.launch_assistant") as launcher:
+            self.assertFalse(page.launch_antigravity_with_plugin())
+        launcher.assert_not_called()
+        self.assertIn("尚未安装插件", ag_profile.status.text())
+        controls.reset_install_button.click()
+        self.assertTrue(controls.reset_install_button.isHidden())
+        self.assertEqual(page.antigravity_plugin_store.data["plugin_local_dir"], "")
+        self.assertTrue(page.antigravity_plugin_store.data["install_viewer_on_plugin_launch"])
 
         # 2. Plugin launch ("带插件启动") installs plugin via cli.js install AND launches Antigravity!
-        with patch("ai_assistants_page.launch_assistant", return_value=5432) as launcher, \
-                patch.object(page.antigravity_context_tab, "refresh") as refresh_ctx:
+        with patch("ai_assistants_page.launch_assistant", return_value=5432) as launcher:
             ag_profile.plugin_launch_button.click()
             self._wait_until(lambda: page.worker is None and launcher.call_count == 1)
         launcher.assert_called_once()
         self.assertTrue(inspect_antigravity_host_integrity(str(exe))["installed"])
-        self.assertTrue(page.antigravity_context_tab.plugin_session_active)
-        self.assertTrue(page.antigravity_context_tab.poll_timer.isActive())
-        refresh_ctx.assert_called()
+        self.assertIn("已安装", page.antigravity_plugin_controls.integrity_label.text())
 
         # 3. Subsequent plain launch ("启动应用") detects installed plugin, auto-restores clean app.asar, and launches cleanly!
         with patch("ai_assistants_page.launch_assistant", return_value=6543) as launcher:
@@ -416,9 +494,7 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
             self._wait_until(lambda: page.worker is None and launcher.call_count == 1)
         launcher.assert_called_once()
         self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
-        self.assertFalse(page.antigravity_context_tab.plugin_session_active)
-        self.assertFalse(page.antigravity_context_tab.hud.isVisible())
-        self.assertFalse(page.antigravity_context_tab.poll_timer.isActive())
+        self.assertFalse(page.antigravity_context.poll_timer.isActive())
 
     def _wait_until(self, predicate, timeout_ms: int = 5000) -> None:
         if predicate():
@@ -439,7 +515,11 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         _write_codex_fixtures(codex_home, now)
 
         self.page.antigravity_token_stats._ag_dir = ag_dir
-        self.page.antigravity_context_tab._ag_dir = ag_dir
+        self.page.antigravity_context._ag_dir = ag_dir
+        self.page.antigravity_plugin_store.save({
+            **self.page.antigravity_plugin_store.data,
+            "model_context_limits": {"gemini-4-neon-xhigh": 65_000},
+        })
         self.page.codex_token_stats._codex_homes = [("native", codex_home)]
         for client, output in (("claude_desktop", 23), ("deepseek", 47)):
             path = self.root / f"{client}.json"
@@ -460,14 +540,13 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         )
         for panel in self.page.token_stats.values():
             panel.refresh()
-        self.page.antigravity_context_tab.refresh()
+        self.page.antigravity_context.refresh()
 
         self._wait_until(
             lambda: (
                 all(panel.last_report is not None and panel._worker is None
                     for panel in self.page.token_stats.values())
-                and len(self.page.antigravity_context_tab._sessions) > 0
-                and self.page.antigravity_context_tab._worker is None
+                and self.page.antigravity_context._worker is None
             )
         )
 
@@ -484,36 +563,56 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         self.assertEqual(self.page.codex_token_stats.models_table.rowCount(), 1)
         self.assertIn("52.0K", self.page.codex_token_stats.card_total.value_label.text())
 
-        # Antigravity Context Tab renders fixture session, speed, attachment audit, and HUD text
-        ctx = self.page.antigravity_context_tab
-        self.assertEqual(ctx.session_combo.count(), 1)
-        self.assertIn("gemini-4-neon-xhigh", ctx.context_summary.text())
-        self.assertIn("150.0 tok/s", ctx.speed_label.text())
-        self.assertEqual(ctx.attach_table.rowCount(), 1)
-        self.assertIn("analysis.md", ctx.attach_table.item(0, 0).text())
-        self.assertIn("gemini-4-neon-xhigh", ctx.hud.summary_label.text())
+        ctx = self.page.antigravity_context
+        self.assertIn("最近会话上下文 95%", ctx.status.text())
+        self.assertIn("接近上下文上限", ctx.status.text())
+        panel = self.page.antigravity_token_stats
+        self.assertEqual(panel.models_table.columnCount(), 3)
+        self.assertFalse(panel.details_button.isChecked())
+        self.assertTrue(panel.detail_tabs.parentWidget().isHidden())
+        panel.details_button.click()
+        self.assertFalse(panel.detail_tabs.parentWidget().isHidden())
 
-        # Save & reset custom model context budget
-        ctx.model_budget_combo.setCurrentText("gemini-4-neon-xhigh")
-        ctx.budget_spin.setValue(512_000)
-        with patch.object(ctx, "refresh"):
-            ctx.save_budget_button.click()
-        self.assertEqual(self.page.antigravity_plugin_store.data["model_context_limits"]["gemini-4-neon-xhigh"], 512_000)
-        with patch.object(ctx, "refresh"):
-            ctx.reset_budget_button.click()
-        self.assertNotIn("gemini-4-neon-xhigh", self.page.antigravity_plugin_store.data["model_context_limits"])
+        controls = self.page.antigravity_plugin_controls
+        controls.restore_on_launch.setChecked(False)
+        self.assertFalse(self.page.antigravity_plugin_store.data["restore_clean_on_plain_launch"])
+        self.assertEqual(
+            self.page.antigravity_plugin_store.data["model_context_limits"],
+            {"gemini-4-neon-xhigh": 65_000},
+        )
 
-        # Plugin Settings Tab save & language/palette propagation
-        settings_tab = self.page.antigravity_plugin_tab
-        settings_tab.warn_spin.setValue(88)
-        settings_tab.lang_combo.setCurrentIndex(settings_tab.lang_combo.findData("en"))
-        settings_tab.save_button.click()
-        self.assertEqual(self.page.antigravity_plugin_store.data["context_warn_percent"], 88)
-        self.assertEqual(self.page.antigravity_plugin_store.data["panel_language"], "en")
-        self.assertEqual(ctx.scan_button.text(), "Scan Now")
-        settings_tab.reset_button.click()
-        self.assertEqual(self.page.antigravity_plugin_store.data["panel_language"], "zh-CN")
-        self.assertEqual(ctx.scan_button.text(), "立即扫描")
+    def test_import_preview_preserves_data_until_confirmed_and_applies_selected_action(self):
+        panel = self.page.token_stats["claude_desktop"]
+        source = self.root / "claude.json"
+        timestamp = datetime.now().astimezone().isoformat()
+        def create_record(identifier, tokens):
+            source.write_text(json.dumps({"client": "claude_desktop", "records": [{
+                "call_id": identifier, "timestamp": timestamp, "model": "claude-fixture",
+                "input_tokens": tokens, "output_tokens": 0,
+            }]}), encoding="utf-8")
+        create_record("old", 100)
+        import_extra_usage("claude_desktop", source, workspace_root=self.root)
+        create_record("new", 200)
+        panel.refresh()
+        self._wait_until(lambda: panel.last_report is not None and panel._worker is None)
+        real_exec = QMessageBox.exec
+
+        for button_label, expected in (("cancel", 100), ("追加记录", 300), ("替换全部记录", 200)):
+            dialogs = []
+            def decide(dialog):
+                dialogs.append(dialog.text())
+                button = dialog.button(QMessageBox.StandardButton.Cancel) if button_label == "cancel" else next(
+                    button for button in dialog.buttons() if button.text() == button_label
+                )
+                QTimer.singleShot(0, button.click)
+                return real_exec(dialog)
+
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")), \
+                    patch.object(QMessageBox, "exec", new=decide):
+                panel.import_button.click()
+                self._wait_until(lambda: bool(dialogs) and panel._worker is None)
+            self.assertIn("Claude 桌面端 · 1 条用量记录", dialogs[0])
+            self.assertEqual(panel.last_report["summary"]["total_tokens"], expected)
 
 
 if __name__ == "__main__":

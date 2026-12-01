@@ -2,7 +2,8 @@
     [string]$Version = '',
     [string]$Compiler = '',
     [string]$ReleaseDir = '',
-    [string]$Python = ''
+    [string]$Python = '',
+    [string]$OutputDirectory = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,9 +39,14 @@ if (-not $Compiler) {
     $Compiler = $compilerCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not $Compiler) { throw 'Install Inno Setup 6.7.3+ or pass -Compiler with the path to ISCC.exe.' }
-& $Compiler '/Qp' "/DAppVersion=$Version" "/DReleaseDir=$releasePath" (Join-Path $installerRoot 'installer/OminiToolbox.iss')
+if (-not $OutputDirectory) {
+    $OutputDirectory = Join-Path $installerRoot "artifacts/installers/$Version"
+}
+$outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
+& $Compiler '/Qp' "/O$outputPath" "/DAppVersion=$Version" "/DReleaseDir=$releasePath" (Join-Path $installerRoot 'installer/OminiToolbox.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
-$setupFile = Join-Path $installerRoot "artifacts/installers/$Version/Omini工具箱-$Version-Setup.exe"
+$setupFile = Join-Path $outputPath "Omini工具箱-$Version-Setup.exe"
 $checksum = Get-FileHash -LiteralPath $setupFile -Algorithm SHA256
 $checksum.Hash.ToLower() + '  ' + (Split-Path -Leaf $setupFile) | Set-Content -LiteralPath ($setupFile + '.sha256') -Encoding utf8
 Write-Output "Installer ready: $setupFile"

@@ -1,9 +1,14 @@
 """Client-specific usage snapshots for Claude Desktop and DeepSeek Harness."""
 from __future__ import annotations
 
-from datetime import datetime
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
+
+from PySide6.QtCore import QLockFile
 
 from assistant_data import atomic_bytes
 from token_stats import _period_start
@@ -16,6 +21,20 @@ _EMPTY_SOURCE = {
 }
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 _MAX_TOKEN_COUNT = 2**53 - 1
+
+
+@dataclass(frozen=True)
+class ExtraUsageImportPreview:
+    client: str
+    record_count: int
+    first_date: str
+    last_date: str
+    existing_count: int
+    append_count: int
+    duplicate_count: int
+    append_conflict_count: int
+    _source_digest: bytes
+    _snapshot_digest: bytes
 
 
 def _client_label(mode: str) -> str:
@@ -57,7 +76,7 @@ def _parse_call(record: dict) -> dict:
     if call.get("reasoning_tokens", 0) > call["output_tokens"]:
         raise ValueError("reasoning_tokens 是 output_tokens 的一部分。")
 
-    for key, limit in (("session_id", 256), ("workspace", 4096)):
+    for key, limit in (("call_id", 256), ("session_id", 256), ("workspace", 4096)):
         if key in record:
             value = record[key]
             if not isinstance(value, str) or len(value) > limit or (value and not value.isprintable()):
@@ -88,11 +107,17 @@ def _read_calls(path: Path, mode: str) -> list[dict]:
         raise ValueError("用量 JSON 的 records 必须是数组。")
 
     calls = []
+    seen_ids = set()
     for index, record in enumerate(records, start=1):
         try:
             if not isinstance(record, dict):
                 raise ValueError("应为 JSON 对象。")
-            calls.append(_parse_call(record))
+            call = _parse_call(record)
+            if call_id := call.get("call_id"):
+                if call_id in seen_ids:
+                    raise ValueError("同一文件内的 call_id 必须唯一。")
+                seen_ids.add(call_id)
+            calls.append(call)
         except KeyError as error:
             raise ValueError(f"第 {index} 条记录缺少 {error.args[0]}。") from None
         except ValueError as error:
@@ -100,13 +125,89 @@ def _read_calls(path: Path, mode: str) -> list[dict]:
     return calls
 
 
-def import_extra_usage(mode: str, source_path: Path, *, workspace_root: Path) -> int:
-    """Validate the complete input and atomically replace this client's snapshot."""
+def _snapshot_bytes(mode: str, calls: list[dict]) -> bytes:
+    return json.dumps({"client": mode, "records": calls}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _call_key(call: dict) -> tuple:
+    return (
+        datetime.fromisoformat(call["timestamp"]).astimezone(timezone.utc), call["model"],
+        call["input_tokens"], call["output_tokens"], call.get("cached_input_tokens", 0),
+        call.get("reasoning_tokens", 0), call.get("session_id", ""), call.get("workspace", ""),
+    )
+
+
+def _prepare_import(mode: str, source_path: Path, snapshot: Path) -> tuple[ExtraUsageImportPreview, list[dict], list[dict], list[dict]]:
     _client_label(mode)
-    calls = _read_calls(source_path, mode)
-    payload = json.dumps({"client": mode, "records": calls}, ensure_ascii=False, separators=(",", ":"))
-    atomic_bytes(_snapshot_path(mode, workspace_root), payload.encode("utf-8"))
-    return len(calls)
+    incoming = _read_calls(source_path, mode)
+    if not incoming:
+        raise ValueError("用量 JSON 没有调用记录。请先在 records 填入实际记录。")
+    existing = _read_calls(snapshot, mode) if snapshot.exists() else []
+    existing_ids = {call["call_id"]: _call_key(call) for call in existing if "call_id" in call}
+    anonymous_counts = Counter(_call_key(call) for call in existing if "call_id" not in call)
+    additions = []
+    conflicts = duplicates = 0
+    first_date = last_date = datetime.fromisoformat(incoming[0]["timestamp"]).astimezone().date()
+    for call in incoming:
+        day = datetime.fromisoformat(call["timestamp"]).astimezone().date()
+        first_date, last_date = min(first_date, day), max(last_date, day)
+        key = _call_key(call)
+        call_id = call.get("call_id")
+        if call_id in existing_ids:
+            if existing_ids[call_id] == key:
+                duplicates += 1
+            else:
+                conflicts += 1
+        elif call_id is None and anonymous_counts[key] > 0:
+            # Match each anonymous occurrence once, preserving real duplicate rows within a batch.
+            anonymous_counts[key] -= 1
+            duplicates += 1
+        else:
+            additions.append(call)
+    preview = ExtraUsageImportPreview(
+        mode, len(incoming), first_date.isoformat(), last_date.isoformat(), len(existing),
+        len(additions), duplicates, conflicts,
+        hashlib.sha256(_snapshot_bytes(mode, incoming)).digest(),
+        hashlib.sha256(_snapshot_bytes(mode, existing)).digest(),
+    )
+    return preview, existing, incoming, additions
+
+
+def preview_extra_usage(mode: str, source_path: Path, *, workspace_root: Path) -> ExtraUsageImportPreview:
+    """Validate the incoming records and show the effect of appending or replacing."""
+    preview, _, _, _ = _prepare_import(mode, source_path, _snapshot_path(mode, workspace_root))
+    return preview
+
+
+def import_extra_usage(
+    mode: str, source_path: Path, *, workspace_root: Path, action: str = "replace",
+    preview: ExtraUsageImportPreview | None = None,
+) -> int:
+    """Commit a validated append or replacement and return the number of imported calls."""
+    _client_label(mode)
+    if action not in ("append", "replace"):
+        raise ValueError("请选择追加或替换用量记录。")
+    snapshot = _snapshot_path(mode, workspace_root)
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(snapshot.with_suffix(".lock")))
+    if not lock.tryLock(0):
+        raise ValueError("此客户端的用量记录正在更新，请稍后重试。")
+    try:
+        current, existing, incoming, additions = _prepare_import(mode, source_path, snapshot)
+        if preview is not None and preview != current:
+            raise ValueError("源文件或本机记录在预览后已变更，请重新预览。")
+        if action == "append" and current.append_conflict_count:
+            raise ValueError("call_id 与本机记录冲突。请修正后重新导入，或选择替换全部记录。")
+        if action == "append" and not additions:
+            return 0
+        records = existing + additions if action == "append" else incoming
+        payload = _snapshot_bytes(mode, records)
+        if len(payload) > _MAX_JSON_BYTES:
+            raise ValueError("导入后的用量总文件超过 16 MiB，现有记录已保留。")
+        atomic_bytes(snapshot, payload)
+        return len(additions) if action == "append" else len(incoming)
+    finally:
+        lock.unlock()
 
 
 def _empty_totals() -> dict:

@@ -17,7 +17,7 @@ from account_client import DesktopSession, account_key
 
 
 def run_desktop_test(app_module):
-    report = {"ok": False}
+    report = {"ok": False, "app_version": app_module.APP_VERSION}
     qt = QApplication.instance() or QApplication([])
     report_path = Path(os.environ.get("OMINI_SELF_TEST_LOG") or
                        Path.cwd() / "artifacts/verification" / f"desktop-self-test-{app_module.APP_VERSION}.json")
@@ -94,6 +94,11 @@ def run_desktop_test(app_module):
                         assert tabs.widget(1) is page.token_stats[name]
                     assert set(page.token_stats) == {"codex", "antigravity", "claude_desktop", "deepseek"}
                     assert page.antigravity_token_stats.scope_combo.currentData() == "desktop"
+                    assert [page.antigravity_tabs.tabText(index) for index in range(page.antigravity_tabs.count())] == [
+                        "程序启动", "Token 统计",
+                    ]
+                    assert page.profiles["antigravity"].advanced_options.isHidden()
+                    assert not page.antigravity_token_stats.details_button.isChecked()
                     rectangle = window.nav.visualItemRect(window.nav_items["prompt_library"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     library = window.prompt_library_page

@@ -221,54 +221,6 @@ class AntigravityPluginStore:
         self.error = ""
 
 
-def detect_agy_cli() -> str:
-    """Locate the installed Antigravity CLI executable (`agy`)."""
-    home = Path.home()
-    local = Path(os.environ.get("LOCALAPPDATA", home))
-    appdata = Path(os.environ.get("APPDATA", home))
-    candidates = [
-        home / ".gemini" / "bin" / "agy.exe",
-        local / "agy" / "bin" / "agy.exe",
-        appdata / "Antigravity" / "bin" / "agy.cmd",
-        local / "Programs" / "Antigravity" / "resources" / "bin" / "agy.exe",
-    ]
-    for cmd in ("agy.exe", "agy.cmd", "agy"):
-        found = shutil.which(cmd)
-        if found:
-            candidates.insert(0, Path(found))
-    for path in candidates:
-        try:
-            if path.is_file():
-                return str(path.resolve())
-        except OSError:
-            continue
-    return ""
-
-
-def launch_agy_cli(cli_path: str, cwd: str, profile: dict[str, Any]) -> int:
-    """Launch Antigravity CLI in a dedicated terminal with the selected proxy profile."""
-    from ai_assistants import proxy_environment
-
-    executable = Path(cli_path).expanduser()
-    if not executable.is_file():
-        raise ValueError("未找到可用的 agy CLI 程序，请先安装 Antigravity CLI。")
-    workdir = Path(cwd or Path.home()).expanduser()
-    if not workdir.is_dir():
-        workdir = Path.home()
-    env = proxy_environment(profile)
-    if sys.platform == "win32":
-        if executable.suffix.lower() in (".cmd", ".bat"):
-            command = ["cmd.exe", "/k", str(executable)]
-        else:
-            command = [str(executable)]
-        flags = subprocess.CREATE_NEW_CONSOLE
-    else:
-        command = [str(executable)]
-        flags = 0
-    process = subprocess.Popen(command, cwd=str(workdir), env=env, creationflags=flags)
-    return process.pid
-
-
 def resolve_app_asar(program_path: str = "") -> Path | None:
     """Locate Antigravity's resources/app.asar from the configured executable or standard paths."""
     if program_path:
@@ -614,7 +566,7 @@ def install_antigravity_plugin(
     cli_path = None if force_download else find_plugin_cli(root, custom_dir, include_legacy=False)
     if cli_path is None:
         if custom_dir and not force_download:
-            raise RuntimeError(f"指定的本地插件目录中未找到 cli.js：{custom_dir}")
+            raise RuntimeError(f"指定的本地插件目录中未找到 cli.js。可在高级设置中重置插件安装设置。目录为 {custom_dir}")
         cli_path = download_plugin_bundle(
             root,
             repo_url=cfg.get("plugin_repo_url", DEFAULT_PLUGIN_REPO_URL),
@@ -636,6 +588,8 @@ def install_antigravity_plugin(
         raise RuntimeError(_format_cli_failure("安装 Antigravity 插件", proc))
 
     integrity = inspect_antigravity_host_integrity(program_path)
+    if not integrity["installed"]:
+        raise RuntimeError("安装后未检测到插件，请检查客户端及插件版本。")
     return {
         "ok": True,
         "version": read_plugin_version(cli_path),
@@ -668,7 +622,7 @@ def restore_antigravity_plugin(
 
     cli_path = find_plugin_cli(root, cfg.get("plugin_local_dir", ""), include_legacy=True)
     if cli_path is None:
-        raise RuntimeError("未找到本地插件管理脚本 cli.js，请先在「插件与设置」中点击「安装 / 更新插件」缓存后再执行还原。")
+        raise RuntimeError("未找到本地插件管理脚本。请在高级设置中安装或更新插件后再还原。")
 
     asar = resolve_app_asar(program_path)
     if progress:
@@ -683,28 +637,12 @@ def restore_antigravity_plugin(
         raise RuntimeError(_format_cli_failure("卸载还原 Antigravity 插件", proc))
 
     integrity_after = inspect_antigravity_host_integrity(program_path)
+    if not integrity_after["clean"]:
+        raise RuntimeError("还原后仍检测到修改，请检查 Antigravity 是否已完全退出。")
     return {
         "ok": True,
         "already_clean": False,
         "cli_path": str(cli_path),
         "integrity": integrity_after,
         "output": (proc.stdout or "").strip(),
-    }
-
-
-def summarize_plugin_environment(root: Path, program_path: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return a concise status snapshot of Node.js, cached plugin bundle, and Antigravity app.asar."""
-    cfg = normalize_plugin_settings(settings)
-    node_path, node_ver = detect_node_runtime()
-    cli_path = find_plugin_cli(root, cfg.get("plugin_local_dir", ""), include_legacy=False)
-    plugin_ver = read_plugin_version(cli_path)
-    integrity = inspect_antigravity_host_integrity(program_path)
-    return {
-        "node_path": node_path,
-        "node_version": node_ver,
-        "node_ok": bool(node_path) and _parse_node_major(node_ver) >= PLUGIN_MIN_NODE_MAJOR,
-        "cli_path": str(cli_path) if cli_path else "",
-        "plugin_version": plugin_ver,
-        "cached": cli_path is not None,
-        "integrity": integrity,
     }
