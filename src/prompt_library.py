@@ -4,8 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QRect, QSignalBlocker, QSize, QTimer, Qt
-from PySide6.QtGui import QKeySequence, QPainter, QPalette, QPen, QShortcut
+from PySide6.QtCore import QLockFile, QPointF, QRect, QSignalBlocker, QSize, QTimer, Qt
+from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
@@ -122,9 +122,44 @@ class _PromptCardDelegate(QStyledItemDelegate):
         painter.setClipRect(preview)
         painter.setPen(ink)
         painter.setFont(option.font)
-        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWrapAnywhere)
-        painter.drawText(preview, flags, index.data(Qt.ItemDataRole.DisplayRole))
+        self._draw_preview(painter, preview, index.data(Qt.ItemDataRole.DisplayRole))
         painter.restore()
+
+    @staticmethod
+    def _draw_preview(painter, rect: QRect, text: str) -> None:
+        layout = QTextLayout(text, painter.font())
+        options = QTextOption()
+        options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(options)
+        layout.beginLayout()
+        lines = []
+        height = 0.0
+        for _ in range(4):
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(rect.width())
+            if height + line.height() > rect.height():
+                break
+            line.setPosition(QPointF(0, height))
+            lines.append(line)
+            height += line.height()
+        layout.endLayout()
+        if not lines:
+            return
+
+        origin = QPointF(rect.topLeft())
+        for line in lines[:-1]:
+            line.draw(painter, origin)
+        last = lines[-1]
+        # QTextLine offsets refer to UTF-16 code units, including emoji.
+        utf16 = text.encode("utf-16-le", errors="replace")
+        if last.textStart() + last.textLength() >= len(utf16) // 2:
+            last.draw(painter, origin)
+            return
+        tail = utf16[last.textStart() * 2:].decode("utf-16-le", errors="replace")
+        elided = QFontMetrics(painter.font()).elidedText(tail, Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(origin + QPointF(0, last.y() + last.ascent()), elided)
 
 
 class PromptLibraryPage(QWidget):
