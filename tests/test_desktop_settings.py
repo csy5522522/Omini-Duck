@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QMenuBar, QPushButton
 
 import app
 from account_client import DesktopSession, account_key
+from prompt_library import PromptLibraryStore
 
 
 class DesktopShellTests(unittest.TestCase):
@@ -135,13 +136,15 @@ class DesktopShellTests(unittest.TestCase):
         QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=prompts.center())
         library = window.prompt_library_page
         self.assertIs(window.content_stack.currentWidget(), library)
+        self.assertTrue(library.library_view.isVisible())
         library.add_button.click()
-        library.title.setText("回归测试")
+        self.assertTrue(library.editor_view.isVisible())
         library.body.setPlainText("提示词正文")
         settings = window.nav.visualItemRect(window.nav_items["settings"])
         QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=settings.center())
         self.assertIs(window.content_stack.currentWidget(), window.settings_page)
-        self.assertTrue((self.root / "prompt-library.json").is_file())
+        prompts = list(PromptLibraryStore(self.root).prompts.values())
+        self.assertEqual([prompt["body"] for prompt in prompts], ["提示词正文"])
 
     def test_sidebar_collapse_retains_tooltips_and_restores_after_reopen(self):
         window = self.create_window()

@@ -4,19 +4,18 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QSignalBlocker, QTimer, Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QLockFile, QRect, QSignalBlocker, QSize, QTimer, Qt
+from PySide6.QtGui import QKeySequence, QPainter, QPalette, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
+    QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from assistant_data import READ_ERRORS, read_protected, write_protected
 
 
 _UNTITLED = "未命名提示词"
-_EMPTY_PROMPT = {"title": "", "body": ""}
 _AUTOSAVE_DELAY_MS = 650
 
 
@@ -76,12 +75,66 @@ class PromptLibraryStore:
             lock.unlock()
 
 
+def _document_body(prompt: dict | None) -> str:
+    if prompt is None:
+        return ""
+    if prompt["body"] or prompt.get("body_only"):
+        return prompt["body"]
+    # Early versions could save a prompt whose only content was its title.
+    return "" if prompt["title"] == _UNTITLED else prompt["title"]
+
+
+def _preview_text(body: str, limit: int = 140) -> str:
+    snippet = body.lstrip()
+    text = " ".join(snippet[:limit].split())
+    return (text + "…" if len(snippet) > limit else text) or "空白提示词"
+
+
+_CARD_SIZE = 156
+_CARD_GAP = 16
+
+
+class _PromptCardDelegate(QStyledItemDelegate):
+    def __init__(self, view: QListWidget):
+        super().__init__(view)
+        self._folder_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(_CARD_SIZE, _CARD_SIZE)
+
+    def paint(self, painter, option, index) -> None:
+        painter.save()
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        role = QPalette.ColorRole
+        selected = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_HasFocus))
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        palette = option.palette
+        ink = palette.color(role.Text)
+        border = palette.color(role.Highlight) if selected else palette.color(role.Text)
+        if not selected:
+            border.setAlpha(60 if hovered else 38)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(border))
+        painter.setBrush(palette.color(role.AlternateBase if hovered else role.ToolTipBase))
+        painter.drawRoundedRect(rect, 12, 12)
+        self._folder_icon.paint(painter, QRect(rect.left() + 14, rect.top() + 13, 24, 24))
+        preview = rect.adjusted(14, 48, -14, -14)
+        painter.setClipRect(preview)
+        painter.setPen(ink)
+        painter.setFont(option.font)
+        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWrapAnywhere)
+        painter.drawText(preview, flags, index.data(Qt.ItemDataRole.DisplayRole))
+        painter.restore()
+
+
 class PromptLibraryPage(QWidget):
     def __init__(self, data_dir: Path, parent=None):
         super().__init__(parent)
         self._store = PromptLibraryStore(data_dir)
         self._active_id: str | None = None
         self._baseline: dict | None = None
+        self._library_scroll = 0
+        self._last_card_id: str | None = None
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(_AUTOSAVE_DELAY_MS)
@@ -97,58 +150,66 @@ class PromptLibraryPage(QWidget):
         heading = QLabel("提示词工程")
         heading.setObjectName("pageTitle")
         header_layout.addWidget(heading, 1)
+        self.back_button = QPushButton("返回提示词库")
+        self.back_button.hide()
+        header_layout.addWidget(self.back_button)
         self.add_button = QPushButton("新增提示词")
         self.add_button.setObjectName("primary")
         self.add_button.setEnabled(self._store.writable)
         header_layout.addWidget(self.add_button)
         layout.addWidget(header)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        list_group = QGroupBox("提示词库")
-        list_layout = QVBoxLayout(list_group)
+        self._pages = QStackedWidget()
+        self.library_view = QWidget()
+        library_layout = QVBoxLayout(self.library_view)
+        library_layout.setContentsMargins(0, 0, 0, 0)
+        library_layout.setSpacing(12)
         self.search = QLineEdit()
         self.search.setAccessibleName("搜索提示词")
-        self.search.setPlaceholderText("搜索标题或内容")
+        self.search.setPlaceholderText("搜索提示词正文")
         self.search.setClearButtonEnabled(True)
         self.search.setEnabled(self._store.writable)
-        list_layout.addWidget(self.search)
+        library_layout.addWidget(self.search)
         self.empty_label = QLabel()
         self.empty_label.setObjectName("muted")
-        list_layout.addWidget(self.empty_label)
-        self.prompt_list = QListWidget()
-        self.prompt_list.setAccessibleName("提示词列表")
-        list_layout.addWidget(self.prompt_list, 1)
-        splitter.addWidget(list_group)
+        library_layout.addWidget(self.empty_label)
 
-        editor_group = QGroupBox("编辑提示词")
-        editor_layout = QVBoxLayout(editor_group)
-        self.filter_notice = QLabel("当前打开的提示词未匹配搜索。可从左侧打开搜索结果。")
-        self.filter_notice.setObjectName("muted")
-        self.filter_notice.setWordWrap(True)
-        editor_layout.addWidget(self.filter_notice)
-        self.title = QLineEdit()
-        self.title.setAccessibleName("提示词标题")
-        self.title.setPlaceholderText("标题")
-        editor_layout.addWidget(self.title)
+        self.prompt_list = QListWidget()
+        self.prompt_list.setAccessibleName("提示词卡片")
+        self.prompt_list.setViewMode(QListView.ViewMode.IconMode)
+        self.prompt_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.prompt_list.setMovement(QListView.Movement.Static)
+        self.prompt_list.setGridSize(QSize(_CARD_SIZE + _CARD_GAP, _CARD_SIZE + _CARD_GAP))
+        self.prompt_list.setUniformItemSizes(True)
+        self.prompt_list.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.prompt_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.prompt_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.prompt_list.setMouseTracking(True)
+        self.prompt_list.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prompt_list.setStyleSheet("QListWidget { background: transparent; }")
+        self.prompt_list.setItemDelegate(_PromptCardDelegate(self.prompt_list))
+        library_layout.addWidget(self.prompt_list, 1)
+        self._pages.addWidget(self.library_view)
+
+        self.editor_view = QWidget()
+        editor_layout = QVBoxLayout(self.editor_view)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
         self.body = QPlainTextEdit()
-        self.body.setAccessibleName("提示词内容")
-        self.body.setPlaceholderText("在此输入提示词，可分多行。")
+        self.body.setAccessibleName("提示词正文")
+        self.body.setPlaceholderText("在这里输入提示词，停笔后自动保存。")
         editor_layout.addWidget(self.body, 1)
         actions = QHBoxLayout()
-        self.save_button = QPushButton("保存")
-        self.save_button.setObjectName("primary")
+        self.save_retry_button = QPushButton("重试保存")
+        self.save_retry_button.hide()
         self.copy_button = QPushButton("复制内容")
         self.delete_button = QPushButton("删除")
-        for button in (self.save_button, self.copy_button, self.delete_button):
-            actions.addWidget(button)
+        actions.addWidget(self.save_retry_button)
         actions.addStretch()
+        actions.addWidget(self.copy_button)
+        actions.addWidget(self.delete_button)
         editor_layout.addLayout(actions)
-        splitter.addWidget(editor_group)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 2)
-        splitter.setSizes([225, 450])
-        layout.addWidget(splitter, 1)
+        self._pages.addWidget(self.editor_view)
+        layout.addWidget(self._pages, 1)
 
         self.status = QLabel(self._store.notice)
         self.status.setObjectName("muted")
@@ -156,131 +217,119 @@ class PromptLibraryPage(QWidget):
         layout.addWidget(self.status)
 
         self.search.textChanged.connect(self._refresh_list)
-        self.search.returnPressed.connect(self._open_first_search_match)
-        self.prompt_list.currentItemChanged.connect(self._select_prompt)
-        self.title.textChanged.connect(self._editor_changed)
+        self.search.returnPressed.connect(self._open_first_match)
+        self.prompt_list.itemClicked.connect(self._open_card)
+        self.prompt_list.itemActivated.connect(self._open_card)
         self.body.textChanged.connect(self._editor_changed)
         self.add_button.clicked.connect(self.new_prompt)
-        self.save_button.clicked.connect(self.flush)
+        self.back_button.clicked.connect(self._return_to_library)
+        self.save_retry_button.clicked.connect(self.flush)
         self.copy_button.clicked.connect(self._copy_prompt)
         self.delete_button.clicked.connect(self._delete_prompt)
         save_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Save), self)
         save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         save_shortcut.activated.connect(self.flush)
-        self._open_first_match()
+        self._refresh_list()
 
     def _refresh_list(self) -> None:
         query = self.search.text().strip().casefold()
         with QSignalBlocker(self.prompt_list):
             self.prompt_list.clear()
             for prompt_id, value in reversed(self._store.prompts.items()):
-                if query and query not in value["title"].casefold() and query not in value["body"].casefold():
+                body = _document_body(value)
+                if query and query not in body.casefold():
                     continue
-                item = QListWidgetItem(value["title"], self.prompt_list)
+                item = QListWidgetItem(_preview_text(body), self.prompt_list)
                 item.setData(Qt.ItemDataRole.UserRole, prompt_id)
-                if prompt_id == self._active_id:
+                if prompt_id == self._last_card_id:
                     self.prompt_list.setCurrentItem(item)
         self.empty_label.setText("没有匹配的提示词。" if query else "尚未添加提示词。")
         self.empty_label.setVisible(self._store.writable and self.prompt_list.count() == 0)
-        self.filter_notice.setVisible(bool(query and self._active_id and self.prompt_list.currentItem() is None))
-
-    def _open_first_search_match(self) -> None:
-        first = self.prompt_list.item(0)
-        if first is not None:
-            prompt_id = first.data(Qt.ItemDataRole.UserRole)
-            self.prompt_list.setCurrentItem(first)
-            if self._active_id == prompt_id:
-                self.prompt_list.setFocus()
 
     def _open_first_match(self) -> None:
-        self._refresh_list()
-        first = self.prompt_list.item(0)
-        self._open_editor(first.data(Qt.ItemDataRole.UserRole) if first is not None else None)
+        item = self.prompt_list.item(0)
+        if item is not None:
+            self._open_card(item)
 
-    def _open_editor(self, prompt_id: str | None, *, new=False) -> None:
-        self._baseline = self._store.prompts.get(prompt_id)
-        self._active_id = prompt_id if new or self._baseline is not None else None
-        value = self._baseline or _EMPTY_PROMPT
-        with QSignalBlocker(self.title), QSignalBlocker(self.body):
-            self.title.setText(value.get("title", ""))
-            self.body.setPlainText(value.get("body", ""))
-        self._refresh_list()
-        self._update_controls()
-
-    def _select_prompt(self, item: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
-        if item is None:
-            return
-        prompt_id = item.data(Qt.ItemDataRole.UserRole)
-        if prompt_id == self._active_id:
-            return
-        if self.flush():
-            self._open_editor(prompt_id)
-        else:
-            self._refresh_list()
+    def _open_card(self, item: QListWidgetItem) -> None:
+        if self._pages.currentWidget() is self.library_view:
+            self._open_editor(item.data(Qt.ItemDataRole.UserRole))
 
     def new_prompt(self) -> None:
-        previous_id = self._active_id
-        if self.flush():
-            saved_conflict_copy = self._active_id != previous_id
-            self.search.clear()
+        if self._store.writable and self._pages.currentWidget() is self.library_view:
             self._open_editor(uuid4().hex, new=True)
-            if not saved_conflict_copy:
-                self.status.clear()
-            self.title.setFocus()
 
-    def _editor_value(self) -> dict:
-        title = self.title.text().strip()
-        body = self._body_text()
-        if not title and (self._baseline is not None or body):
-            title = _UNTITLED
-        return {"title": title, "body": body}
+    def _open_editor(self, prompt_id: str, *, new: bool = False) -> None:
+        baseline = self._store.prompts.get(prompt_id)
+        if baseline is None and not new:
+            return
+        if self._pages.currentWidget() is self.library_view:
+            self._library_scroll = self.prompt_list.verticalScrollBar().value()
+        self._active_id = prompt_id
+        self._baseline = baseline
+        self._last_card_id = prompt_id
+        with QSignalBlocker(self.body):
+            self.body.setPlainText(_document_body(baseline))
+        self._pages.setCurrentWidget(self.editor_view)
+        self.add_button.hide()
+        self.back_button.show()
+        self.save_retry_button.hide()
+        self.status.setText("" if new else "已保存")
+        self._update_controls()
+        self.body.setFocus()
+
+    def _return_to_library(self) -> None:
+        if self.flush():
+            self._show_library()
+
+    def _show_library(self) -> None:
+        self._active_id = None
+        self._baseline = None
+        self._pages.setCurrentWidget(self.library_view)
+        self.back_button.hide()
+        self.add_button.show()
+        self._refresh_list()
+        self.prompt_list.doItemsLayout()
+        self.prompt_list.verticalScrollBar().setValue(self._library_scroll)
+        self.prompt_list.setFocus()
 
     def _body_text(self) -> str:
         # Qt uses paragraph separators internally and normalizes spaces in toPlainText().
         return self.body.document().toRawText().replace("\u2029", "\n")
 
-    def _has_edits(self, value: dict) -> bool:
-        saved = self._baseline or _EMPTY_PROMPT
-        return self._active_id is not None and any(value[key] != saved[key] for key in _EMPTY_PROMPT)
-
     def _update_controls(self) -> None:
-        has_prompt = self._active_id is not None
-        self.title.setEnabled(has_prompt)
-        self.title.setPlaceholderText(_UNTITLED if self._baseline is not None else "标题")
-        self.body.setEnabled(has_prompt)
-        value = self._editor_value()
-        self.save_button.setEnabled(self._has_edits(value))
-        self.copy_button.setEnabled(has_prompt and bool(value["body"]))
-        self.delete_button.setEnabled(has_prompt)
+        self.copy_button.setEnabled(bool(self._body_text()))
 
     def _editor_changed(self) -> None:
         self._update_controls()
-        if self.save_button.isEnabled():
+        self.save_retry_button.hide()
+        if self._body_text() != _document_body(self._baseline):
             self._save_timer.start()
-            self.status.setText("有未保存的更改，稍后自动保存。")
+            self.status.setText("等待自动保存")
         else:
             self._save_timer.stop()
-            if self._active_id is not None:
-                self.status.clear()
+            self.status.setText("已保存" if self._baseline is not None else "")
 
     def flush(self) -> bool:
         """Save pending edits on demand or when the idle timer fires."""
         self._save_timer.stop()
-        value = self._editor_value()
-        if self._active_id is None or not self._has_edits(value):
+        if self._active_id is None:
             return True
+        body = self._body_text()
+        if body == _document_body(self._baseline):
+            return True
+        # Preserve the old metadata for compatibility with previously installed versions.
+        value = {**(self._baseline or {"title": _UNTITLED}), "body": body, "body_only": True}
         try:
             self._active_id, conflict = self._store.update(self._active_id, value, expected=self._baseline)
         except READ_ERRORS:
-            self.status.setText("提示词保存失败，当前编辑已保留。请重试。")
+            self.status.setText("保存失败，编辑已保留。")
+            self.save_retry_button.show()
             return False
         self._baseline = self._store.prompts[self._active_id]
-        if conflict:
-            with QSignalBlocker(self.title):
-                self.title.setText(self._baseline["title"])
-        self._refresh_list()
-        self._update_controls()
-        self.status.setText("原提示词已在其他窗口更新或删除。你的编辑已另存为冲突副本。" if conflict else "已保存提示词。")
+        self._last_card_id = self._active_id
+        self.save_retry_button.hide()
+        self.status.setText("原提示词已在其他窗口更新或删除。你的编辑已另存为冲突副本。" if conflict else "已保存")
         return True
 
     def _copy_prompt(self) -> None:
@@ -293,13 +342,13 @@ class PromptLibraryPage(QWidget):
             return
         autosave_pending = self._save_timer.isActive()
         self._save_timer.stop()
-        title = self._editor_value()["title"] or _UNTITLED
         confirmation = QMessageBox(
-            QMessageBox.Icon.Question, "删除提示词", f"确定删除「{title}」吗？",
+            QMessageBox.Icon.Question, "删除提示词", "确定删除这篇提示词吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             self,
         )
         confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setInformativeText(_preview_text(self._body_text(), limit=72))
         confirmation.setDefaultButton(QMessageBox.StandardButton.No)
         confirmed = confirmation.exec() == QMessageBox.StandardButton.Yes
         confirmation.deleteLater()
@@ -312,7 +361,9 @@ class PromptLibraryPage(QWidget):
             if self._baseline is not None:
                 _, conflict = self._store.update(prompt_id, None, expected=self._baseline)
         except READ_ERRORS:
-            self.status.setText("提示词删除失败，请重试。")
+            self.status.setText("删除失败，请重试。")
+            if autosave_pending:
+                self._save_timer.start()
             return
         if conflict:
             if self.flush():
@@ -320,5 +371,5 @@ class PromptLibraryPage(QWidget):
                 self._open_editor(prompt_id)
                 self.status.setText("已保留其他窗口更新后的提示词。" + ("你的编辑已另存为冲突副本。" if preserved else ""))
             return
-        self._open_first_match()
+        self._show_library()
         self.status.setText("已删除提示词。")

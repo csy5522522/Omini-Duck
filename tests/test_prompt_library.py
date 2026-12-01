@@ -1,4 +1,4 @@
-"""Prompt editor actions and Windows-user storage regressions."""
+"""Prompt cards, autosave, and Windows-user storage regressions."""
 from pathlib import Path
 import sys
 import tempfile
@@ -26,63 +26,85 @@ class PromptLibraryTests(unittest.TestCase):
 
     def create_page(self):
         page = PromptLibraryPage(self.root)
+        page.resize(820, 560)
+        page.show()
+        page.activateWindow()
+        self.qt.processEvents()
         self.addCleanup(page.deleteLater)
+        self.addCleanup(page.close)
         return page
 
-    def add_prompt(self, title, body, *, save=True):
+    def add_prompt(self, body, *, return_to_library=True):
         self.page.add_button.click()
-        self.page.title.setText(title)
+        self.assertTrue(self.page.editor_view.isVisible())
         self.page.body.setPlainText(body)
-        if save:
-            self.page.save_button.click()
+        if return_to_library:
+            self.page.back_button.click()
+            self.assertTrue(self.page.library_view.isVisible())
 
-    def test_create_select_search_copy_and_reload(self):
-        secret_title = "周报提示词"
+    def open_card(self, row=0, *, page=None, mouse=False):
+        page = page or self.page
+        item = page.prompt_list.item(row)
+        self.assertIsNotNone(item)
+        if mouse:
+            page.prompt_list.scrollToItem(item)
+            self.qt.processEvents()
+            rect = page.prompt_list.visualItemRect(item)
+            self.assertGreater(rect.width(), 0)
+            self.assertEqual(rect.width(), rect.height())
+            QTest.mouseClick(page.prompt_list.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        else:
+            page.prompt_list.itemClicked.emit(item)
+        self.assertTrue(page.editor_view.isVisible())
+
+    def test_square_card_opens_body_in_one_click_copy_and_reload(self):
         secret_body = "Review the changes.\n\n输出三条\u00a0摘要。"
-        self.add_prompt(secret_title, secret_body)
-        self.add_prompt("第二篇", "另一段提示词", save=False)
-        self.page.prompt_list.setCurrentRow(0)
-        self.assertEqual(self.page.title.text(), secret_title)
-        self.assertEqual(self.page.body.toPlainText(), secret_body.replace("\u00a0", " "))
+        self.assertTrue(self.page.library_view.isVisible())
+        self.assertFalse(self.page.editor_view.isVisible())
+        self.add_prompt(secret_body)
+        self.add_prompt("Review the changes.\n另一段提示词")
         self.assertEqual(self.page.prompt_list.count(), 2)
-
-        self.page.search.setText("REVIEW the changes")
-        self.assertEqual(self.page.prompt_list.count(), 1)
-        self.assertEqual(self.page.prompt_list.item(0).text(), secret_title)
+        self.open_card(1, mouse=True)
+        self.assertTrue(self.page.body.hasFocus())
+        self.assertFalse(hasattr(self.page, "title"))
+        self.assertFalse(hasattr(self.page, "save_button"))
+        self.assertEqual(self.page.body.toPlainText(), secret_body.replace("\u00a0", " "))
         self.page.copy_button.click()
         self.assertEqual(self.qt.clipboard().text(), secret_body)
         self.qt.clipboard().clear()
 
         reopened = self.create_page()
+        self.assertTrue(reopened.library_view.isVisible())
+        self.assertFalse(reopened.editor_view.isVisible())
         self.assertEqual(reopened.prompt_list.count(), 2)
-        reopened.prompt_list.setCurrentRow(1)
-        reopened.copy_button.click()
-        self.assertEqual(self.qt.clipboard().text(), secret_body)
-        self.qt.clipboard().clear()
+        self.open_card(0, page=reopened)
+        self.assertEqual(reopened.body.toPlainText(), "Review the changes.\n另一段提示词")
         for path in self.root.glob("prompt-library.json*"):
-            for sensitive in (secret_title, secret_body, "Review the changes."):
-                self.assertNotIn(sensitive.encode(), path.read_bytes())
+            self.assertNotIn(secret_body.encode(), path.read_bytes())
+            self.assertNotIn(b"Review the changes.", path.read_bytes())
 
-    def test_failed_switch_save_keeps_current_draft(self):
-        self.add_prompt("一", "初稿")
-        self.add_prompt("二", "第二篇")
+    def test_failed_return_save_keeps_current_draft(self):
+        self.add_prompt("初稿")
+        self.open_card()
         self.page.body.setPlainText("尚未写入")
         with patch("prompt_library.write_protected", side_effect=PermissionError("raw diagnostic")):
-            self.page.prompt_list.setCurrentRow(1)
+            self.page.back_button.click()
             self.assertFalse(self.page.flush())
-        self.assertEqual(self.page.title.text(), "二")
+        self.assertTrue(self.page.editor_view.isVisible())
         self.assertEqual(self.page.body.toPlainText(), "尚未写入")
-        self.assertEqual(self.page.prompt_list.currentItem().text(), "二")
         self.assertIn("保存失败", self.page.status.text())
         self.assertNotIn("raw diagnostic", self.page.status.text())
 
-        self.assertTrue(self.page.flush())
+        self.page.back_button.click()
+        self.assertTrue(self.page.library_view.isVisible())
         reopened = self.create_page()
+        self.open_card(page=reopened)
         self.assertEqual(reopened.body.toPlainText(), "尚未写入")
 
-    def test_delete_requires_confirmation(self):
-        self.add_prompt("保留", "第一篇")
-        self.add_prompt("删除 <b>标题</b>", "第二篇")
+    def test_delete_pauses_autosave_and_requires_plain_text_confirmation(self):
+        self.add_prompt("第一篇")
+        self.add_prompt("删除 <b>内容</b>\n第二篇")
+        self.open_card()
         self.page._save_timer.setInterval(100)
         self.page.body.setPlainText("删除前的更改")
         confirmation = []
@@ -90,21 +112,21 @@ class PromptLibraryTests(unittest.TestCase):
         def cancel(dialog):
             QTest.qWait(160)
             stored = next(reversed(PromptLibraryStore(self.root).prompts.values()))
-            confirmation.append((dialog.text(), dialog.textFormat(), stored["body"]))
+            confirmation.append((dialog.textFormat(), stored["body"]))
             return QMessageBox.StandardButton.No
 
         with patch.object(QMessageBox, "exec", cancel):
             self.page.delete_button.click()
-        self.assertEqual(confirmation, [("确定删除「删除 <b>标题</b>」吗？", Qt.TextFormat.PlainText, "第二篇")])
+        self.assertEqual(confirmation, [(Qt.TextFormat.PlainText, "删除 <b>内容</b>\n第二篇")])
         self.assertEqual(self.page.body.toPlainText(), "删除前的更改")
-        self.assertEqual(self.page.prompt_list.count(), 2)
+        self.assertTrue(self.page._save_timer.isActive())
 
         with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes):
             self.page.delete_button.click()
-        self.assertEqual(self.page.title.text(), "保留")
         reopened = self.create_page()
         self.assertEqual(reopened.prompt_list.count(), 1)
-        self.assertEqual(reopened.title.text(), "保留")
+        self.open_card(page=reopened)
+        self.assertEqual(reopened.body.toPlainText(), "第一篇")
 
     def test_two_store_instances_preserve_other_records(self):
         first = PromptLibraryStore(self.root)
@@ -114,36 +136,72 @@ class PromptLibraryTests(unittest.TestCase):
         first.update("one", None, expected=first.prompts["one"])
         self.assertEqual(PromptLibraryStore(self.root).prompts, {"two": {"title": "乙", "body": ""}})
 
-    def test_edits_are_saved_after_the_user_stops_typing(self):
+    def test_autosave_uses_only_body_and_opening_empty_draft_creates_no_card(self):
+        self.add_prompt("")
+        self.assertEqual(self.page.prompt_list.count(), 0)
+        snapshot = self.root / "prompt-library.json"
+        self.assertFalse(snapshot.exists())
         self.page._save_timer.setInterval(100)
-        self.add_prompt("", "尚在输入", save=False)
-        self.assertFalse((self.root / "prompt-library.json").exists())
+        self.add_prompt("尚在输入", return_to_library=False)
+        self.assertFalse(snapshot.exists())
         self.page.body.setPlainText("完成的正文\n第二行")
-        QTest.qWait(210)
+        QTest.qWait(250)
+        self.assertEqual(list(PromptLibraryStore(self.root).prompts.values()), [{
+            "title": "未命名提示词", "body": "完成的正文\n第二行", "body_only": True,
+        }])
+        self.assertTrue(self.page.editor_view.isVisible())
         reopened = self.create_page()
-        self.assertEqual(reopened.title.text(), "未命名提示词")
+        self.open_card(page=reopened)
         self.assertEqual(reopened.body.toPlainText(), "完成的正文\n第二行")
-        self.assertEqual(self.page.title.text(), "")
-        self.assertFalse(self.page.save_button.isEnabled())
+
+    def test_legacy_title_only_can_be_edited_or_cleared_without_resurrecting_title(self):
+        store = PromptLibraryStore(self.root)
+        store.update("legacy", {"title": "旧版只有标题", "body": ""}, expected=None)
+        store.update("both", {"title": "旧标题", "body": "实际正文\n第二行"}, expected=None)
+        before = store.path.read_bytes()
+        page = self.create_page()
+        self.open_card(0, page=page)
+        self.assertEqual(page.body.toPlainText(), "实际正文\n第二行")
+        page.back_button.click()
+        self.open_card(1, page=page)
+        self.assertEqual(page.body.toPlainText(), "旧版只有标题")
+        QTest.qWait(700)
+        page.back_button.click()
+        self.assertEqual(store.path.read_bytes(), before)
+
+        self.open_card(1, page=page)
+        page.body.clear()
+        page.back_button.click()
+        updated = PromptLibraryStore(self.root).prompts
+        self.assertEqual(updated["legacy"], {"title": "旧版只有标题", "body": "", "body_only": True})
+        self.assertEqual(updated["both"], {"title": "旧标题", "body": "实际正文\n第二行"})
+        reopened = self.create_page()
+        empty = [i for i in range(reopened.prompt_list.count()) if reopened.prompt_list.item(i).data(Qt.ItemDataRole.UserRole) == "legacy"]
+        self.assertEqual(len(empty), 1)
+        self.open_card(empty[0], page=reopened)
+        self.assertEqual(reopened.body.toPlainText(), "")
 
     def test_concurrent_edit_preserves_both_versions(self):
-        self.add_prompt("共用提示词", "初稿")
+        self.add_prompt("初稿")
+        self.open_card()
         other_page = self.create_page()
+        self.open_card(page=other_page)
+        original_id = next(iter(PromptLibraryStore(self.root).prompts))
         self.page.body.setPlainText("第一个窗口的更新")
         self.assertTrue(self.page.flush())
         other_page.body.setPlainText("第二个窗口的更新")
         self.assertTrue(other_page.flush())
         self.assertIn("另存为冲突副本", other_page.status.text())
-        self.assertEqual(other_page.title.text(), "共用提示词（冲突副本）")
-        versions = {value["title"]: value["body"] for value in PromptLibraryStore(self.root).prompts.values()}
-        self.assertEqual(versions, {
-            "共用提示词": "第一个窗口的更新",
-            "共用提示词（冲突副本）": "第二个窗口的更新",
-        })
+        self.assertEqual(other_page.body.toPlainText(), "第二个窗口的更新")
+        prompts = PromptLibraryStore(self.root).prompts
+        self.assertEqual(prompts[original_id]["body"], "第一个窗口的更新")
+        self.assertEqual({value["body"] for value in prompts.values()}, {"第一个窗口的更新", "第二个窗口的更新"})
 
     def test_stale_edit_after_external_delete_does_not_resurrect_original(self):
-        self.add_prompt("即将删除", "原始正文")
+        self.add_prompt("原始正文")
+        self.open_card()
         other_page = self.create_page()
+        self.open_card(page=other_page)
         original_id = next(iter(PromptLibraryStore(self.root).prompts))
         with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes):
             self.page.delete_button.click()
@@ -151,30 +209,37 @@ class PromptLibraryTests(unittest.TestCase):
         self.assertTrue(other_page.flush())
         prompts = PromptLibraryStore(self.root).prompts
         self.assertNotIn(original_id, prompts)
-        self.assertEqual(list(prompts.values()), [{"title": "即将删除（冲突副本）", "body": "仍需保留的编辑"}])
+        self.assertEqual([row["body"] for row in prompts.values()], ["仍需保留的编辑"])
 
     def test_delete_from_stale_window_preserves_latest_version_and_local_draft(self):
-        self.add_prompt("共用提示词", "初稿")
+        self.add_prompt("初稿")
+        self.open_card()
         other_page = self.create_page()
+        self.open_card(page=other_page)
         self.page.body.setPlainText("外部更新")
         self.assertTrue(self.page.flush())
         other_page.body.setPlainText("本地草稿")
         with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes):
             other_page.delete_button.click()
-        self.assertEqual(other_page.body.toPlainText(), "外部更新")
         self.assertIn("冲突副本", other_page.status.text())
-        versions = {row["title"]: row["body"] for row in PromptLibraryStore(self.root).prompts.values()}
-        self.assertEqual(versions, {"共用提示词": "外部更新", "共用提示词（冲突副本）": "本地草稿"})
+        self.assertEqual({row["body"] for row in PromptLibraryStore(self.root).prompts.values()}, {"外部更新", "本地草稿"})
 
-    def test_filtered_editor_explains_mismatch_and_enter_opens_match(self):
-        self.add_prompt("目标提示词", "关键字")
-        self.add_prompt("当前提示词", "其他内容")
-        self.page.body.setPlainText("本地改动")
-        self.page.search.setText("关键字")
-        self.assertFalse(self.page.filter_notice.isHidden())
-        self.assertEqual(self.page.title.text(), "当前提示词")
-        self.page.search.returnPressed.emit()
-        self.assertEqual(self.page.title.text(), "目标提示词")
-        self.assertTrue(self.page.filter_notice.isHidden())
-        prompts = {row["title"]: row["body"] for row in PromptLibraryStore(self.root).prompts.values()}
-        self.assertEqual(prompts["当前提示词"], "本地改动")
+    def test_search_retains_focus_until_opening_and_query_survives_edits(self):
+        self.add_prompt("可搜索的正文中有 Needle 字样")
+        self.add_prompt("其他正文")
+        self.page.search.setFocus()
+        QTest.keyClicks(self.page.search, "NEEDLE")
+        self.assertTrue(self.page.search.hasFocus())
+        self.assertTrue(self.page.library_view.isVisible())
+        self.assertEqual(self.page.prompt_list.count(), 1)
+        QTest.keyClick(self.page.search, Qt.Key.Key_Return)
+        self.assertTrue(self.page.editor_view.isVisible())
+        self.assertTrue(self.page.body.hasFocus())
+        self.assertEqual(self.page.body.toPlainText(), "可搜索的正文中有 Needle 字样")
+        self.page.body.setPlainText("更新但仍包含 Needle")
+        self.page.back_button.click()
+        self.assertEqual(self.page.search.text(), "NEEDLE")
+        self.assertEqual(self.page.prompt_list.count(), 1)
+        self.page.prompt_list.itemActivated.emit(self.page.prompt_list.item(0))
+        self.assertTrue(self.page.body.hasFocus())
+        self.assertEqual(self.page.body.toPlainText(), "更新但仍包含 Needle")
