@@ -160,7 +160,7 @@ class RestartPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for legacy, top, codex, fallback in ((0, 0, 0, 0), (1, 0, 0, 0), (2, 1, 0, 2),
-                                                  (3, 0, 0, 0), (4, 0, 2, 4), (5, 4, 0, 5), (6, 4, 0, 5)):
+                                                  (3, 0, 0, 0), (4, 0, 3, 4), (5, 4, 0, 5), (6, 4, 0, 5)):
                 with self.subTest(legacy_tab=legacy):
                     state = AssistantState(root)
                     ui = {"tab": legacy}

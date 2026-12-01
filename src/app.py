@@ -266,6 +266,7 @@ class MainWindow(QMainWindow):
 
         apply_desktop_theme(self, self.dark_theme)
         self.welcome_page.set_dark(self.dark_theme)
+        self.ai_assistants_page.sync_theme(self.dark_theme)
         for index in range(self.nav.count()):
             item = self.nav.item(index)
             item.setIcon(navigation_icon(item.data(Qt.ItemDataRole.UserRole), self.dark_theme))
@@ -387,7 +388,7 @@ class MainWindow(QMainWindow):
             return
         self.ai_assistants_page.stop()
         self.update_controller.stop()
-        workers = (self.ai_assistants_page.worker, *self.update_controller.workers())
+        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers())
         if any(worker and worker.isRunning() for worker in workers):
             self.quitting = True
             # A thread may finish between isRunning() and connecting finished.

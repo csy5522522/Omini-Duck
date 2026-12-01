@@ -1,5 +1,4 @@
 """Quota window classification, safe management probes and UI partial failures."""
-import copy
 import json
 from pathlib import Path
 import tempfile

@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.2-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.0.4-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.2-Setup.exe`，运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装 v2.0.1 的用户可以直接覆盖升级。
+1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.4-Setup.exe`（本地构建名为 `Omini工具箱-2.0.4-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
@@ -32,7 +32,17 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 | --- | --- |
 | 程序启动 | 设置程序路径、代理和工作目录，选择官方登录、API 登录或本地账号池及所用档案，也可以收藏常用配置。 |
 | API 配置 | 点击「添加配置」，选择 API 登录或官方登录并输入名称。选择已添加的配置，即可编辑对应的登录设置或模型。 |
+| Token 统计 | 汇总官方 `~/.codex` 与 Omini 隔离环境的 Token 消耗、缓存命中率、推理 Token、20 周活跃热力图、按模型/会话/日期/工作区明细与 CSV/JSON 导出。 |
 | 高级设置 | 填写本地账号池的端口、代理和模型，管理成员、API 线路、额度和调度。启动账号池后再选择相应的启动环境。 |
+
+## Antigravity 反重力
+
+| 页面 | 用途 |
+| --- | --- |
+| 程序启动 | 设置程序路径、代理与启动参数。点击「启动应用」将纯净启动（若已装插件自动还原官方原版）；点击「带插件启动」自动下载并安装 `antigravity-context-viewer` 后启动。 |
+| 上下文看板 | 实时监控会话上下文占用、高占用预警、生成速度 (`tok/s`)、会话构成与附件产物估算、按模型上下文预算及 `agy CLI` 一键启动。 |
+| Token 统计 | 融合桌面端与 CLI 会话日志及历史台账，展示 KPI、20 周深浅自适应热力图、订阅对比与 CSV/JSON 导出。 |
+| 插件与设置 | 管理 `antigravity-context-viewer` 安装/更新/卸载还原、伴随看板与预警、三语界面、5 档热力图配色及自定义模型单价。 |
 
 ### 使用自己的 API
 
@@ -84,6 +94,26 @@ $version = .\.venv\Scripts\python.exe app_version.py
 ```
 
 安装包需要 Inno Setup 6.7.3 或更新版本，脚本可用 `-Compiler` 指定 `ISCC.exe`。安装包和 SHA-256 校验文件生成在 `artifacts/installers/` 下对应版本的目录。便携版需要保留 EXE、`_internal` 和 `tools` 的配套结构。Windows 自检支持 `--self-test-desktop`、`--self-test-ai-assistants` 和 `--self-test-update`。
+
+## 目录结构
+
+```text
+Omini Duck/
+├─ app.py                     # 源码运行入口（转发至 src/app.py）
+├─ app_version.py             # 当前版本号定义
+├─ build.ps1                  # 一键安装依赖并打包便携发布目录
+├─ Omini工具箱.spec           # PyInstaller 打包配置
+├─ Start-Omini-Desktop.cmd    # Windows 双击启动脚本
+├─ requirements.txt           # Python 依赖声明
+├─ src/                       # 桌面端全部核心源码（PySide6 UI、账号池、Antigravity 插件管理、Token 统计、自动更新）
+├─ tests/                     # 单元测试与 Qt UI 回归测试（unittest）
+├─ scripts/                   # 发布构建、Inno Setup 编译、引擎拉取与发布包/安装器校验脚本
+├─ installer/                 # Inno Setup 安装脚本、简体中文语言包与安装版使用说明
+├─ assets/                    # 应用图标（.ico / 多尺寸 .png）与首页黑金鸭插画
+├─ docs/images/               # README 文档配图
+├─ tools/                     # CLIProxyAPI 引擎二进制（忽略于 Git）及许可证/版本说明
+└─ artifacts/                 # 本地构建输出（忽略于 Git，仅保留最新版本的 releases/installers/verification）
+```
 
 ## 版本和数据
 

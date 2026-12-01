@@ -86,7 +86,8 @@ def run_desktop_test(app_module):
                     assert window.nav.currentRow() == 1
                     assert page.codex_tabs.tabText(0) == "程序启动"
                     assert page.codex_tabs.tabText(1) == "API 配置"
-                    assert page.codex_tabs.tabText(2) == "高级设置"
+                    assert page.codex_tabs.tabText(2) == "Token 统计"
+                    assert page.codex_tabs.tabText(3) == "高级设置"
                     rectangle = window.nav.visualItemRect(window.nav_items["settings"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     assert window.content_stack.currentWidget() is window.settings_page

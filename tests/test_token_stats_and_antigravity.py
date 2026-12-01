@@ -1,0 +1,454 @@
+"""Unit and Qt UI tests for Antigravity context/plugin suite and dual Token statistics."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QApplication
+
+from ai_assistants_page import AiAssistantsPage
+from antigravity_plugin import (
+    AntigravityPluginStore, _extract_plugin_zip, active_heatmap_colors,
+    inspect_antigravity_host_integrity, install_antigravity_plugin,
+    plugin_cache_dir, plugin_zip_url, read_plugin_version,
+    restore_antigravity_plugin,
+)
+from token_stats import (
+    export_usage_csv, export_usage_json, scan_antigravity_usage, scan_codex_usage,
+)
+
+
+def _write_antigravity_fixtures(ag_dir: Path, now: datetime) -> str:
+    conv_id = "11111111-2222-3333-4444-555555555555"
+    brain = ag_dir / "brain" / conv_id
+    logs = brain / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    t1 = (now - timedelta(hours=1)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    t2 = (now - timedelta(minutes=59, seconds=40)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    lines = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": t1, "content": "Inspect architecture"},
+        {
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t2,
+            "model": "gemini-4-neon-xhigh", "input_tokens": 12_000, "cache_read_tokens": 48_000,
+            "output_tokens": 1_500, "thinking": "Detailed reasoning trace",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "app.py"}}],
+        },
+    ]
+    (logs / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    (brain / "analysis.md").write_text("# Report\n" + "hello world " * 40, encoding="utf-8")
+
+    # Summary DB
+    con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+    try:
+        con.execute(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, "
+            "step_count integer, last_modified_time text, workspace_uris text, status text, source text)"
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (conv_id, "架构审查会话", 2, t2, "file:///workspace/Omini", "IDLE", "desktop"),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Ledger with duplicate step 1 (must NOT double count) + an older archived call
+    old_ts = (now - timedelta(days=10)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    ledger = {
+        "version": "1.0.0",
+        "calls": {
+            f"{conv_id}#1": {
+                "callId": f"{conv_id}#1", "cascadeId": conv_id, "stepIndex": 1,
+                "source": "desktop", "model": "gemini-4-neon-xhigh",
+                "inputTokens": 12_000, "cacheReadTokens": 48_000, "outputTokens": 1_500, "totalTokens": 61_500,
+                "date": now.strftime("%Y-%m-%d"), "created_at": t2,
+                "speedArchive": {"durationSec": 10.0, "ttftSec": 1.2, "streamingTps": 150.0},
+            },
+            "old-conv#1": {
+                "callId": "old-conv#1", "cascadeId": "old-conv", "stepIndex": 1,
+                "source": "cli", "model": "gemini-3.8-flash",
+                "inputTokens": 5_000, "cacheReadTokens": 10_000, "outputTokens": 500, "totalTokens": 15_500,
+                "date": (now - timedelta(days=10)).strftime("%Y-%m-%d"), "created_at": old_ts,
+            },
+        },
+    }
+    (ag_dir / "pricing_ledger_v1.json").write_text(json.dumps(ledger), encoding="utf-8")
+    return conv_id
+
+
+def _write_codex_fixtures(codex_home: Path, now: datetime) -> None:
+    sess_dir = codex_home / "sessions" / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+    sess_dir.mkdir(parents=True)
+    ts1 = (now - timedelta(minutes=10)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    ts2 = (now - timedelta(minutes=5)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    events = [
+        {"timestamp": ts1, "type": "session_meta", "payload": {"id": "sess-001", "cwd": r"C:\Work\OminiDuck"}},
+        {"timestamp": ts1, "type": "turn_context", "payload": {"model": "gpt-6.2-sol", "cwd": r"C:\Work\OminiDuck"}},
+        {
+            "timestamp": ts1, "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 20_000, "cached_input_tokens": 12_000, "output_tokens": 800, "reasoning_output_tokens": 300, "total_tokens": 20_800},
+                    "last_token_usage": {"input_tokens": 20_000, "cached_input_tokens": 12_000, "output_tokens": 800, "reasoning_output_tokens": 300, "total_tokens": 20_800},
+                    "model_context_window": 400_000,
+                },
+            },
+        },
+        # Duplicate snapshot (same total_token_usage) -> must be ignored
+        {
+            "timestamp": ts1, "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 20_000, "cached_input_tokens": 12_000, "output_tokens": 800, "reasoning_output_tokens": 300, "total_tokens": 20_800},
+                    "last_token_usage": {"input_tokens": 20_000, "cached_input_tokens": 12_000, "output_tokens": 800, "reasoning_output_tokens": 300, "total_tokens": 20_800},
+                    "model_context_window": 400_000,
+                },
+            },
+        },
+        {
+            "timestamp": ts2, "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 50_000, "cached_input_tokens": 37_000, "output_tokens": 2_000, "reasoning_output_tokens": 900, "total_tokens": 52_000},
+                    "last_token_usage": {"input_tokens": 30_000, "cached_input_tokens": 25_000, "output_tokens": 1_200, "reasoning_output_tokens": 600, "total_tokens": 31_200},
+                    "model_context_window": 400_000,
+                },
+            },
+        },
+    ]
+    (sess_dir / "rollout-fixture.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+
+class TokenStatsAnalyticsTests(unittest.TestCase):
+    def test_antigravity_usage_deduplicates_transcript_and_ledger_and_exports(self):
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = _write_antigravity_fixtures(root, now)
+            all_report = scan_antigravity_usage(ag_dir=root, period="all", now=now)
+            self.assertEqual(all_report["summary"]["calls"], 2)
+            self.assertEqual(all_report["summary"]["total_tokens"], 61_500 + 15_500)
+            self.assertEqual(all_report["sources"]["desktop"]["total"], 61_500)
+            self.assertEqual(all_report["sources"]["cli"]["total"], 15_500)
+            self.assertEqual(all_report["sessions"][0]["id"], conv_id)
+            self.assertEqual(all_report["sessions"][0]["title"], "架构审查会话")
+            self.assertEqual(all_report["sessions"][0]["avg_tps"], 150.0)
+
+            today_report = scan_antigravity_usage(ag_dir=root, period="today", now=now)
+            self.assertEqual(today_report["summary"]["calls"], 1)
+            self.assertEqual(today_report["summary"]["total_tokens"], 61_500)
+            self.assertGreater(today_report["summary"]["cost_usd"], 0.0)
+
+            csv_out = root / "out.csv"
+            json_out = root / "out.json"
+            export_usage_csv(all_report, csv_out)
+            export_usage_json(all_report, json_out)
+            self.assertIn("总 Token", csv_out.read_text(encoding="utf-8-sig"))
+            self.assertEqual(json.loads(json_out.read_text(encoding="utf-8"))["summary"]["calls"], 2)
+
+    def test_codex_usage_deduplicates_repeated_snapshots_and_counts_reasoning(self):
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / ".codex"
+            _write_codex_fixtures(home, now)
+            report = scan_codex_usage(codex_homes=[("native", home)], period="today", now=now)
+            summary = report["summary"]
+            self.assertEqual(summary["calls"], 2)
+            self.assertEqual(summary["sessions"], 1)
+            # uncached input = (20000-12000) + (30000-25000) = 13000; cached = 37000; output = 2000
+            self.assertEqual(summary["input_tokens"], 13_000)
+            self.assertEqual(summary["cache_tokens"], 37_000)
+            self.assertEqual(summary["output_tokens"], 2_000)
+            self.assertEqual(summary["reasoning_tokens"], 900)
+            self.assertEqual(summary["total_tokens"], 52_000)
+            self.assertEqual(report["models"][0]["model"], "gpt-6.2-sol")
+            self.assertEqual(report["workspaces"][0]["workspace"], r"C:\Work\OminiDuck")
+            self.assertEqual(report["sessions"][0]["context_tokens"], 31_200)
+            self.assertEqual(report["sessions"][0]["context_limit"], 400_000)
+
+    def test_plugin_store_and_host_integrity_detection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AntigravityPluginStore(root)
+            updated = dict(store.data)
+            updated["panel_language"] = "en"
+            updated["context_warn_percent"] = 85
+            updated["model_context_limits"] = {"gemini-4-neon": 512_000}
+            store.save(updated)
+            reloaded = AntigravityPluginStore(root)
+            self.assertEqual(reloaded.data["panel_language"], "en")
+            self.assertEqual(reloaded.data["context_warn_percent"], 85)
+            self.assertEqual(reloaded.data["model_context_limits"]["gemini-4-neon"], 512_000)
+            self.assertEqual(len(active_heatmap_colors(reloaded.data, dark=False)), 5)
+
+            exe = root / "Antigravity.exe"
+            exe.write_bytes(b"MZ")
+            asar = root / "resources" / "app.asar"
+            asar.parent.mkdir(parents=True)
+            header = b'{"files":{"dist":{"files":{"main.js":{"size":10}}}}}'
+            asar.write_bytes(b"\x04\x00\x00\x00" + len(header).to_bytes(4, "little") * 3 + header)
+            clean = inspect_antigravity_host_integrity(str(exe))
+            self.assertTrue(clean["found"] and clean["clean"])
+
+            patched_header = b'{"files":{"dist":{"files":{"meter-renderer.js":{"size":10}}}}}'
+            asar.write_bytes(b"\x04\x00\x00\x00" + len(patched_header).to_bytes(4, "little") * 3 + patched_header)
+            dirty = inspect_antigravity_host_integrity(str(exe))
+            self.assertTrue(dirty["found"] and not dirty["clean"] and dirty["installed"])
+
+    def test_plugin_zip_extraction_zip_slip_guard_and_stub_cli_install_restore(self):
+        self.assertEqual(
+            plugin_zip_url("https://github.com/elviscjn-cjn/antigravity-context-viewer"),
+            "https://github.com/elviscjn-cjn/antigravity-context-viewer/archive/refs/heads/main.zip",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 1. Valid archive extracts cleanly & strips GitHub top-level folder
+            good_zip = root / "good.zip"
+            stub_js = (
+                "const fs = require('fs');\n"
+                "const args = process.argv.slice(2);\n"
+                "const cmd = args[0];\n"
+                "const idx = args.indexOf('--path');\n"
+                "const target = idx >= 0 ? args[idx + 1] : '';\n"
+                "const makeAsar = (body) => {\n"
+                "  const b = Buffer.from(body, 'utf8');\n"
+                "  const h = Buffer.alloc(16);\n"
+                "  h.writeUInt32LE(4, 0); h.writeUInt32LE(b.length, 4); h.writeUInt32LE(b.length, 8); h.writeUInt32LE(b.length, 12);\n"
+                "  return Buffer.concat([h, b]);\n"
+                "};\n"
+                "if (cmd === 'install') {\n"
+                "  fs.writeFileSync(target, makeAsar('{\"files\":{\"dist\":{\"files\":{\"meter-renderer.js\":{\"size\":1}}}}}'));\n"
+                "  console.log('STUB_INSTALLED');\n"
+                "} else if (cmd === 'restore') {\n"
+                "  fs.writeFileSync(target, makeAsar('{\"files\":{\"dist\":{\"files\":{\"main.js\":{\"size\":1}}}}}'));\n"
+                "  console.log('STUB_RESTORED');\n"
+                "} else { process.exit(2); }\n"
+            )
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("antigravity-context-viewer-main/cli.js", stub_js)
+                zf.writestr("antigravity-context-viewer-main/package.json", json.dumps({"version": "0.9.3"}))
+            cli = _extract_plugin_zip(good_zip, plugin_cache_dir(root))
+            self.assertTrue(cli.is_file())
+            self.assertEqual(read_plugin_version(cli), "0.9.3")
+
+            # 2. Malicious Zip Slip archive is rejected
+            bad_zip = root / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("repo-main/../../escape.txt", "nope")
+            with self.assertRaises(ValueError):
+                _extract_plugin_zip(bad_zip, root / "bad-dest")
+
+            # 3. Real Node.js execution against isolated temp Antigravity app.asar
+            fake_app = root / "FakeAntigravity"
+            exe = fake_app / "Antigravity.exe"
+            asar = fake_app / "resources" / "app.asar"
+            asar.parent.mkdir(parents=True)
+            exe.write_bytes(b"MZ")
+            clean_hdr = b'{"files":{"dist":{"files":{"main.js":{"size":1}}}}}'
+            asar.write_bytes(b"\x04\x00\x00\x00" + len(clean_hdr).to_bytes(4, "little") * 3 + clean_hdr)
+
+            self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
+            ins = install_antigravity_plugin(root, str(exe), settings={"plugin_local_dir": ""})
+            self.assertTrue(ins["ok"])
+            self.assertEqual(ins["version"], "0.9.3")
+            self.assertTrue(ins["integrity"]["installed"])
+            self.assertFalse(ins["integrity"]["clean"])
+
+            res = restore_antigravity_plugin(root, str(exe), settings={"plugin_local_dir": ""})
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["already_clean"])
+            self.assertTrue(res["integrity"]["clean"])
+            self.assertFalse(res["integrity"]["installed"])
+
+
+class AntigravityAndCodexUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="omini-ag-ui-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.page = AiAssistantsPage(self.root)
+
+    def tearDown(self):
+        self.page.stop()
+        if self.page.worker is not None:
+            self.page.worker.wait(5000)
+        self.page.close()
+        self.page.deleteLater()
+        self.qt.processEvents()
+
+    def test_codex_and_antigravity_tabs_and_plugin_vs_plain_launch(self):
+        page = self.page
+        self.assertEqual(
+            [page.codex_tabs.tabText(i) for i in range(page.codex_tabs.count())],
+            ["程序启动", "API 配置", "Token 统计", "高级设置"],
+        )
+        self.assertEqual(
+            [page.antigravity_tabs.tabText(i) for i in range(page.antigravity_tabs.count())],
+            ["程序启动", "上下文看板", "Token 统计", "插件与设置"],
+        )
+
+        ag_profile = page.profiles["antigravity"]
+        self.assertIsNone(ag_profile.favorite_button)
+        self.assertIsNotNone(ag_profile.plugin_launch_button)
+        self.assertEqual(ag_profile.plugin_launch_button.text(), "带插件启动")
+        self.assertEqual(ag_profile.launch_button.text(), "启动应用")
+
+        fake_app = self.root / "FakeAntigravity"
+        exe = fake_app / "Antigravity.exe"
+        asar = fake_app / "resources" / "app.asar"
+        asar.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZfixture")
+        clean_hdr = b'{"files":{"dist":{"files":{"main.js":{"size":1}}}}}'
+        asar.write_bytes(b"\x04\x00\x00\x00" + len(clean_hdr).to_bytes(4, "little") * 3 + clean_hdr)
+
+        # Put a stub antigravity-context-viewer cli.js in the page's isolated plugin cache
+        cache_dir = plugin_cache_dir(self.root)
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "package.json").write_text(json.dumps({"version": "0.9.3"}), encoding="utf-8")
+        (cache_dir / "cli.js").write_text(
+            "const fs = require('fs');\n"
+            "const args = process.argv.slice(2);\n"
+            "const cmd = args[0];\n"
+            "const target = args[args.indexOf('--path') + 1];\n"
+            "const makeAsar = (body) => {\n"
+            "  const b = Buffer.from(body, 'utf8');\n"
+            "  const h = Buffer.alloc(16);\n"
+            "  h.writeUInt32LE(4, 0); h.writeUInt32LE(b.length, 4); h.writeUInt32LE(b.length, 8); h.writeUInt32LE(b.length, 12);\n"
+            "  return Buffer.concat([h, b]);\n"
+            "};\n"
+            "if (cmd === 'install') fs.writeFileSync(target, makeAsar('{\"files\":{\"meter-renderer.js\":{\"size\":1}}}'));\n"
+            "else if (cmd === 'restore') fs.writeFileSync(target, makeAsar('{\"files\":{\"main.js\":{\"size\":1}}}'));\n",
+            encoding="utf-8",
+        )
+
+        ag_profile.program.setText(str(exe))
+        ag_profile.cwd.setText(str(self.root))
+
+        # 1. Plain launch ("启动应用") on clean app.asar launches immediately without installing plugin.
+        with patch("ai_assistants_page.launch_assistant", return_value=4321) as launcher:
+            ag_profile.launch_button.click()
+            self.qt.processEvents()
+        launcher.assert_called_once()
+        self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
+        self.assertFalse(page.antigravity_context_tab.plugin_session_active)
+        self.assertFalse(page.antigravity_context_tab.hud.isVisible())
+        self.assertFalse(page.antigravity_context_tab.poll_timer.isActive())
+
+        # 2. Plugin launch ("带插件启动") installs plugin via cli.js install AND launches Antigravity!
+        with patch("ai_assistants_page.launch_assistant", return_value=5432) as launcher, \
+                patch.object(page.antigravity_context_tab, "refresh") as refresh_ctx:
+            ag_profile.plugin_launch_button.click()
+            self._wait_until(lambda: page.worker is None and launcher.call_count == 1)
+        launcher.assert_called_once()
+        self.assertTrue(inspect_antigravity_host_integrity(str(exe))["installed"])
+        self.assertTrue(page.antigravity_context_tab.plugin_session_active)
+        self.assertTrue(page.antigravity_context_tab.poll_timer.isActive())
+        refresh_ctx.assert_called()
+
+        # 3. Subsequent plain launch ("启动应用") detects installed plugin, auto-restores clean app.asar, and launches cleanly!
+        with patch("ai_assistants_page.launch_assistant", return_value=6543) as launcher:
+            ag_profile.launch_button.click()
+            self._wait_until(lambda: page.worker is None and launcher.call_count == 1)
+        launcher.assert_called_once()
+        self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
+        self.assertFalse(page.antigravity_context_tab.plugin_session_active)
+        self.assertFalse(page.antigravity_context_tab.hud.isVisible())
+        self.assertFalse(page.antigravity_context_tab.poll_timer.isActive())
+
+    def _wait_until(self, predicate, timeout_ms: int = 5000) -> None:
+        if predicate():
+            return
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.timeout.connect(lambda: loop.quit() if predicate() else None)
+        poll.start(25)
+        QTimer.singleShot(timeout_ms, loop.quit)
+        loop.exec()
+        poll.stop()
+
+    def test_token_panels_render_fixture_reports_in_background(self):
+        now = datetime.now().astimezone()
+        ag_dir = self.root / "ag-fixture"
+        codex_home = self.root / "codex-fixture"
+        _write_antigravity_fixtures(ag_dir, now)
+        _write_codex_fixtures(codex_home, now)
+
+        self.page.antigravity_token_stats._ag_dir = ag_dir
+        self.page.antigravity_context_tab._ag_dir = ag_dir
+        self.page.codex_token_stats._codex_homes = [("native", codex_home)]
+
+        self.page.antigravity_token_stats.period_combo.setCurrentIndex(
+            self.page.antigravity_token_stats.period_combo.findData("all")
+        )
+        self.page.codex_token_stats.period_combo.setCurrentIndex(
+            self.page.codex_token_stats.period_combo.findData("all")
+        )
+        self.page.antigravity_token_stats.refresh()
+        self.page.codex_token_stats.refresh()
+        self.page.antigravity_context_tab.refresh()
+
+        self._wait_until(
+            lambda: (
+                self.page.antigravity_token_stats.last_report is not None
+                and self.page.codex_token_stats.last_report is not None
+                and len(self.page.antigravity_context_tab._sessions) > 0
+                and self.page.antigravity_token_stats._worker is None
+                and self.page.codex_token_stats._worker is None
+                and self.page.antigravity_context_tab._worker is None
+            )
+        )
+
+        self.assertIsNotNone(self.page.antigravity_token_stats.last_report)
+        self.assertEqual(self.page.antigravity_token_stats.models_table.rowCount(), 2)
+        self.assertIsNotNone(self.page.codex_token_stats.last_report)
+        self.assertEqual(self.page.codex_token_stats.models_table.rowCount(), 1)
+        self.assertIn("52.0K", self.page.codex_token_stats.card_total.value_label.text())
+
+        # Antigravity Context Tab renders fixture session, speed, attachment audit, and HUD text
+        ctx = self.page.antigravity_context_tab
+        self.assertEqual(ctx.session_combo.count(), 1)
+        self.assertIn("gemini-4-neon-xhigh", ctx.context_summary.text())
+        self.assertIn("150.0 tok/s", ctx.speed_label.text())
+        self.assertEqual(ctx.attach_table.rowCount(), 1)
+        self.assertIn("analysis.md", ctx.attach_table.item(0, 0).text())
+        self.assertIn("gemini-4-neon-xhigh", ctx.hud.summary_label.text())
+
+        # Save & reset custom model context budget
+        ctx.model_budget_combo.setCurrentText("gemini-4-neon-xhigh")
+        ctx.budget_spin.setValue(512_000)
+        with patch.object(ctx, "refresh"):
+            ctx.save_budget_button.click()
+        self.assertEqual(self.page.antigravity_plugin_store.data["model_context_limits"]["gemini-4-neon-xhigh"], 512_000)
+        with patch.object(ctx, "refresh"):
+            ctx.reset_budget_button.click()
+        self.assertNotIn("gemini-4-neon-xhigh", self.page.antigravity_plugin_store.data["model_context_limits"])
+
+        # Plugin Settings Tab save & language/palette propagation
+        settings_tab = self.page.antigravity_plugin_tab
+        settings_tab.warn_spin.setValue(88)
+        settings_tab.lang_combo.setCurrentIndex(settings_tab.lang_combo.findData("en"))
+        settings_tab.save_button.click()
+        self.assertEqual(self.page.antigravity_plugin_store.data["context_warn_percent"], 88)
+        self.assertEqual(self.page.antigravity_plugin_store.data["panel_language"], "en")
+        self.assertEqual(ctx.scan_button.text(), "Scan Now")
+        settings_tab.reset_button.click()
+        self.assertEqual(self.page.antigravity_plugin_store.data["panel_language"], "zh-CN")
+        self.assertEqual(ctx.scan_button.text(), "立即扫描")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,7 +20,6 @@ from desktop_credentials import protect_password, unprotect_password
 from project_paths import PROJECT_ROOT
 
 REPOSITORY = "csy5522522/Omini-Duck"
-RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 API_ROOT = "https://api.github.com"
 DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
                   "github-releases.githubusercontent.com"}

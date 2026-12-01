@@ -1,11 +1,18 @@
+# Python & virtual environments
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# Build caches & release outputs
 .cache/
 artifacts/
+
+# Local runtime logs, secrets & external engine binaries
 *.log
 *.tmp
+*.bak
+*.orig
 .env
 .env.*
 /tools/*.exe
@@ -14,3 +21,7 @@ artifacts/
 **/ai-assistants/
 **/updates/
 **/account-session.bin
+
+# OS metadata
+.DS_Store
+Thumbs.db

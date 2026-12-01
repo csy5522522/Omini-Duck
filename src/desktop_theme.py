@@ -233,13 +233,26 @@ def apply_desktop_theme(window, dark: bool) -> None:
         QScrollArea#assistantFormScroll QGroupBox {{
             font-size: 14px; padding: 16px 11px 11px;
         }}
-        QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox {{
+        QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
             background: {field}; border: 1px solid {border}; border-radius: 7px;
             padding: 6px 9px; selection-background-color: {accent}; selection-color: {accent_ink};
         }}
         QScrollArea#assistantFormScroll QLineEdit, QScrollArea#assistantFormScroll QComboBox,
-        QScrollArea#assistantFormScroll QSpinBox {{
+        QScrollArea#assistantFormScroll QSpinBox, QScrollArea#assistantFormScroll QDoubleSpinBox {{
             font-size: 14px; min-height: 24px; padding: 6px 10px;
+        }}
+        QFrame#metricCard {{
+            background: {card}; border: 1px solid {border}; border-radius: 12px;
+        }}
+        QLabel#metricValue {{
+            font-size: 21px; font-weight: 700; color: {brand};
+        }}
+        QProgressBar {{
+            background: {soft}; border: 1px solid {border}; border-radius: 7px;
+            text-align: center; color: {ink}; font-weight: 600;
+        }}
+        QProgressBar::chunk {{
+            background: {accent}; border-radius: 6px;
         }}
         QComboBox QAbstractItemView {{
             background: {card}; border: 1px solid {border}; selection-background-color: {accent};

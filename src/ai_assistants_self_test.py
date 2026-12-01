@@ -92,7 +92,8 @@ def run_ai_assistants_test(app_module) -> int:
                 assert set(page.profiles) == {"codex", "antigravity", "claude_desktop", "deepseek"}
                 assert page.codex_tabs.tabText(0) == "程序启动"
                 assert page.codex_tabs.tabText(1) == "API 配置"
-                assert page.codex_tabs.tabText(2) == "高级设置"
+                assert page.codex_tabs.tabText(2) == "Token 统计"
+                assert page.codex_tabs.tabText(3) == "高级设置"
                 assert not hasattr(page.profiles["codex"], "kind")
                 assert not hasattr(page, "model")
                 assert not page.is_running

@@ -4,7 +4,6 @@ import json
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

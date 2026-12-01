@@ -69,6 +69,8 @@ class DesktopFormScrollingTests(unittest.TestCase):
                         self.assertIs(page.codex_tabs.currentWidget(), page.pool_scroll)
             finally:
                 page.stop()
+                if page.worker is not None:
+                    page.worker.wait(15000)
                 window.close()
                 window.deleteLater()
                 self.qt.processEvents()

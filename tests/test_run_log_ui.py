@@ -30,6 +30,8 @@ class RunLogUiTests(unittest.TestCase):
 
     def tearDown(self):
         self.page.stop()
+        if self.page.worker is not None:
+            self.page.worker.wait(15000)
         self.stack.close()
         self.stack.deleteLater()
         self.qt.processEvents()
