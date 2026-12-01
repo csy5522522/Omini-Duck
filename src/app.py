@@ -9,7 +9,7 @@ from typing import Any
 
 from project_paths import PROJECT_ROOT, RESOURCE_ROOT
 from app_version import APP_VERSION
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
@@ -67,6 +67,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         from ai_assistants_page import AiAssistantsPage
         from desktop_settings import DesktopSettingsPage
+        from prompt_library import PromptLibraryPage
         from updater_page import DesktopUpdateController
 
         APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
         self.settings_page = DesktopSettingsPage(
             APP_DIR, source_launcher=PROJECT_ROOT / "app.py", tray_available=QSystemTrayIcon.isSystemTrayAvailable()
         )
+        self.prompt_library_page = PromptLibraryPage(APP_DIR)
         self.update_controller = DesktopUpdateController(APP_VERSION, APP_DIR / "updates", self)
         self.update_controller.install_requested.connect(self.install_update)
         self._build_ui()
@@ -146,7 +148,7 @@ class MainWindow(QMainWindow):
         }
         entries = [("home", "首页")]
         entries.extend((key, tabs.tabText(index)) for key, index in self.assistant_sections.items())
-        entries.append(("settings", "设置"))
+        entries.extend((("prompt_library", "提示词工程"), ("settings", "设置")))
         self.nav_items = {}
         for key, label in entries:
             item = QListWidgetItem(label)
@@ -185,8 +187,14 @@ class MainWindow(QMainWindow):
 
         self.welcome_page = WelcomePage(resource_path("assets/desktop-welcome-duck.png"))
         self.content_stack = QStackedWidget()
+        self.standalone_pages = {
+            "home": self.welcome_page,
+            "prompt_library": self.prompt_library_page,
+            "settings": self.settings_page,
+        }
         self.content_stack.addWidget(self.welcome_page)
         self.content_stack.addWidget(self.ai_assistants_page)
+        self.content_stack.addWidget(self.prompt_library_page)
         self.content_stack.addWidget(self.settings_page)
         layout.addWidget(self.content_stack, 1)
 
@@ -198,11 +206,13 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         section = item.data(Qt.ItemDataRole.UserRole)
-        if section == "home":
-            self.content_stack.setCurrentWidget(self.welcome_page)
+        if (self.content_stack.currentWidget() is self.prompt_library_page
+                and section != "prompt_library" and not self.prompt_library_page.flush()):
+            with QSignalBlocker(self.nav):
+                self.nav.setCurrentItem(self.nav_items["prompt_library"])
             return
-        if section == "settings":
-            self.content_stack.setCurrentWidget(self.settings_page)
+        if section in self.standalone_pages:
+            self.content_stack.setCurrentWidget(self.standalone_pages[section])
             return
         self.content_stack.setCurrentWidget(self.ai_assistants_page)
         self.ai_assistants_page.tabs.setCurrentIndex(self.assistant_sections[section])
@@ -380,6 +390,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "window_layout_timer"): self.window_layout_timer.start()
 
     def closeEvent(self, event: Any) -> None:
+        if not self.prompt_library_page.flush():
+            self.pending_update = None
+            self.quitting = False
+            self.nav.setCurrentItem(self.nav_items["prompt_library"])
+            self.restore_window()
+            event.ignore()
+            return
         self.save_window_layout()
         if not self.quitting and self.ai_assistants_page.wants_background and QSystemTrayIcon.isSystemTrayAvailable():
             self.hide()

@@ -113,7 +113,8 @@ class DesktopShellTests(unittest.TestCase):
         self.assertFalse(page.tabs.tabBar().isVisible())
         self.assertEqual(
             [window.nav.item(index).text() for index in range(window.nav.count())],
-            ["首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志", "设置"],
+            ["首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
+             "提示词工程", "设置"],
         )
         for row in range(1, page.tabs.count() + 1):
             item_rect = window.nav.visualItemRect(window.nav.item(row))
@@ -130,9 +131,17 @@ class DesktopShellTests(unittest.TestCase):
             [page.codex_tabs.tabText(index) for index in range(page.codex_tabs.count())],
             ["程序启动", "API 配置", "Token 统计", "高级设置"],
         )
+        prompts = window.nav.visualItemRect(window.nav_items["prompt_library"])
+        QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=prompts.center())
+        library = window.prompt_library_page
+        self.assertIs(window.content_stack.currentWidget(), library)
+        library.add_button.click()
+        library.title.setText("回归测试")
+        library.body.setPlainText("提示词正文")
         settings = window.nav.visualItemRect(window.nav_items["settings"])
         QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=settings.center())
         self.assertIs(window.content_stack.currentWidget(), window.settings_page)
+        self.assertTrue((self.root / "prompt-library.json").is_file())
 
     def test_sidebar_collapse_retains_tooltips_and_restores_after_reopen(self):
         window = self.create_window()

@@ -72,10 +72,11 @@ def run_desktop_test(app_module):
                         window.nav.setCurrentItem(window.nav_items["home"])
                     report["tray_launch_presets"] = True
                     assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
-                    assert window.nav.isVisible() and window.nav.count() == 7
+                    assert window.nav.isVisible() and window.nav.count() == 8
                     assert not page.tabs.tabBar().isVisible()
                     assert [window.nav.item(row).text() for row in range(window.nav.count())] == [
-                        "首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志", "设置",
+                        "首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
+                        "提示词工程", "设置",
                     ]
                     for row in range(1, page.tabs.count() + 1):
                         rectangle = window.nav.visualItemRect(window.nav.item(row))
@@ -88,9 +89,24 @@ def run_desktop_test(app_module):
                     assert page.codex_tabs.tabText(1) == "API 配置"
                     assert page.codex_tabs.tabText(2) == "Token 统计"
                     assert page.codex_tabs.tabText(3) == "高级设置"
+                    for name, tabs in page.extra_stats_tabs.items():
+                        assert tabs.tabText(1) == "Token 统计"
+                        assert tabs.widget(1) is page.token_stats[name]
+                    assert set(page.token_stats) == {"codex", "antigravity", "claude_desktop", "deepseek"}
+                    assert page.antigravity_token_stats.scope_combo.currentData() == "desktop"
+                    rectangle = window.nav.visualItemRect(window.nav_items["prompt_library"])
+                    QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+                    library = window.prompt_library_page
+                    assert window.content_stack.currentWidget() is library
+                    library.add_button.click()
+                    library.title.setText("安装包自检")
+                    library.body.setPlainText("提示词正文")
                     rectangle = window.nav.visualItemRect(window.nav_items["settings"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     assert window.content_stack.currentWidget() is window.settings_page
+                    assert (app_module.APP_DIR / "prompt-library.json").is_file()
+                    report["independent_token_panels"] = True
+                    report["prompt_library"] = True
                     report["desktop_settings"] = True
                     expanded_width = window.sidebar.width()
                     assert not window.sidebar_toggle.icon().isNull() and not window.sidebar_toggle.text()

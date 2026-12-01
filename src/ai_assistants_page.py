@@ -539,6 +539,8 @@ class AiAssistantsPage(QWidget):
         self.codex_launch_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.codex_launch_preset.setMinimumContentsLength(14)
         self.profiles = {}
+        self.extra_stats_tabs = {}
+        self.token_stats = {}
         draft = self.saved_draft
         for name, (title, _) in DESKTOP_ASSISTANTS.items():
             value = copy.deepcopy(self.store.data["profiles"][name])
@@ -560,17 +562,24 @@ class AiAssistantsPage(QWidget):
                 self.antigravity_tabs.addTab(scroll, "程序启动")
                 tab = self.tabs.addTab(self.antigravity_tabs, title)
             else:
-                tab = self.tabs.addTab(scroll, title)
+                subtabs = QTabWidget()
+                subtabs.setAccessibleName(f"{title} 设置")
+                subtabs.addTab(scroll, "程序启动")
+                stats = TokenStatsPanel(name, workspace_root=self.root, report_callback=self.report, parent=self)
+                subtabs.addTab(stats, "Token 统计")
+                self.extra_stats_tabs[name] = subtabs
+                self.token_stats[name] = stats
+                tab = self.tabs.addTab(subtabs, title)
             self.tabs.tabBar().setTabData(tab, name)
         self.codex_api_scroll = self.build_codex_api_tab()
         self.codex_tabs.addTab(self.codex_api_scroll, "API 配置")
         self.codex_token_stats = TokenStatsPanel(
             "codex",
             workspace_root=self.root,
-            settings_provider=lambda: self.antigravity_plugin_store.data,
             report_callback=self.report,
             parent=self,
         )
+        self.token_stats["codex"] = self.codex_token_stats
         self.codex_tabs.addTab(self.codex_token_stats, "Token 统计")
         self.codex_tabs.addTab(self.build_pool(), "高级设置")
 
@@ -588,6 +597,7 @@ class AiAssistantsPage(QWidget):
             report_callback=self.report,
             parent=self,
         )
+        self.token_stats["antigravity"] = self.antigravity_token_stats
         self.antigravity_plugin_tab = AntigravityPluginSettingsTab(
             self.antigravity_plugin_store,
             root_dir=self.root,
@@ -616,6 +626,8 @@ class AiAssistantsPage(QWidget):
         self.tabs.currentChanged.connect(self.detect_visible_desktop_program)
         self.codex_tabs.currentChanged.connect(self.update_heading)
         self.antigravity_tabs.currentChanged.connect(self.update_heading)
+        for subtabs in self.extra_stats_tabs.values():
+            subtabs.currentChanged.connect(self.update_heading)
         self.update_heading()
         self.refresh_named_codex_profiles()
         self.connect_persistence()
@@ -635,18 +647,15 @@ class AiAssistantsPage(QWidget):
 
     def sync_theme(self, dark: bool):
         self.antigravity_context_tab.apply_theme(dark)
-        self.antigravity_token_stats.sync_appearance(dark=dark)
-        self.codex_token_stats.sync_appearance(dark=dark)
+        for stats in self.token_stats.values():
+            stats.sync_appearance(dark=dark)
 
     def on_antigravity_settings_changed(self):
         dark = self.palette().color(self.palette().ColorRole.Window).lightness() < 128
         self.antigravity_context_tab.apply_language()
         self.antigravity_token_stats.sync_appearance(dark=dark)
-        self.codex_token_stats.sync_appearance(dark=dark)
         if self.antigravity_token_stats.last_report is not None:
             self.antigravity_token_stats.refresh()
-        if self.codex_token_stats.last_report is not None:
-            self.codex_token_stats.refresh()
 
     def open_antigravity_dashboard(self):
         top = self.window()
@@ -684,6 +693,8 @@ class AiAssistantsPage(QWidget):
                 self.antigravity_token_stats: "统计 Antigravity 桌面端与 CLI 的历史 Token 用量、热力图与费用参考。",
                 self.antigravity_plugin_tab: "配置「带插件启动」加载项、面板语言、热力图配色与客户端洁净度检测。",
             }.get(self.antigravity_tabs.currentWidget(), subtitle)
+        elif section in self.extra_stats_tabs and self.extra_stats_tabs[section].currentWidget() is self.token_stats[section]:
+            subtitle = "查看此客户端的 Token 用量记录和按日汇总。"
         self.subtitle.setText(subtitle)
 
     def build_codex_api_tab(self):
@@ -2525,8 +2536,7 @@ class AiAssistantsPage(QWidget):
         return (
             self.worker,
             self.antigravity_context_tab._worker,
-            self.antigravity_token_stats._worker,
-            self.codex_token_stats._worker,
+            *(stats._worker for stats in self.token_stats.values()),
         )
 
     def stop(self):
@@ -2534,8 +2544,8 @@ class AiAssistantsPage(QWidget):
             return
         self.history_timer.stop()
         self.antigravity_context_tab.stop()
-        self.antigravity_token_stats.stop()
-        self.codex_token_stats.stop()
+        for stats in self.token_stats.values():
+            stats.stop()
         saved = self.save_session()
         self.report("退出工具箱，已保存操作与运行状态。" if saved else
                     "退出工具箱，部分状态保存失败；请检查操作记录与数据目录。", "app.close")

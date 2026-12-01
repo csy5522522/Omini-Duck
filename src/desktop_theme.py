@@ -61,6 +61,11 @@ def navigation_icon(section: str, dark: bool) -> QIcon:
         path.moveTo(10, 6)
         path.lineTo(10, 10)
         path.lineTo(13, 11.5)
+    elif section == "prompt_library":
+        path.addRoundedRect(4, 2.5, 12, 15, 1.5, 1.5)
+        for y, end in ((6.5, 13), (10, 13), (13.5, 10.5)):
+            path.moveTo(7, y)
+            path.lineTo(end, y)
     elif section == "settings":
         for index in range(24):
             angle = radians(15 * index - 7.5)

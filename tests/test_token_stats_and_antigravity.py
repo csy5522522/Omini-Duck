@@ -1,4 +1,4 @@
-"""Unit and Qt UI tests for Antigravity context/plugin suite and dual Token statistics."""
+"""Unit and Qt UI tests for Antigravity and client-specific Token statistics."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -20,6 +20,7 @@ from antigravity_plugin import (
     plugin_cache_dir, plugin_zip_url, read_plugin_version,
     restore_antigravity_plugin,
 )
+from extra_token_stats import import_extra_usage
 from token_stats import (
     export_usage_csv, export_usage_json, scan_antigravity_usage, scan_codex_usage,
 )
@@ -155,6 +156,56 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
             export_usage_json(all_report, json_out)
             self.assertIn("总 Token", csv_out.read_text(encoding="utf-8-sig"))
             self.assertEqual(json.loads(json_out.read_text(encoding="utf-8"))["summary"]["calls"], 2)
+
+    def test_antigravity_source_filters_session_details_and_model_speeds(self):
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            desktop_id = _write_antigravity_fixtures(root, now)
+            ledger_path = root / "pricing_ledger_v1.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            model = "gemini-4-neon-xhigh"
+            for case, summary_source, ledger_source, speed in (
+                ("cli", None, "CLI", 60.0),
+                ("unknown", "unlabelled", None, 300.0),
+                ("conflicted", "desktop", "cli", 12.0),
+            ):
+                logs = root / "brain" / case / ".system_generated" / "logs"
+                logs.mkdir(parents=True)
+                (logs / "transcript.jsonl").write_text(json.dumps({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": now.isoformat(),
+                    "model": model, "input_tokens": 40, "output_tokens": 20,
+                }) + "\n", encoding="utf-8")
+                connection = sqlite3.connect(root / "conversation_summaries.db")
+                try:
+                    connection.execute(
+                        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (case, case, 1, now.isoformat(), "", "IDLE", summary_source),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+                ledger["calls"][f"row-{case}"] = {
+                    "callId": f"{case}#1", "cascadeId": case, "source": ledger_source,
+                    "speedArchive": {"streamingTps": speed},
+                }
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+            desktop = scan_antigravity_usage(ag_dir=root, source_filter="desktop", now=now)
+            self.assertEqual({s["id"] for s in desktop["sessions"]}, {desktop_id})
+            self.assertEqual(desktop["summary"]["total_tokens"], 61_500)
+            self.assertEqual(desktop["models"][0]["avg_tps"], 150.0)
+
+            cli = scan_antigravity_usage(ag_dir=root, source_filter="cli", now=now)
+            self.assertEqual({s["id"] for s in cli["sessions"]}, {"cli"})
+            self.assertEqual(cli["summary"]["total_tokens"], 15_500 + 120)
+            self.assertEqual(next(row["avg_tps"] for row in cli["models"] if row["model"] == model), 36.0)
+
+            combined = scan_antigravity_usage(ag_dir=root, now=now)
+            self.assertEqual({s["id"] for s in combined["sessions"] if s["source"] == "unknown"},
+                             {"unknown", "conflicted"})
+            self.assertEqual(combined["sources"]["unknown"]["total"], 60)
+            self.assertEqual(combined["summary"]["calls"], 5)
 
     def test_codex_usage_deduplicates_repeated_snapshots_and_counts_reasoning(self):
         now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -390,6 +441,16 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         self.page.antigravity_token_stats._ag_dir = ag_dir
         self.page.antigravity_context_tab._ag_dir = ag_dir
         self.page.codex_token_stats._codex_homes = [("native", codex_home)]
+        for client, output in (("claude_desktop", 23), ("deepseek", 47)):
+            path = self.root / f"{client}.json"
+            path.write_text(json.dumps({
+                "client": client,
+                "records": [{
+                    "timestamp": now.isoformat(), "model": f"{client}-model",
+                    "input_tokens": 100, "output_tokens": output,
+                }],
+            }), encoding="utf-8")
+            import_extra_usage(client, path, workspace_root=self.root)
 
         self.page.antigravity_token_stats.period_combo.setCurrentIndex(
             self.page.antigravity_token_stats.period_combo.findData("all")
@@ -397,23 +458,28 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         self.page.codex_token_stats.period_combo.setCurrentIndex(
             self.page.codex_token_stats.period_combo.findData("all")
         )
-        self.page.antigravity_token_stats.refresh()
-        self.page.codex_token_stats.refresh()
+        for panel in self.page.token_stats.values():
+            panel.refresh()
         self.page.antigravity_context_tab.refresh()
 
         self._wait_until(
             lambda: (
-                self.page.antigravity_token_stats.last_report is not None
-                and self.page.codex_token_stats.last_report is not None
+                all(panel.last_report is not None and panel._worker is None
+                    for panel in self.page.token_stats.values())
                 and len(self.page.antigravity_context_tab._sessions) > 0
-                and self.page.antigravity_token_stats._worker is None
-                and self.page.codex_token_stats._worker is None
                 and self.page.antigravity_context_tab._worker is None
             )
         )
 
         self.assertIsNotNone(self.page.antigravity_token_stats.last_report)
-        self.assertEqual(self.page.antigravity_token_stats.models_table.rowCount(), 2)
+        self.assertEqual(self.page.antigravity_token_stats.models_table.rowCount(), 1)
+        self.assertEqual(self.page.antigravity_token_stats.scope_combo.currentData(), "desktop")
+        for client, expected in (("claude_desktop", 123), ("deepseek", 147)):
+            panel = self.page.token_stats[client]
+            self.assertIs(self.page.extra_stats_tabs[client].widget(1), panel)
+            self.assertEqual(panel.last_report["kind"], client)
+            self.assertEqual(panel.last_report["summary"]["total_tokens"], expected)
+            self.assertEqual(panel.models_table.item(0, 0).text(), f"{client}-model")
         self.assertIsNotNone(self.page.codex_token_stats.last_report)
         self.assertEqual(self.page.codex_token_stats.models_table.rowCount(), 1)
         self.assertIn("52.0K", self.page.codex_token_stats.card_total.value_label.text())
