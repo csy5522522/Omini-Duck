@@ -5,9 +5,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QLockFile, QPointF, QRect, QSignalBlocker, QSize, QTimer, Qt
-from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextLayout, QTextOption
+from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+    QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
@@ -16,7 +16,10 @@ from assistant_data import READ_ERRORS, read_protected, write_protected
 
 
 _UNTITLED = "未命名提示词"
+_CONFLICT_SUFFIX = "（冲突副本）"
 _AUTOSAVE_DELAY_MS = 650
+CARD_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
+_CARD_PREVIEW_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
 def _valid_library(data: dict) -> bool:
@@ -62,7 +65,7 @@ class PromptLibraryStore:
                 return prompt_id, True
             if conflict:
                 prompt_id = uuid4().hex
-                value = {**value, "title": value["title"] + "（冲突副本）"}
+                value = {**value, "conflict_copy": True}
             if value is None:
                 prompts.pop(prompt_id, None)
             else:
@@ -88,6 +91,26 @@ def _preview_text(body: str, limit: int = 140) -> str:
     snippet = body.lstrip()
     text = " ".join(snippet[:limit].split())
     return (text + "…" if len(snippet) > limit else text) or "空白提示词"
+
+
+def _saved_card_name(prompt: dict) -> str:
+    if "card_name" in prompt:
+        name = prompt["card_name"]
+        return name.strip() if isinstance(name, str) else ""
+    legacy_title = prompt["title"].strip()
+    return "" if legacy_title in (_UNTITLED, _UNTITLED + _CONFLICT_SUFFIX) else legacy_title
+
+
+def _card_contents(prompt: dict, body: str) -> tuple[str, str]:
+    name = _saved_card_name(prompt)
+    first_line, _, remaining = body.lstrip().partition("\n")
+    first_line = " ".join(first_line.split())
+    preview = remaining if not name or first_line == name else body
+    name = name or first_line or "空白提示词"
+    legacy_conflict = prompt["title"] == _UNTITLED + _CONFLICT_SUFFIX
+    if (prompt.get("conflict_copy") or legacy_conflict) and not name.endswith(_CONFLICT_SUFFIX):
+        name += _CONFLICT_SUFFIX
+    return name, _preview_text(preview) if preview.strip() else ""
 
 
 _CARD_SIZE = 156
@@ -118,11 +141,18 @@ class _PromptCardDelegate(QStyledItemDelegate):
         painter.setBrush(palette.color(role.AlternateBase if hovered else role.ToolTipBase))
         painter.drawRoundedRect(rect, 12, 12)
         self._folder_icon.paint(painter, QRect(rect.left() + 14, rect.top() + 13, 24, 24))
-        preview = rect.adjusted(14, 48, -14, -14)
-        painter.setClipRect(preview)
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
         painter.setPen(ink)
+        title_metrics = QFontMetrics(title_font)
+        title_rect = QRect(rect.left() + 14, rect.top() + 42, rect.width() - 28, title_metrics.height())
+        name = title_metrics.elidedText(index.data(CARD_NAME_ROLE), Qt.TextElideMode.ElideRight, title_rect.width())
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+        preview = rect.adjusted(14, title_rect.bottom() - rect.top() + 8, -14, -14)
+        painter.setClipRect(preview)
         painter.setFont(option.font)
-        self._draw_preview(painter, preview, index.data(Qt.ItemDataRole.DisplayRole))
+        self._draw_preview(painter, preview, index.data(_CARD_PREVIEW_ROLE))
         painter.restore()
 
     @staticmethod
@@ -168,6 +198,7 @@ class PromptLibraryPage(QWidget):
         self._store = PromptLibraryStore(data_dir)
         self._active_id: str | None = None
         self._baseline: dict | None = None
+        self._pending_card_name: str | None = None
         self._library_scroll = 0
         self._last_card_id: str | None = None
         self._save_timer = QTimer(self)
@@ -201,7 +232,7 @@ class PromptLibraryPage(QWidget):
         library_layout.setSpacing(12)
         self.search = QLineEdit()
         self.search.setAccessibleName("搜索提示词")
-        self.search.setPlaceholderText("搜索提示词正文")
+        self.search.setPlaceholderText("搜索名称或正文")
         self.search.setClearButtonEnabled(True)
         self.search.setEnabled(self._store.writable)
         library_layout.addWidget(self.search)
@@ -236,10 +267,12 @@ class PromptLibraryPage(QWidget):
         actions = QHBoxLayout()
         self.save_retry_button = QPushButton("重试保存")
         self.save_retry_button.hide()
+        self.rename_button = QPushButton("重命名")
         self.copy_button = QPushButton("复制内容")
         self.delete_button = QPushButton("删除")
         actions.addWidget(self.save_retry_button)
         actions.addStretch()
+        actions.addWidget(self.rename_button)
         actions.addWidget(self.copy_button)
         actions.addWidget(self.delete_button)
         editor_layout.addLayout(actions)
@@ -259,6 +292,7 @@ class PromptLibraryPage(QWidget):
         self.add_button.clicked.connect(self.new_prompt)
         self.back_button.clicked.connect(self._return_to_library)
         self.save_retry_button.clicked.connect(self.flush)
+        self.rename_button.clicked.connect(self._rename_prompt)
         self.copy_button.clicked.connect(self._copy_prompt)
         self.delete_button.clicked.connect(self._delete_prompt)
         save_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Save), self)
@@ -272,10 +306,15 @@ class PromptLibraryPage(QWidget):
             self.prompt_list.clear()
             for prompt_id, value in reversed(self._store.prompts.items()):
                 body = _document_body(value)
-                if query and query not in body.casefold():
+                name, preview = _card_contents(value, body)
+                if query and query not in name.casefold() and query not in body.casefold():
                     continue
                 item = QListWidgetItem(_preview_text(body), self.prompt_list)
                 item.setData(Qt.ItemDataRole.UserRole, prompt_id)
+                item.setData(CARD_NAME_ROLE, name)
+                item.setData(_CARD_PREVIEW_ROLE, preview)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, name)
+                item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, preview)
                 if prompt_id == self._last_card_id:
                     self.prompt_list.setCurrentItem(item)
         self.empty_label.setText("没有匹配的提示词。" if query else "尚未添加提示词。")
@@ -302,6 +341,7 @@ class PromptLibraryPage(QWidget):
             self._library_scroll = self.prompt_list.verticalScrollBar().value()
         self._active_id = prompt_id
         self._baseline = baseline
+        self._pending_card_name = None
         self._last_card_id = prompt_id
         with QSignalBlocker(self.body):
             self.body.setPlainText(_document_body(baseline))
@@ -320,6 +360,7 @@ class PromptLibraryPage(QWidget):
     def _show_library(self) -> None:
         self._active_id = None
         self._baseline = None
+        self._pending_card_name = None
         self._pages.setCurrentWidget(self.library_view)
         self.back_button.hide()
         self.add_button.show()
@@ -333,12 +374,14 @@ class PromptLibraryPage(QWidget):
         return self.body.document().toRawText().replace("\u2029", "\n")
 
     def _update_controls(self) -> None:
-        self.copy_button.setEnabled(bool(self._body_text()))
+        has_body = bool(self._body_text())
+        self.copy_button.setEnabled(has_body)
+        self.rename_button.setEnabled(has_body or self._baseline is not None)
 
     def _editor_changed(self) -> None:
         self._update_controls()
         self.save_retry_button.hide()
-        if self._body_text() != _document_body(self._baseline):
+        if self._body_text() != _document_body(self._baseline) or self._pending_card_name is not None:
             self._save_timer.start()
             self.status.setText("等待自动保存")
         else:
@@ -351,10 +394,14 @@ class PromptLibraryPage(QWidget):
         if self._active_id is None:
             return True
         body = self._body_text()
-        if body == _document_body(self._baseline):
+        body_changed = body != _document_body(self._baseline)
+        if not body_changed and self._pending_card_name is None:
             return True
-        # Preserve the old metadata for compatibility with previously installed versions.
-        value = {**(self._baseline or {"title": _UNTITLED}), "body": body, "body_only": True}
+        value = dict(self._baseline or {"title": _UNTITLED})
+        if body_changed:
+            value.update(body=body, body_only=True)
+        if self._pending_card_name is not None:
+            value["card_name"] = self._pending_card_name
         try:
             self._active_id, conflict = self._store.update(self._active_id, value, expected=self._baseline)
         except READ_ERRORS:
@@ -362,10 +409,23 @@ class PromptLibraryPage(QWidget):
             self.save_retry_button.show()
             return False
         self._baseline = self._store.prompts[self._active_id]
+        self._pending_card_name = None
         self._last_card_id = self._active_id
         self.save_retry_button.hide()
         self.status.setText("原提示词已在其他窗口更新或删除。你的编辑已另存为冲突副本。" if conflict else "已保存")
         return True
+
+    def _rename_prompt(self) -> None:
+        if not self.flush() or self._baseline is None:
+            return
+        current_name = _saved_card_name(self._baseline)
+        name, accepted = QInputDialog.getText(
+            self, "重命名卡片", "名称（留空时使用正文首行）", text=current_name,
+        )
+        name = name.strip()
+        if accepted and name != current_name:
+            self._pending_card_name = name
+            self.flush()
 
     def _copy_prompt(self) -> None:
         QApplication.clipboard().setText(self._body_text())

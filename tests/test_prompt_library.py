@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
-from prompt_library import PromptLibraryPage, PromptLibraryStore
+from prompt_library import CARD_NAME_ROLE, PromptLibraryPage, PromptLibraryStore
 
 
 @unittest.skipUnless(sys.platform == "win32", "Prompt storage uses Windows DPAPI.")
@@ -64,6 +64,8 @@ class PromptLibraryTests(unittest.TestCase):
         self.add_prompt(secret_body)
         self.add_prompt("Review the changes.\n另一段提示词")
         self.assertEqual(self.page.prompt_list.count(), 2)
+        for row in range(self.page.prompt_list.count()):
+            self.assertEqual(self.page.prompt_list.item(row).data(CARD_NAME_ROLE), "Review the changes.")
         self.open_card(1, mouse=True)
         self.assertTrue(self.page.body.hasFocus())
         self.assertFalse(hasattr(self.page, "title"))
@@ -100,6 +102,59 @@ class PromptLibraryTests(unittest.TestCase):
         reopened = self.create_page()
         self.open_card(page=reopened)
         self.assertEqual(reopened.body.toPlainText(), "尚未写入")
+
+    def test_card_can_be_named_and_reset_without_changing_its_body(self):
+        body = "第一行自动标题\n第二行正文"
+        self.add_prompt(body)
+        card = self.page.prompt_list.item(0)
+        self.assertEqual(card.data(CARD_NAME_ROLE), "第一行自动标题")
+        self.assertIn("第二行正文", card.text())
+        self.open_card()
+        with patch.object(QInputDialog, "getText", return_value=("发布前检查", True)):
+            self.page.rename_button.click()
+        self.assertEqual(self.page.body.toPlainText(), body)
+        self.page.back_button.click()
+
+        reopened = self.create_page()
+        reopened.search.setText("发布前检查")
+        self.assertEqual(reopened.prompt_list.count(), 1)
+        card = reopened.prompt_list.item(0)
+        self.assertEqual(card.data(CARD_NAME_ROLE), "发布前检查")
+        self.assertIn("第二行正文", card.text())
+        self.assertNotIn("发布前检查", card.text())
+        prompt = next(iter(PromptLibraryStore(self.root).prompts.values()))
+        self.assertEqual(prompt["card_name"], "发布前检查")
+        self.assertEqual(prompt["body"], body)
+        reopened.search.clear()
+
+        self.open_card(page=reopened)
+        with patch.object(QInputDialog, "getText", return_value=("名称取消", False)):
+            reopened.rename_button.click()
+        reopened.body.setPlainText("改过的第一行\n第二行正文")
+        reopened.back_button.click()
+        self.assertEqual(reopened.prompt_list.item(0).data(CARD_NAME_ROLE), "发布前检查")
+
+        self.open_card(page=reopened)
+        with patch.object(QInputDialog, "getText", return_value=("", True)):
+            reopened.rename_button.click()
+        reopened.back_button.click()
+        self.assertEqual(reopened.prompt_list.item(0).data(CARD_NAME_ROLE), "改过的第一行")
+        prompt = next(iter(PromptLibraryStore(self.root).prompts.values()))
+        self.assertEqual(prompt["card_name"], "")
+        self.assertEqual(prompt["body"], "改过的第一行\n第二行正文")
+
+    def test_card_renders_its_title_separately_from_the_body_preview(self):
+        self.add_prompt("Original\nBody preview")
+        cards = self.page.prompt_list
+        item = cards.item(0)
+        self.qt.processEvents()
+        rectangle = cards.visualItemRect(item)
+        before = cards.viewport().grab(rectangle).toImage()
+        preview = item.text()
+        item.setData(CARD_NAME_ROLE, "A visibly different heading")
+        after = cards.viewport().grab(rectangle).toImage()
+        self.assertEqual(item.text(), preview)
+        self.assertNotEqual(after, before)
 
     def test_delete_pauses_autosave_and_requires_plain_text_confirmation(self):
         self.add_prompt("第一篇")
@@ -160,6 +215,8 @@ class PromptLibraryTests(unittest.TestCase):
         store.update("both", {"title": "旧标题", "body": "实际正文\n第二行"}, expected=None)
         before = store.path.read_bytes()
         page = self.create_page()
+        self.assertEqual(page.prompt_list.item(0).data(CARD_NAME_ROLE), "旧标题")
+        self.assertEqual(page.prompt_list.item(1).data(CARD_NAME_ROLE), "旧版只有标题")
         self.open_card(0, page=page)
         self.assertEqual(page.body.toPlainText(), "实际正文\n第二行")
         page.back_button.click()
@@ -180,6 +237,41 @@ class PromptLibraryTests(unittest.TestCase):
         self.assertEqual(len(empty), 1)
         self.open_card(empty[0], page=reopened)
         self.assertEqual(reopened.body.toPlainText(), "")
+
+    def test_renaming_legacy_title_only_preserves_its_actual_prompt(self):
+        store = PromptLibraryStore(self.root)
+        store.update("legacy", {"title": "旧提示词实际内容", "body": ""}, expected=None)
+        page = self.create_page()
+        self.open_card(page=page)
+        with patch.object(QInputDialog, "getText", return_value=("新的卡片名称", True)):
+            page.rename_button.click()
+        page.back_button.click()
+
+        reopened = self.create_page()
+        self.assertEqual(reopened.prompt_list.item(0).data(CARD_NAME_ROLE), "新的卡片名称")
+        self.open_card(page=reopened)
+        self.assertEqual(reopened.body.toPlainText(), "旧提示词实际内容")
+        reopened.copy_button.click()
+        self.assertEqual(self.qt.clipboard().text(), "旧提示词实际内容")
+        self.qt.clipboard().clear()
+
+    def test_concurrent_rename_preserves_other_windows_body_draft(self):
+        self.add_prompt("原始正文")
+        self.open_card()
+        other_page = self.create_page()
+        self.open_card(page=other_page)
+        original_id = next(iter(PromptLibraryStore(self.root).prompts))
+
+        other_page.body.setPlainText("另一个窗口的新正文")
+        with patch.object(QInputDialog, "getText", return_value=("新卡片名称", True)):
+            self.page.rename_button.click()
+        self.assertTrue(self.page.flush())
+        self.assertTrue(other_page.flush())
+        prompts = PromptLibraryStore(self.root).prompts
+        self.assertEqual(prompts[original_id]["card_name"], "新卡片名称")
+        self.assertEqual(prompts[original_id]["body"], "原始正文")
+        self.assertIn("冲突副本", other_page.status.text())
+        self.assertEqual([row["body"] for key, row in prompts.items() if key != original_id], ["另一个窗口的新正文"])
 
     def test_concurrent_edit_preserves_both_versions(self):
         self.add_prompt("初稿")

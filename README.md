@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.8-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.0.9-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.8-Setup.exe`（本地构建名为 `Omini工具箱-2.0.8-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
+1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.9-Setup.exe`（本地构建名为 `Omini工具箱-2.0.9-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
@@ -50,7 +50,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 提示词工程
 
-从左侧打开「提示词工程」。提示词以正方形卡片展示，卡片显示正文预览，点击即可编辑。新增时直接输入正文。停笔后自动保存，返回卡片库时也会立即保存。卡片库可以搜索正文，编辑页可复制或删除。如果两个窗口编辑同一篇，发生冲突时会保留副本。文档加密保存在本机。
+从左侧打开「提示词工程」。新建时直接写正文，卡片默认显示正文第一行，也可以在编辑页点击「重命名」。已有标题的卡片会显示原来的标题。点击正方形卡片即可编辑，停笔后自动保存，返回卡片库时也会立即保存。搜索支持名称和正文。文档加密保存在本机，两个窗口的编辑发生冲突时会保留副本。
 
 ## 使用自己的 Codex API
 
@@ -95,7 +95,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.8
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.9
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。

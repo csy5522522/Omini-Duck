@@ -11,10 +11,10 @@ from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenuBar, QPushButton
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenuBar, QPushButton
 
 from account_client import DesktopSession, account_key
-from prompt_library import PromptLibraryStore
+from prompt_library import CARD_NAME_ROLE, PromptLibraryStore
 
 
 def run_desktop_test(app_module):
@@ -116,16 +116,21 @@ def run_desktop_test(app_module):
                     library.back_button.click()
                     assert library.library_view.isVisible() and library.prompt_list.count() == 1
                     qt.processEvents()
-                    card = library.prompt_list.visualItemRect(library.prompt_list.item(0))
+                    item = library.prompt_list.item(0)
+                    assert item.data(CARD_NAME_ROLE) == "安装包自检提示词"
+                    card = library.prompt_list.visualItemRect(item)
                     assert card.width() > 0 and card.height() == card.width()
                     QTest.mouseClick(library.prompt_list.viewport(), Qt.MouseButton.LeftButton, pos=card.center())
                     assert library.editor_view.isVisible() and library.body.toPlainText() == "安装包自检提示词\n第一版正文"
+                    with patch.object(QInputDialog, "getText", return_value=("安装包卡片标题", True)):
+                        library.rename_button.click()
                     library.body.setPlainText("安装包自检提示词\n已更新正文")
                     rectangle = window.nav.visualItemRect(window.nav_items["settings"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     assert window.content_stack.currentWidget() is window.settings_page
                     prompts = PromptLibraryStore(app_module.APP_DIR).prompts
                     assert [prompt["body"] for prompt in prompts.values()] == ["安装包自检提示词\n已更新正文"]
+                    assert [prompt["card_name"] for prompt in prompts.values()] == ["安装包卡片标题"]
                     report["independent_token_panels"] = True
                     report["prompt_library"] = True
                     report["desktop_settings"] = True
