@@ -97,7 +97,12 @@ def run_desktop_test(app_module):
                     assert [page.antigravity_tabs.tabText(index) for index in range(page.antigravity_tabs.count())] == [
                         "程序启动", "Token 统计",
                     ]
-                    assert page.profiles["antigravity"].advanced_options.isHidden()
+                    antigravity = page.profiles["antigravity"]
+                    assert antigravity.advanced_options.isHidden()
+                    assert all(widget.isVisibleTo(antigravity) for widget in (
+                        antigravity.mode, antigravity.proxy_port, antigravity.program,
+                        antigravity.detect_button, antigravity.test_button,
+                    ))
                     assert not page.antigravity_token_stats.details_button.isChecked()
                     rectangle = window.nav.visualItemRect(window.nav_items["prompt_library"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())

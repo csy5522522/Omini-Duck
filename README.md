@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.6-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.0.7-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.6-Setup.exe`（本地构建名为 `Omini工具箱-2.0.6-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
+1. 登录有仓库访问权限的 GitHub 账号，在发布页下载 `Omini-Toolbox-2.0.7-Setup.exe`（本地构建名为 `Omini工具箱-2.0.7-Setup.exe`），运行并完成安装。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
@@ -39,7 +39,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 | 页面 | 用途 |
 | --- | --- |
-| 程序启动 | 点击「启动应用」。有可识别的桌面端日志时，页面显示最近会话上下文占用并提示接近上限。展开「高级设置」可调整程序路径、代理、启动参数，以及安装、使用或还原上下文插件。 |
+| 程序启动 | 直接选择连接方式、编辑代理地址和端口、检测或选择程序、测试线路和启动应用。有可识别的桌面端日志时显示最近会话上下文。「高级设置」收纳工作目录、附加参数、直连例外和插件操作。 |
 | Token 统计 | 默认查看 Antigravity 桌面端，可切换到 CLI 或全部来源。首页显示选中时段的总用量和近 20 周活跃热力图。展开「明细和导出」查看模型、会话、按日汇总并导出。 |
 
 ## Claude 桌面端与 DeepSeek Harness
@@ -92,10 +92,10 @@ py -3.11 -m venv .venv
 
 ### 构建与验证
 
-从干净 Git 提交运行完整发布流程，并指定上一正式版安装包及其旁置 SHA-256 文件。
+从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller ".\artifacts\installers\2.0.5\Omini工具箱-2.0.5-Setup.exe" -ExpectedTag v2.0.6
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.7
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。

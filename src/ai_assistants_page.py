@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
-from PySide6.QtCore import QLockFile, QProcess, QProcessEnvironment, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QLockFile, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
@@ -199,7 +199,7 @@ class AssistantProfile(QWidget):
             options_layout.setContentsMargins(0, 0, 0, 0)
             options_layout.setSpacing(14)
             self.advanced_options.hide()
-        connection = QGroupBox("独立代理环境")
+        connection = QGroupBox("网络连接" if compact else "独立代理环境")
         form = _settings_form(connection)
         self.mode = FormComboBox()
         for title, key in (("使用指定代理", "custom"), ("直接连接", "direct"), ("继承工具箱启动环境", "inherit")):
@@ -209,13 +209,32 @@ class AssistantProfile(QWidget):
         self.proxy.setPlaceholderText("http://127.0.0.1:7890")
         self.no_proxy = QLineEdit(profile["no_proxy"])
         form.addRow("连接方式", self.mode)
-        form.addRow("代理地址", self.proxy)
-        form.addRow("直连地址", self.no_proxy)
+        self.proxy_port = None
+        if compact:
+            self.proxy_port = FormSpinBox()
+            self.proxy_port.setRange(0, 65535)
+            self.proxy_port.setSpecialValueText("未设置")
+            self.proxy_port.setKeyboardTracking(False)
+            self.proxy_port.setFixedWidth(96)
+            self.proxy_port.setAccessibleName("代理端口")
+            self.proxy_port.setToolTip("修改端口会同步更新代理地址。")
+            self.proxy_port.valueChanged.connect(self._set_proxy_port)
+            self.proxy.textChanged.connect(self._sync_proxy_port)
+            port_label = QLabel("端口")
+            port_label.setBuddy(self.proxy_port)
+            proxy_row = QHBoxLayout()
+            proxy_row.addWidget(self.proxy, 1)
+            proxy_row.addWidget(port_label)
+            proxy_row.addWidget(self.proxy_port)
+            form.addRow("代理地址", proxy_row)
+        else:
+            form.addRow("代理地址", self.proxy)
+            form.addRow("直连地址", self.no_proxy)
         self.shell_note = QLabel("Windows 开始菜单启动时沿用系统或应用的网络设置，工作目录和附加参数由应用决定。")
         self.shell_note.setObjectName("muted")
         self.shell_note.setWordWrap(True)
         form.addRow(self.shell_note)
-        options_layout.addWidget(connection)
+        layout.addWidget(connection)
         program_box = QGroupBox("启动程序")
         launch_form = _settings_form(program_box)
         if launch_environment is not None:
@@ -230,30 +249,34 @@ class AssistantProfile(QWidget):
         program_row = QHBoxLayout()
         program_row.setSpacing(8)
         program_row.addWidget(self.program, 1)
-        detect = _action_button("检测程序", self.detect)
-        program_row.addWidget(detect)
+        self.detect_button = _action_button("检测程序", self.detect)
+        program_row.addWidget(self.detect_button)
         choose = _action_button("选择文件", self.choose_program)
         program_row.addWidget(choose)
         if install_url := DESKTOP_DOWNLOAD_URLS.get(name):
             install = _action_button("官方获取", lambda: QDesktopServices.openUrl(QUrl(install_url)))
             program_row.addWidget(install)
         launch_form.addRow("程序位置", program_row)
+        extra_form = launch_form
+        if compact:
+            more_options = QGroupBox("更多启动选项")
+            extra_form = _settings_form(more_options)
+            extra_form.addRow("直连地址", self.no_proxy)
+            options_layout.addWidget(more_options)
         self.cwd = QLineEdit(profile.get("cwd", str(Path.home())))
         cwd_row = QHBoxLayout()
         cwd_row.setSpacing(8)
         cwd_row.addWidget(self.cwd, 1)
         self.browse_cwd = _action_button("选择目录", self.choose_cwd)
         cwd_row.addWidget(self.browse_cwd)
-        launch_form.addRow("工作目录", cwd_row)
+        extra_form.addRow("工作目录", cwd_row)
         self.args = QPlainTextEdit("\n".join(profile.get("args", [])))
         self.args.setPlaceholderText("可选，每行一个参数；路径里的空格无需额外加引号")
         self.args.setFixedHeight(78)
-        launch_form.addRow("附加参数", self.args)
+        extra_form.addRow("附加参数", self.args)
         row = FlowLayout(spacing=10)
         self.save_button = _action_button("保存配置", lambda: owner.save_profile(name))
-        row.addWidget(self.save_button)
-        self.test_button = _action_button("测试网络", lambda: owner.test_profile(name))
-        row.addWidget(self.test_button)
+        self.test_button = _action_button("测试线路" if compact else "测试网络", lambda: owner.test_profile(name))
         self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
         self.launch_button.setObjectName("primary")
         if compact:
@@ -261,20 +284,24 @@ class AssistantProfile(QWidget):
             self.launch_button.setToolTip("通过高级设置管理插件和纯净启动。")
             self.plugin_launch_button = _action_button("带插件启动", plugin_launch_callback)
         else:
+            row.addWidget(self.save_button)
+            row.addWidget(self.test_button)
             row.addWidget(self.launch_button)
             self.plugin_launch_button = None
             self.favorite_button = _action_button("收藏启动", lambda: owner.toggle_launch_favorite(name))
             self.favorite_button.setCheckable(True)
             row.addWidget(self.favorite_button)
         self.copy_button = _action_button("复制 PowerShell 环境", self.copy_environment)
-        row.addWidget(self.copy_button)
-        launch_form.addRow(row)
-        missing = "可等待自动检测，或在高级设置中选择程序。" if compact else "请先检测或选择程序。"
-        self.status = QLabel("选好程序后即可启动。" if self.program.text() else missing)
+        if compact:
+            extra_form.addRow(self.copy_button)
+        else:
+            row.addWidget(self.copy_button)
+            launch_form.addRow(row)
+        self.status = QLabel("选好程序后即可启动。" if self.program.text() else "请先检测或选择程序。")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
-        options_layout.addWidget(program_box)
+        layout.addWidget(program_box)
         self.restart_note = QLabel("如需应用新的启动代理，请先退出已打开的客户端，再重新启动。")
         self.restart_note.setWordWrap(True)
         self.restart_note.setObjectName("muted")
@@ -282,11 +309,9 @@ class AssistantProfile(QWidget):
             self.advanced_toggle = QPushButton("高级设置")
             self.advanced_toggle.setCheckable(True)
             self.advanced_toggle.toggled.connect(self._toggle_advanced)
-            actions = QHBoxLayout()
-            actions.addWidget(self.launch_button)
-            actions.addWidget(self.advanced_toggle)
-            actions.addStretch()
-            layout.addLayout(actions)
+            for button in (self.launch_button, self.test_button, self.save_button, self.advanced_toggle):
+                row.addWidget(button)
+            layout.addLayout(row)
             layout.addWidget(self.status)
             self.context_status = AntigravityContextStatus(owner.antigravity_plugin_store)
             layout.addWidget(self.context_status)
@@ -310,6 +335,38 @@ class AssistantProfile(QWidget):
         self.program.textChanged.connect(self.update_mode)
         self.update_mode()
 
+    @staticmethod
+    def _proxy_endpoint(address: str) -> SplitResult | None:
+        try:
+            endpoint = urlsplit(address.strip())
+            if endpoint.scheme and endpoint.hostname:
+                return endpoint
+        except ValueError:
+            pass
+        return None
+
+    def _sync_proxy_port(self, address: str) -> None:
+        endpoint = self._proxy_endpoint(address)
+        try:
+            port = endpoint.port if endpoint else None
+        except ValueError:
+            port = None
+        with QSignalBlocker(self.proxy_port):
+            self.proxy_port.setValue(port or 0)
+        self.proxy_port.setEnabled(endpoint is not None and self.proxy.isEnabled())
+
+    def _set_proxy_port(self, port: int) -> None:
+        endpoint = self._proxy_endpoint(self.proxy.text())
+        if endpoint is None:
+            return
+        userinfo, separator, host_and_port = endpoint.netloc.rpartition("@")
+        if host_and_port.startswith("["):
+            host = host_and_port.partition("]")[0] + "]"
+        else:
+            host = host_and_port.partition(":")[0]
+        port_suffix = f":{port}" if port else ""
+        self.proxy.setText(endpoint._replace(netloc=f"{userinfo}{separator}{host}{port_suffix}").geturl())
+
     def _toggle_advanced(self, expanded: bool) -> None:
         self.advanced_options.setVisible(expanded)
         self.advanced_toggle.setText("收起高级设置" if expanded else "高级设置")
@@ -325,9 +382,13 @@ class AssistantProfile(QWidget):
         shell = is_shell_program(self.name, self.program.text().strip())
         self.mode.setEnabled(not shell)
         self.proxy.setEnabled(not shell and self.mode.currentData() == "custom")
+        if self.proxy_port is not None:
+            self._sync_proxy_port(self.proxy.text())
         self.no_proxy.setEnabled(not shell and self.mode.currentData() != "inherit")
-        for field in (self.cwd, self.browse_cwd, self.args, self.test_button, self.copy_button):
+        for field in (self.cwd, self.browse_cwd, self.args, self.copy_button):
             field.setEnabled(not shell)
+        busy = self.proxy_port is not None and (self.owner.worker is not None or self.owner.stopping)
+        self.test_button.setEnabled(not shell and not busy)
         self.launch_button.setText("从开始菜单启动" if shell else "启动应用")
         self.shell_note.setVisible(shell)
         self.restart_note.setVisible(not shell)
@@ -687,7 +748,7 @@ class AiAssistantsPage(QWidget):
             subtitle = (
                 "查看所选来源的 Token 用量与活跃趋势。"
                 if self.antigravity_tabs.currentWidget() is self.antigravity_token_stats
-                else "启动 Antigravity，或展开高级设置管理代理和插件。"
+                else "配置网络连接、检测程序并启动 Antigravity。"
             )
         elif section in self.extra_stats_tabs and self.extra_stats_tabs[section].currentWidget() is self.token_stats[section]:
             subtitle = "查看此客户端的 Token 用量记录和按日汇总。"
@@ -1321,10 +1382,7 @@ class AiAssistantsPage(QWidget):
             if value is None or profile.program_revision != revision:
                 return
             if not value:
-                profile.status.setText(
-                    "未检测到桌面程序，请展开高级设置选择程序文件。" if name == "antigravity"
-                    else "未检测到桌面程序，请手动选择程序文件。"
-                )
+                profile.status.setText("未检测到桌面程序，请点击「检测程序」或选择文件。")
                 return
             # Save only the detected path so a tray launch never commits unrelated form edits.
             config = copy.deepcopy(self.store.data)
@@ -2464,8 +2522,12 @@ class AiAssistantsPage(QWidget):
             self.antigravity_plugin_controls.reset_install_button,
             ag_profile.launch_button,
             ag_profile.plugin_launch_button,
+            ag_profile.detect_button,
         ):
             button.setEnabled(not busy and not self.stopping)
+        ag_profile.test_button.setEnabled(
+            not busy and not self.stopping and not is_shell_program("antigravity", ag_profile.program.text().strip())
+        )
         path = engine_path(self.root)
         self.install_button.setText("重新安装引擎" if path else "安装代理引擎")
         self.engine_status.setText((f"CLIProxyAPI v{ENGINE_VERSION} · " + ("运行中" if self.ready else "正在启动" if running else "服务未启动 · 本地成员已保留"))

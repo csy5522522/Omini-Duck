@@ -496,6 +496,57 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         self.assertTrue(inspect_antigravity_host_integrity(str(exe))["clean"])
         self.assertFalse(page.antigravity_context.poll_timer.isActive())
 
+    def test_antigravity_main_form_exposes_program_and_network_actions(self):
+        page = self.page
+        profile = page.profiles["antigravity"]
+        page._auto_detection_attempted.add("antigravity")
+        page.tabs.setCurrentWidget(page.antigravity_tabs)
+        page.resize(900, 640)
+        page.show()
+        self.qt.processEvents()
+
+        self.assertTrue(profile.advanced_options.isHidden())
+        for control in (profile.mode, profile.proxy, profile.proxy_port, profile.program,
+                        profile.detect_button, profile.test_button, profile.save_button):
+            self.assertTrue(control.isVisibleTo(profile), control.objectName() or control.accessibleName())
+        self.assertEqual(profile.test_button.text(), "测试线路")
+
+        profile.mode.setCurrentIndex(profile.mode.findData("custom"))
+        profile.proxy.setText("socks5h://[::1]:18080/")
+        self.assertEqual(profile.proxy_port.value(), 18080)
+        profile.proxy_port.setValue(19090)
+        self.assertEqual(profile.raw_value()["proxy"], "socks5h://[::1]:19090/")
+        for mode in ("direct", "inherit"):
+            profile.mode.setCurrentIndex(profile.mode.findData(mode))
+            self.assertTrue(profile.proxy_port.isVisibleTo(profile))
+            self.assertFalse(profile.proxy_port.isEnabled())
+        profile.mode.setCurrentIndex(profile.mode.findData("custom"))
+        self.assertTrue(profile.proxy_port.isEnabled())
+        self.assertEqual(profile.proxy_port.value(), 19090)
+
+        profile.proxy.setText("http://[::1]:invalid/")
+        self.assertEqual(profile.proxy_port.value(), 0)
+        profile.proxy_port.setValue(18081)
+        self.assertEqual(profile.value()["proxy"], "http://[::1]:18081/")
+
+        exe = self.root / "Antigravity.exe"
+        exe.write_bytes(b"MZfixture")
+        with patch("ai_assistants_page.detect_program", return_value=str(exe)) as detect:
+            profile.detect_button.click()
+            self._wait_until(lambda: page.worker is None)
+        detect.assert_called_once_with("antigravity", desktop=True)
+        self.assertEqual(profile.program.text(), str(exe))
+
+        with patch("ai_assistants_page.test_connection", return_value={"message": "线路可达"}) as probe:
+            profile.test_button.click()
+            self._wait_until(lambda: page.worker is None)
+        probe.assert_called_once()
+        name, config = probe.call_args.args
+        self.assertEqual(name, "antigravity")
+        self.assertEqual(config["proxy"], "http://[::1]:18081/")
+        self.assertEqual(page.store.data["profiles"]["antigravity"]["proxy"], config["proxy"])
+        self.assertEqual(profile.status.text(), "线路可达")
+
     def _wait_until(self, predicate, timeout_ms: int = 5000) -> None:
         if predicate():
             return
