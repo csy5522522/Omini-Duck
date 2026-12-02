@@ -342,6 +342,10 @@ class TokenStatsAnalyticsTests(unittest.TestCase):
             self.assertEqual(report["sessions"][0]["calls"], 1)
             self.assertEqual(report["workspaces"][0]["total"], 31_200)
             self.assertEqual(len(report["heatmap"]), 2)
+            today = report["heatmap"][now.date().isoformat()]
+            self.assertEqual(report["daily"][0], today)
+            self.assertIsNot(report["daily"][0], today)
+            self.assertEqual(report["heatmap"][(now.date() - timedelta(days=1)).isoformat()]["cost_usd"], 0.0)
             self.assertEqual(report["sessions"][0]["context_tokens"], 31_200)
             self.assertEqual(report["sessions"][0]["context_limit"], 400_000)
 
