@@ -1846,17 +1846,7 @@ class AiAssistantsPage(QWidget):
                     return False
                 ag_profile.status.setText("正在下载并安装 antigravity-context-viewer 插件，安装完成后将自动启动…")
 
-                def install_step(worker):
-                    return install_antigravity_plugin(
-                        self.root,
-                        program,
-                        settings=cfg,
-                        profile=profile,
-                        progress=worker.progress.emit,
-                    )
-
                 def installed(result):
-                    self.antigravity_plugin_controls.refresh_status()
                     self._finish_antigravity_launch(
                         route,
                         target,
@@ -1866,11 +1856,7 @@ class AiAssistantsPage(QWidget):
                         plugin_version=result.get("version", ""),
                     )
 
-                def failed(message):
-                    ag_profile.status.setText(message)
-                    self.report(message, "antigravity.plugin.install")
-
-                return self.run_action(install_step, installed, failure=failed)
+                return self._run_antigravity_plugin_operation("install", profile, cfg, installed, ag_profile.status)
             return self._finish_antigravity_launch(route, target, profile, with_plugin=True, installed_now=False)
 
         if cfg.get("restore_clean_on_plain_launch", True):
@@ -1878,24 +1864,10 @@ class AiAssistantsPage(QWidget):
             if integrity.get("found") and not integrity.get("clean"):
                 ag_profile.status.setText("检测到已安装插件，正在还原官方纯净版 Antigravity 后启动…")
 
-                def restore_step(worker):
-                    return restore_antigravity_plugin(
-                        self.root,
-                        program,
-                        settings=cfg,
-                        restore_all=True,
-                        progress=worker.progress.emit,
-                    )
-
                 def restored(_result):
-                    self.antigravity_plugin_controls.refresh_status()
                     self._finish_antigravity_launch(route, target, profile, with_plugin=False, restored_now=True)
 
-                def failed(message):
-                    ag_profile.status.setText(message)
-                    self.report(message, "antigravity.plugin.restore")
-
-                return self.run_action(restore_step, restored, failure=failed)
+                return self._run_antigravity_plugin_operation("restore", profile, cfg, restored, ag_profile.status)
         return self._finish_antigravity_launch(route, target, profile, with_plugin=False, restored_now=False)
 
     def _finish_antigravity_launch(
@@ -1932,52 +1904,53 @@ class AiAssistantsPage(QWidget):
     def launch_antigravity_with_plugin(self):
         return self.launch_profile("antigravity", with_plugin=True)
 
-    def install_antigravity_plugin_manual(self):
-        profile = self.profiles["antigravity"].raw_value()
+    def _run_antigravity_plugin_operation(self, operation, profile, settings, success, status_label, *, force_download=None):
         program = profile.get("program", "")
-        cfg = copy.deepcopy(self.antigravity_plugin_store.data)
-        self.antigravity_plugin_controls.integrity_label.setText("正在从仓库拉取并安装 antigravity-context-viewer 插件…")
+        if operation == "install":
+            change_plugin = install_antigravity_plugin
+            options = {"profile": profile}
+            if force_download is not None:
+                options["force_download"] = force_download
+        else:
+            change_plugin = restore_antigravity_plugin
+            options = {"restore_all": True}
 
         def action(worker):
-            return install_antigravity_plugin(
-                self.root,
-                program,
-                settings=cfg,
-                profile=profile,
-                force_download=not bool(cfg.get("plugin_local_dir")),
-                progress=worker.progress.emit,
-            )
+            return change_plugin(self.root, program, settings=settings, progress=worker.progress.emit, **options)
+
+        def finished(result):
+            self.antigravity_plugin_controls.refresh_status()
+            success(result)
+
+        def failed(message):
+            status_label.setText(message)
+            self.report(message, f"antigravity.plugin.{operation}")
+
+        return self.run_action(action, finished, failure=failed)
+
+    def install_antigravity_plugin_manual(self):
+        profile = self.profiles["antigravity"].raw_value()
+        cfg = copy.deepcopy(self.antigravity_plugin_store.data)
+        status_label = self.antigravity_plugin_controls.integrity_label
+        status_label.setText("正在从仓库拉取并安装 antigravity-context-viewer 插件…")
 
         def done(result):
-            self.antigravity_plugin_controls.refresh_status()
             ver = f" v{result.get('version')}" if result.get("version") else ""
             msg = f"antigravity-context-viewer{ver} 插件已安装完成；完全退出并重新启动 Antigravity 后即可生效。"
             self.profiles["antigravity"].status.setText(msg)
             self.report(msg, "antigravity.plugin.install")
 
-        def failed(message):
-            self.antigravity_plugin_controls.integrity_label.setText(message)
-            self.report(message, "antigravity.plugin.install")
-
-        self.run_action(action, done, failure=failed)
+        self._run_antigravity_plugin_operation(
+            "install", profile, cfg, done, status_label, force_download=not bool(cfg.get("plugin_local_dir")),
+        )
 
     def restore_antigravity_plugin_manual(self):
         profile = self.profiles["antigravity"].raw_value()
-        program = profile.get("program", "")
         cfg = copy.deepcopy(self.antigravity_plugin_store.data)
-        self.antigravity_plugin_controls.integrity_label.setText("正在卸载插件并还原官方纯净版 Antigravity…")
-
-        def action(worker):
-            return restore_antigravity_plugin(
-                self.root,
-                program,
-                settings=cfg,
-                restore_all=True,
-                progress=worker.progress.emit,
-            )
+        status_label = self.antigravity_plugin_controls.integrity_label
+        status_label.setText("正在卸载插件并还原官方纯净版 Antigravity…")
 
         def done(result):
-            self.antigravity_plugin_controls.refresh_status()
             msg = (
                 "Antigravity 当前已是官方纯净原版，无需还原。"
                 if result.get("already_clean")
@@ -1986,11 +1959,7 @@ class AiAssistantsPage(QWidget):
             self.profiles["antigravity"].status.setText(msg)
             self.report(msg, "antigravity.plugin.restore")
 
-        def failed(message):
-            self.antigravity_plugin_controls.integrity_label.setText(message)
-            self.report(message, "antigravity.plugin.restore")
-
-        self.run_action(action, done, failure=failed)
+        self._run_antigravity_plugin_operation("restore", profile, cfg, done, status_label)
 
     def start_launch(self, route, target, profile, *, saved_only=False):
         name = target["assistant"]
