@@ -33,6 +33,8 @@ python3 -m server.pairing_invites --port 8765 --trust-proxy
 
 公网 CA 签发的 HTTPS 证书使用默认信任库。若由自有 CA 签发，在 JSON 顶层添加 `"pairing_ca": "pairing-ca.pem"` 并把公开 CA 证书放在 JSON 旁。服务端私钥由服务器保管。
 
+同一套远控服务更换域名时，可以在 `remote_desktop` 中添加 `"receiver_aliases": [{"id_server": "old-access.example.com", "relay_server": "old-relay.example.com"}]`。发布者应确认每对旧地址仍指向同一套 ID 和中继服务，且使用当前公钥。旧接收端的地址组合、公钥和点击批准方式都匹配时，可继续使用原配置和运行中的引擎。新接收端和发起连接的一方使用主地址。
+
 ```powershell
 .\scripts\build_release.ps1 -DeviceServicesFile $deviceServicesFile -RequirePinnedEngine
 .\scripts\build_installer.ps1

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -42,6 +42,14 @@ class ReceiverConfigurationRequired(ValueError):
     """The existing receiver needs the user's consent to change settings."""
 
 
+class ReceiverInUse(ValueError):
+    """A running receiver must exit before its settings can be changed."""
+
+    def __init__(self):
+        super().__init__("RustDesk 正在运行。请在远程会话结束后退出 RustDesk，再点“重新获取”。"
+                         "若只有后台进程，可以重启电脑后再试。")
+
+
 @dataclass(frozen=True)
 class RemoteDesktopRequest:
     client: Path
@@ -64,15 +72,20 @@ def _endpoint(value: str, default_port: int) -> str:
     return f"{host.lower()}:{int(port)}"
 
 
+def _server_pair(id_server: str, relay_server: str) -> tuple[str, str]:
+    host = _endpoint(id_server, _ID_PORT)
+    return host, _endpoint(relay_server or host.partition(":")[0], _RELAY_PORT)
+
+
 @dataclass(frozen=True)
 class RemoteDesktopSettings:
     id_server: str
     relay_server: str
     public_key: str
+    receiver_aliases: tuple[tuple[str, str], ...] = ()
 
     def normalized(self) -> RemoteDesktopSettings:
-        id_server = _endpoint(self.id_server, _ID_PORT)
-        relay_server = _endpoint(self.relay_server or id_server.partition(":")[0], _RELAY_PORT)
+        id_server, relay_server = _server_pair(self.id_server, self.relay_server)
         if not isinstance(self.public_key, str):
             raise ValueError("请填写自建远程服务器的公钥。")
         try:
@@ -81,12 +94,24 @@ class RemoteDesktopSettings:
             key = b""
         if len(key) != 32:
             raise ValueError("请输入服务器 id_ed25519.pub 中的完整公钥。")
-        return RemoteDesktopSettings(id_server, relay_server, base64.b64encode(key).decode("ascii"))
+        aliases = tuple(_server_pair(host, relay) for host, relay in self.receiver_aliases)
+        return RemoteDesktopSettings(id_server, relay_server, base64.b64encode(key).decode("ascii"), aliases)
+
+    def to_mapping(self) -> dict:
+        result = {"id_server": self.id_server, "relay_server": self.relay_server, "public_key": self.public_key}
+        if self.receiver_aliases:
+            result["receiver_aliases"] = [{"id_server": host, "relay_server": relay}
+                                          for host, relay in self.receiver_aliases]
+        return result
 
     @classmethod
     def from_mapping(cls, value) -> RemoteDesktopSettings:
         try:
-            return cls(value["id_server"], value.get("relay_server", ""), value["public_key"]).normalized()
+            aliases = value.get("receiver_aliases", [])
+            if not isinstance(aliases, list):
+                raise TypeError
+            pairs = tuple((alias["id_server"], alias["relay_server"]) for alias in aliases)
+            return cls(value["id_server"], value.get("relay_server", ""), value["public_key"], pairs).normalized()
         except (TypeError, KeyError, AttributeError):
             raise ValueError("远程协助配置无法读取。") from None
 
@@ -206,13 +231,9 @@ def _read_native_options(profile: Path) -> dict:
 def _native_matches(profile: Path, settings: RemoteDesktopSettings) -> bool:
     options = _read_native_options(profile)
     try:
-        id_server = options.get("custom-rendezvous-server", "")
-        relay_server = options.get("relay-server", "") or settings.id_server.partition(":")[0]
-        return (
-            _endpoint(id_server, _ID_PORT) == settings.id_server
-            and _endpoint(relay_server, _RELAY_PORT) == settings.relay_server
-            and options.get("key") == settings.public_key
-        )
+        pair = _server_pair(options.get("custom-rendezvous-server", ""), options.get("relay-server", ""))
+        return (options.get("key") == settings.public_key
+                and (pair == (settings.id_server, settings.relay_server) or pair in settings.receiver_aliases))
     except ValueError:
         return False
 
@@ -307,7 +328,7 @@ class RemoteDesktop:
 
     def save_settings(self, id_server: str, relay_server: str, public_key: str) -> RemoteDesktopSettings:
         settings = RemoteDesktopSettings(id_server, relay_server, public_key).normalized()
-        atomic_bytes(self._settings_file, json.dumps(asdict(settings), ensure_ascii=False, indent=2).encode("utf-8"))
+        atomic_bytes(self._settings_file, json.dumps(settings.to_mapping(), ensure_ascii=False, indent=2).encode("utf-8"))
         return settings
 
     def _require_settings(self) -> RemoteDesktopSettings:
@@ -369,7 +390,7 @@ class RemoteDesktop:
         if existing and not allow_reconfigure:
             raise ReceiverConfigurationRequired("远程引擎已有本机设置，请确认更新服务器和仅点击批准方式。")
         if _running_client_paths():
-            raise ValueError("远程引擎正在运行，请先结束现有会话并退出引擎，再更新本机接收设置。")
+            raise ReceiverInUse()
         if not existing:
             try:
                 profile.mkdir(parents=True, exist_ok=False)

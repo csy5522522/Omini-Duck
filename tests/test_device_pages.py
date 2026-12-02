@@ -450,10 +450,11 @@ class DevicePageTests(unittest.TestCase):
         backend.open_client.assert_not_called()
 
     def test_ominidesk_confirms_changes_to_existing_receiver_settings(self):
-        from remote_desktop import ReceiverConfigurationRequired
+        from remote_desktop import ReceiverConfigurationRequired, ReceiverInUse
 
         backend = Mock()
-        backend.prepare_receiver.side_effect = [ReceiverConfigurationRequired("PRIVATE-LEGACY-CONFIG"), None]
+        existing = ReceiverConfigurationRequired("PRIVATE-LEGACY-CONFIG")
+        backend.prepare_receiver.side_effect = [existing, ReceiverInUse(), existing, None]
         backend.get_local_id.return_value = "123456789"
         invites = Mock()
         invites.issue.return_value = {"id": "121212", "code": "343434", "expires_in": 300}
@@ -465,6 +466,13 @@ class DevicePageTests(unittest.TestCase):
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             page.migrate_button.click()
         self.assertEqual(backend.prepare_receiver.call_count, 1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            page.migrate_button.click()
+        self.wait_until(lambda: page.retry_button.isVisible() and page._worker is None)
+        self.assertIn("退出 RustDesk", page.status.text())
+        invites.issue.assert_not_called()
+        page.retry_button.click()
+        self.wait_until(lambda: page.migrate_button.isVisible() and page._worker is None)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             page.migrate_button.click()
         self.wait_until(lambda: page.local_code.text() == "343434")

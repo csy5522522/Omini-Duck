@@ -1,13 +1,17 @@
 """Folder pairing unit checks and an opt-in integration against two real engines."""
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import os
+import subprocess
+import sys
 import tempfile
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
+import psutil
 import requests
 
 from folder_pairing import FolderPairingService, _device_address, _device_id, _folder_id
@@ -53,6 +57,31 @@ class FolderPairingTests(unittest.TestCase):
             launch.assert_not_called()
             download.assert_not_called()
             self.assertEqual(engine.read_bytes(), b"damaged fixture")
+
+    def test_recovery_only_contacts_an_orphan_with_its_own_loopback_listener(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = FolderPairingService(root)
+            service.home.mkdir()
+            (service.home / "config.xml").write_text("<configuration><gui/><options/></configuration>")
+            executable = root / "syncthing.exe"
+            previous = Mock(info={"name": "syncthing.exe"})
+            previous.exe.return_value = str(executable)
+            previous.cmdline.return_value = [str(executable), *service._serve_arguments(41234)]
+            with (patch("folder_pairing.psutil.process_iter", return_value=[previous]),
+                  patch("folder_pairing.requests.Session") as session):
+                different = FolderPairingService(root / "other")
+                previous.cmdline.return_value = [str(executable), *different._serve_arguments(41234)]
+                service._release_orphaned_engine(executable)
+                previous.parent.assert_not_called()
+                previous.cmdline.return_value = [str(executable), *service._serve_arguments(41234)]
+                with self.assertRaisesRegex(RuntimeError, "另一个程序"):
+                    service._release_orphaned_engine(executable)
+                previous.parent.return_value = None
+                previous.net_connections.return_value = [Mock(status=psutil.CONN_LISTEN, laddr=("127.0.0.1", 41235))]
+                with self.assertRaisesRegex(RuntimeError, "未监听"):
+                    service._release_orphaned_engine(executable)
+                session.assert_not_called()
 
     def test_idle_local_folder_requires_confirmation_from_each_online_peer(self):
         service = FolderPairingService(Path(tempfile.gettempdir()) / "unused-pairing-state-fixture")
@@ -147,6 +176,41 @@ class FolderPairingIntegrationTests(unittest.TestCase):
                 return
             sleep(0.15)
         self.fail(label)
+
+    @unittest.skipUnless(os.name == "nt", "Windows reparents an orphan differently from Unix")
+    def test_abrupt_toolbox_exit_recovers_original_identity_despite_stale_gui_port(self):
+        with tempfile.TemporaryDirectory(prefix="omini-pairing-orphan-") as directory:
+            root = Path(directory)
+            code = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from folder_pairing import FolderPairingService\n"
+                "service = FolderPairingService(Path(sys.argv[2]), executable=sys.argv[3], local_only=True)\n"
+                "status = service.start()\n"
+                "print(json.dumps([service._process.pid, status['device_id'], service.gui_port]), flush=True)\n"
+                "os._exit(0)\n"
+            )
+            started = subprocess.run(
+                [sys.executable, "-c", code, str(Path(__file__).resolve().parents[1] / "src"), directory, _SYNCTHING],
+                capture_output=True, text=True, timeout=30, check=True,
+            )
+            pid, device_id, old_port = json.loads(started.stdout)
+            orphan = psutil.Process(pid)
+            service = FolderPairingService(root, executable=_SYNCTHING, local_only=True)
+            try:
+                config_path = service.home / "config.xml"
+                tree = ElementTree.parse(config_path)
+                tree.find("gui/address").text = f"127.0.0.1:{old_port % 65535 + 1}"
+                tree.write(config_path, encoding="utf-8", xml_declaration=True)
+                self.assertEqual(service.start()["device_id"], device_id)
+                self.assertFalse(orphan.is_running())
+                self.assertNotEqual(pid, service._process.pid)
+            finally:
+                service.stop()
+                if orphan.is_running():
+                    orphan.kill()
+                    orphan.wait(5)
 
     def test_real_dual_peer_invite_bidirectional_catchup_pause_and_unpair(self):
         with tempfile.TemporaryDirectory(prefix="omini-pairing-e2e-") as directory:

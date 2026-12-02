@@ -67,7 +67,6 @@ def copy_release_tools(source: Path, destination: Path) -> None:
 
 def copy_device_services(source: Path, destination: Path) -> None:
     """Ship only the operator's public client settings and optional trust certificate."""
-    from dataclasses import asdict
     import json
     import ssl
     import re
@@ -77,7 +76,7 @@ def copy_device_services(source: Path, destination: Path) -> None:
 
     value = read_profile(source)
     public = {"pairing_url": value["pairing_url"].rstrip("/"),
-              "remote_desktop": asdict(RemoteDesktopSettings.from_mapping(value.get("remote_desktop")))}
+              "remote_desktop": RemoteDesktopSettings.from_mapping(value.get("remote_desktop")).to_mapping()}
     if value.get("pairing_ca"):
         pem = source.with_name("pairing-ca.pem").read_text(encoding="ascii")
         certs = re.findall(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----", pem)

@@ -19,6 +19,7 @@ from xml.etree import ElementTree
 import zipfile
 
 from PySide6.QtCore import QLockFile
+import psutil
 import requests
 
 from assistant_data import atomic_bytes
@@ -362,6 +363,66 @@ class FolderPairingService:
             atomic_bytes(path, updated)
         return key
 
+    def _serve_arguments(self, port: int) -> list[str]:
+        return ["serve", f"--home={self.home}", f"--gui-address=127.0.0.1:{port}", "--no-browser",
+                "--no-restart", "--no-upgrade", "--no-port-probing", "--log-file=-"]
+
+    def _release_orphaned_engine(self, executable: Path) -> None:
+        # A previous toolbox can exit without its child. Failed starts in older releases
+        # may already have replaced the on-disk GUI port, so use the child's actual arguments.
+        config_path = self.home / "config.xml"
+        if not config_path.is_file():
+            return
+        for process in psutil.process_iter(["name"]):
+            if (process.info["name"] or "").casefold() != executable.name.casefold():
+                continue
+            try:
+                if Path(process.exe()) != executable:
+                    continue
+                args = process.cmdline()[1:]
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            if (len(args) < 3 or args[0] != "serve" or not args[1].startswith("--home=")
+                    or Path(args[1].removeprefix("--home=")) != self.home):
+                continue
+            match = re.fullmatch(r"--gui-address=127\.0\.0\.1:([0-9]{1,5})", args[2])
+            if not match or args[2:] != self._serve_arguments(int(match[1]))[2:]:
+                raise RuntimeError("另一个同步程序正在使用此配置，请先退出该程序。")
+            port = int(match[1])
+            try:
+                # parent() accounts for PID reuse by comparing creation times.
+                if process.parent() is not None:
+                    raise RuntimeError("另一个程序仍在管理此同步引擎，请先退出该程序。")
+                listeners = process.net_connections(kind="tcp4")
+                if not any(c.status == psutil.CONN_LISTEN and c.laddr == ("127.0.0.1", port) for c in listeners):
+                    raise RuntimeError("旧同步引擎仍在运行，但它的本机管理端口未监听。请退出旧引擎后重试。")
+                if not process.is_running():
+                    continue
+                key = self._parse_config_xml(config_path.read_bytes()).findtext("gui/apikey")
+                if not key:
+                    raise RuntimeError("旧同步引擎的配置缺少管理密钥，请退出旧引擎后重试。")
+                endpoint = f"http://127.0.0.1:{port}/rest/system"
+                with requests.Session() as session:
+                    session.trust_env = False
+                    session.headers["X-API-Key"] = key
+                    with session.get(endpoint + "/paths", timeout=2, allow_redirects=False) as response:
+                        paths = response.json() if response.status_code == 200 else {}
+                    if (not isinstance(paths, dict) or not isinstance(paths.get("config"), str)
+                            or Path(paths["config"]) != config_path):
+                        raise RuntimeError("旧同步引擎的本机接口未确认此配置，请退出旧引擎后重试。")
+                    if not process.is_running():
+                        continue
+                    with session.post(endpoint + "/shutdown", timeout=3, allow_redirects=False) as response:
+                        if response.status_code != 200:
+                            raise RuntimeError(f"旧同步引擎拒绝退出（HTTP {response.status_code}）。")
+                process.wait(timeout=8)
+            except psutil.NoSuchProcess:
+                continue
+            except (psutil.AccessDenied, psutil.TimeoutExpired, requests.RequestException, ValueError) as error:
+                if not process.is_running():
+                    continue
+                raise RuntimeError("旧同步引擎仍占用此配置，请退出旧引擎后重试。") from error
+
     def start(self, progress=None, cancelled=None, *, remember=True) -> dict:
         with self._guard:
             if self._running() and self._device_id:
@@ -377,6 +438,8 @@ class FolderPairingService:
                 if not executable.is_file():
                     raise ValueError("找不到同步引擎程序。")
                 _cancel_check(cancelled)
+                self._release_orphaned_engine(executable)
+                _cancel_check(cancelled)
                 self._sync_settings = self._read_sync_settings()
                 self.gui_port = self._requested_gui_port or _local_port()
                 if self.local_only and self.listen_port is None:
@@ -387,9 +450,7 @@ class FolderPairingService:
                 self._session.trust_env = False
                 self._session.headers["X-API-Key"] = key
                 self._process = subprocess.Popen(
-                    [str(executable), "serve", f"--home={self.home}",
-                     f"--gui-address=127.0.0.1:{self.gui_port}", "--no-browser", "--no-restart",
-                     "--no-upgrade", "--no-port-probing", "--log-file=-"],
+                    [str(executable), *self._serve_arguments(self.gui_port)],
                     cwd=self.home, env=self._environment(), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -411,7 +472,10 @@ class FolderPairingService:
                         self._remember_start(True)
                     self._start_scheduler()
                     return result
-                raise RuntimeError("同步引擎未启动或本机管理接口未响应，请检查占用端口后重试。")
+                exit_code = self._process.poll()
+                if exit_code is not None:
+                    raise RuntimeError(f"同步引擎在启动时退出（退出码 {exit_code}）。")
+                raise RuntimeError("同步引擎已启动，但在 15 秒内没有响应。请重试。")
             except subprocess.TimeoutExpired:
                 self._release_process()
                 raise RuntimeError("同步引擎初始化超时。") from None

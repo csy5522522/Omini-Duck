@@ -81,6 +81,52 @@ class RemoteDesktopTests(unittest.TestCase):
                 self.desktop.connect("123456789@public")
             launch.assert_called_once()
 
+    def test_packaged_receiver_alias_reuses_running_engine_only_for_exact_pair_key_and_click(self):
+        from release_packaging import copy_device_services
+
+        remote = self.settings.to_mapping()
+        remote["receiver_aliases"] = [{
+            "id_server": "OLD.example.test", "relay_server": "old-relay.example.test", "extra": "operator-only",
+        }]
+        source = self.root / "deployment.json"
+        source.write_text(json.dumps({"pairing_url": "https://pair.example.test", "remote_desktop": remote}))
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        copy_device_services(source, bundle)
+        public = json.loads((bundle / "device-services.json").read_text(encoding="utf-8"))
+        legacy = {"id_server": "old.example.test:21116", "relay_server": "old-relay.example.test:21117"}
+        self.assertEqual(public["remote_desktop"]["receiver_aliases"], [legacy])
+        config = self.native / "config" / "RustDesk2.toml"
+        config.parent.mkdir(parents=True)
+        old = module.RemoteDesktopSettings(**legacy, public_key=PUBLIC_KEY)
+        options = module._receiver_options(old)
+        original = module._merge_receiver_options(b"", options)
+        config.write_bytes(original)
+        with patch("device_services.RESOURCE_ROOT", bundle), \
+                patch.object(self.desktop, "_require_client", return_value=self.client), \
+                patch.object(module, "_native_profile", return_value=self.native), \
+                patch.object(module, "_running_client_paths", return_value=[str(self.client)]), \
+                patch.object(subprocess, "Popen") as launch, \
+                patch.object(self.desktop, "_read_client_id", return_value=Mock(stdout=b"123456789", returncode=0)):
+            self.assertEqual(self.desktop.prepare_receiver(), 0)
+            self.assertEqual(self.desktop.get_local_id(), "123456789")
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(self.desktop.session_request("987654321").server, self.settings.id_server)
+            for overrides in ({"key": base64.b64encode(b"x" * 32).decode("ascii")}, {"approve-mode": "password"},
+                              {"relay-server": self.settings.relay_server}, {"custom-rendezvous-server": "other.test"},
+                              {"custom-rendezvous-server": "old.example.test:21115"}):
+                with self.subTest(overrides=overrides):
+                    changed = module._merge_receiver_options(b"", {**options, **overrides})
+                    config.write_bytes(changed)
+                    with self.assertRaises(module.ReceiverConfigurationRequired):
+                        self.desktop.prepare_receiver()
+                    with self.assertRaises(module.ReceiverInUse):
+                        self.desktop.prepare_receiver(allow_reconfigure=True)
+                    with self.assertRaises(ValueError):
+                        self.desktop.get_local_id()
+                    self.assertEqual(config.read_bytes(), changed)
+            launch.assert_not_called()
+
     def test_verified_portable_runner_build_metadata_passes_version_gate(self):
         running = self.root / "RustDesk.exe"
         running.touch()

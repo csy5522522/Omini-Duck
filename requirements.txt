@@ -1,3 +1,4 @@
 PySide6-Essentials==6.8.3
 PyInstaller>=6.12,<7
+psutil>=6.0,<8
 requests[socks]>=2.32,<3

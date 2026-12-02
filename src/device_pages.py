@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from device_invites import DeviceInvites
 from folder_pairing import FolderPairingService
-from remote_desktop import RemoteDesktop
+from remote_desktop import ReceiverInUse, RemoteDesktop
 from ui_layout import FlowLayout
 
 
@@ -981,6 +981,8 @@ class OminiDeskPage(_DevicePage):
         def work(worker):
             try:
                 return action(worker)
+            except ReceiverInUse:
+                raise
             except (OSError, RuntimeError, ValueError):
                 raise ValueError(failure) from None
 
