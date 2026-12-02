@@ -37,23 +37,23 @@ class DesktopSession:
     def __init__(self, path: Path):
         self.path = Path(path)
 
-    def load(self, url):
+    def _read_session(self, url):
         try:
             data = json.loads(unprotect_password(self.path.read_text(encoding="utf-8")))
-            if data.get("url") == service_url(url) and isinstance(data.get("token"), str):
-                return data["token"]
+            if data.get("url") == service_url(url):
+                return data
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
             pass
-        return ""
+        return {}
+
+    def load(self, url):
+        token = self._read_session(url).get("token")
+        return token if isinstance(token, str) else ""
 
     def user(self, url):
-        try:
-            data = json.loads(unprotect_password(self.path.read_text(encoding="utf-8")))
-            user = data.get("user")
-            if data.get("url") == service_url(url) and isinstance(user, dict) and isinstance(user.get("id"), str) and isinstance(user.get("email"), str):
-                return user
-        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
-            pass
+        user = self._read_session(url).get("user")
+        if isinstance(user, dict) and isinstance(user.get("id"), str) and isinstance(user.get("email"), str):
+            return user
         return None
 
     def save(self, url, token, user=None):

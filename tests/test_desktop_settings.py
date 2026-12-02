@@ -275,6 +275,21 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual(self.create_window().ai_assistants_page.root, self.root / "ai-assistants")
         self.assertTrue(workspace.is_dir())
 
+    def test_legacy_session_reads_token_and_identity_independently(self):
+        session = DesktopSession(self.root / "account-session.bin")
+        url = "https://fixture.example"
+        user = {"id": "account", "email": "fixture@example.test", "display_name": "Fixture"}
+        self.assertEqual((session.load(url), session.user(url)), ("", None))
+
+        session.save(url, 12, user)
+        self.assertEqual((session.load(url + "/"), session.user(url + "/")), ("", user))
+        session.save(url, "fixture-token", {"id": "account"})
+        self.assertEqual((session.load(url), session.user(url)), ("fixture-token", None))
+        self.assertEqual((session.load("https://other.example"), session.user("https://other.example")), ("", None))
+
+        session.path.write_text("damaged", encoding="utf-8")
+        self.assertEqual((session.load(url), session.user(url)), ("", None))
+
     def test_retired_ui_is_not_loaded_on_startup(self):
         source = """
 import sys
