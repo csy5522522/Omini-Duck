@@ -304,7 +304,7 @@ class LiveGatewayTests(unittest.TestCase):
         seen = []
         class Upstream(BaseHTTPRequestHandler):
             def do_POST(self):
-                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 seen.append(self.headers.get("Authorization"))
                 body = json.dumps({"id": "chatcmpl-fixture", "object": "chat.completion", "created": 1700000000,
                                    "model": "fixture-model", "choices": [{"index": 0, "message": {"role": "assistant", "content": "fixture reply"}, "finish_reason": "stop"}],

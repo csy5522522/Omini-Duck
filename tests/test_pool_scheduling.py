@@ -1,5 +1,4 @@
 """Scheduling maps, member priorities and real pinned gateway updates."""
-import copy
 import unittest
 from unittest.mock import patch
 
