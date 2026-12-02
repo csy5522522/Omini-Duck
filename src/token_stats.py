@@ -859,7 +859,7 @@ def scan_codex_usage(
     current_now = (now or datetime.now().astimezone()).astimezone()
 
     daily_all: dict[str, dict[str, Any]] = {}
-    daily_period: dict[str, dict[str, Any]] = {}
+    days_in_period: set[str] = set()
     models_map: dict[str, dict[str, Any]] = {}
     workspaces_map: dict[str, dict[str, Any]] = {}
     session_totals: dict[Path | str, dict[str, Any]] = {}
@@ -1014,18 +1014,8 @@ def scan_codex_usage(
                                 total_cost_usd += cost
                                 if priced:
                                     priced_calls += 1
-                                pb = daily_period.setdefault(date_str, {
-                                    "date": date_str, "input": 0, "cache": 0, "output": 0,
-                                    "reasoning": 0, "total": 0, "calls": 0, "cost_usd": 0.0,
-                                })
-                                pb["input"] += uncached_inp
-                                pb["cache"] += cached
-                                pb["output"] += out
-                                pb["reasoning"] += reasoning
-                                pb["total"] += tot
-                                pb["calls"] += 1
-                                pb["cost_usd"] += cost
-                                daily_all[date_str]["cost_usd"] += cost
+                                days_in_period.add(date_str)
+                                bucket["cost_usd"] += cost
 
                                 mb = models_map.setdefault(current_model, {
                                     "model": current_model, "calls": 0, "input": 0, "cache": 0,
@@ -1101,11 +1091,11 @@ def scan_codex_usage(
             "sessions": len(session_totals),
             "cost_usd": round(total_cost_usd, 4),
             "priced_calls": priced_calls,
-            "active_days": len(daily_period),
+            "active_days": len(days_in_period),
         },
         "models": sorted(models_map.values(), key=lambda r: r["total"], reverse=True),
         "workspaces": workspaces_rows,
-        "daily": sorted(daily_period.values(), key=lambda r: r["date"], reverse=True),
+        "daily": [daily_all[day].copy() for day in sorted(days_in_period, reverse=True)],
         "heatmap": daily_all,
         "sessions": sessions_list,
     }
