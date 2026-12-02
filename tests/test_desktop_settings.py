@@ -60,6 +60,20 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual((window.width(), window.height()), (1150, 780))
         self.assertNotIn("geometry", app.load_json(self.settings_file, {}))
 
+    def test_remote_disconnect_timeout_returns_to_the_session_during_upgrade(self):
+        window = self.create_window()
+        host = window.remote_page.host
+        window.pending_update = object()
+        window.quitting = True
+        with patch.object(host, "is_active", return_value=True), patch.object(host, "close_session") as disconnect:
+            self.assertFalse(window.close())
+            disconnect.assert_called_once()
+            self.assertTrue(window._exit_after_remote)
+            host.close_stalled.emit()
+        self.assertFalse(window.quitting)
+        self.assertIsNone(window.pending_update)
+        self.assertIs(window.content_stack.currentWidget(), window.remote_page)
+
     def test_deferred_layout_save_uses_the_windows_own_data_directory(self):
         window = self.create_window()
         other_root = self.root / "other-instance"

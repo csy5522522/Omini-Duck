@@ -6,9 +6,14 @@ from pathlib import Path
 import subprocess
 import sys
 
-from PySide6.QtWidgets import QCheckBox, QFrame, QGroupBox, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QTime, Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBox, QLabel, QPushButton, QSpinBox, QTimeEdit,
+    QVBoxLayout, QWidget,
+)
 
 from assistant_data import atomic_bytes
+from ui_layout import FlowLayout
 
 if sys.platform == "win32":
     import winreg
@@ -71,6 +76,10 @@ def startup_minimized(data_dir: Path) -> bool:
 
 
 class DesktopSettingsPage(QWidget):
+    sync_preferences_submitted = Signal(dict)
+    sync_now_requested = Signal()
+    sync_stop_requested = Signal()
+
     def __init__(self, data_dir: Path, *, source_launcher: Path, tray_available: bool, parent=None):
         super().__init__(parent)
         self._data_dir = data_dir
@@ -112,11 +121,110 @@ class DesktopSettingsPage(QWidget):
         self.status.setWordWrap(True)
         group_layout.addWidget(self.status)
         layout.addWidget(group)
+        layout.addWidget(self._folder_sync_settings())
         layout.addStretch()
 
         self.autostart_checkbox.clicked.connect(self._change_autostart)
         self.minimized_checkbox.clicked.connect(self._change_minimized)
         self.refresh()
+
+    def _folder_sync_settings(self):
+        group = QGroupBox("文件夹同步")
+        self.sync_form = QFormLayout(group)
+        self.sync_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.sync_mode = QComboBox()
+        for label, mode in (("自动同步", "automatic"), ("按间隔同步", "interval"), ("每天定时同步", "daily")):
+            self.sync_mode.addItem(label, mode)
+        self.sync_scan_interval = QSpinBox()
+        self.sync_scan_interval.setRange(1, 86_400)
+        self.sync_scan_interval.setValue(60)
+        self.sync_scan_interval.setSuffix(" 秒")
+        self.sync_interval = QSpinBox()
+        self.sync_interval.setRange(1, 1_440)
+        self.sync_interval.setValue(60)
+        self.sync_interval.setSuffix(" 分钟")
+        self.sync_daily_time = QTimeEdit(QTime(22, 0))
+        self.sync_daily_time.setDisplayFormat("HH:mm")
+        self.sync_form.addRow("同步方式", self.sync_mode)
+        self.sync_form.addRow("自动同步补扫间隔", self.sync_scan_interval)
+        self.sync_form.addRow("定时间隔", self.sync_interval)
+        self.sync_form.addRow("每天同步时间", self.sync_daily_time)
+        self.sync_mode_hint = QLabel()
+        self.sync_mode_hint.setObjectName("muted")
+        self.sync_mode_hint.setWordWrap(True)
+        self.sync_form.addRow(self.sync_mode_hint)
+
+        self.sync_save_button = QPushButton("保存同步设置")
+        self.sync_save_button.clicked.connect(self._submit_sync_preferences)
+        self.sync_now_button = QPushButton("立即同步")
+        self.sync_now_button.clicked.connect(lambda: self.sync_now_requested.emit())
+        self.sync_stop_button = QPushButton("停止同步")
+        self.sync_stop_button.clicked.connect(lambda: self.sync_stop_requested.emit())
+        actions = FlowLayout(spacing=8)
+        for button in (self.sync_save_button, self.sync_now_button, self.sync_stop_button):
+            actions.addWidget(button)
+        self.sync_form.addRow(actions)
+        self.sync_activity_label = QLabel()
+        self.sync_activity_label.setObjectName("muted")
+        self.sync_activity_label.setWordWrap(True)
+        self.sync_form.addRow(self.sync_activity_label)
+        self.sync_status = QLabel()
+        self.sync_status.setObjectName("muted")
+        self.sync_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.sync_status.setWordWrap(True)
+        self.sync_status.hide()
+        self.sync_form.addRow(self.sync_status)
+        self.sync_schedule_warning = QLabel()
+        self.sync_schedule_warning.setObjectName("muted")
+        self.sync_schedule_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self.sync_schedule_warning.setWordWrap(True)
+        self.sync_schedule_warning.hide()
+        self.sync_form.addRow(self.sync_schedule_warning)
+        self.sync_mode.currentIndexChanged.connect(self._show_sync_mode)
+        self._show_sync_mode()
+        self.set_sync_activity(False, False)
+        return group
+
+    def _show_sync_mode(self):
+        mode = self.sync_mode.currentData()
+        self.sync_form.setRowVisible(self.sync_scan_interval, mode == "automatic")
+        self.sync_form.setRowVisible(self.sync_interval, mode == "interval")
+        self.sync_form.setRowVisible(self.sync_daily_time, mode == "daily")
+        hint = ("检测本机文件变化并定期补扫，双方在线时同步修改。" if mode == "automatic" else
+                "只在指定的时间窗口传输。双方都用定时时，请让时间重叠。退出工具箱错过的时间不会补跑。")
+        self.sync_mode_hint.setText(hint)
+
+    def apply_sync_preferences(self, preferences):
+        self.sync_mode.setCurrentIndex(max(0, self.sync_mode.findData(preferences["mode"])))
+        self.sync_scan_interval.setValue(preferences["scan_interval_seconds"])
+        self.sync_interval.setValue(preferences["interval_minutes"])
+        self.sync_daily_time.setTime(QTime.fromString(preferences["daily_time"], "HH:mm"))
+
+    def _submit_sync_preferences(self):
+        self.sync_preferences_submitted.emit({
+            "mode": self.sync_mode.currentData(),
+            "scan_interval_seconds": self.sync_scan_interval.value(),
+            "interval_minutes": self.sync_interval.value(),
+            "daily_time": self.sync_daily_time.time().toString("HH:mm"),
+        })
+
+    def set_sync_activity(self, running, busy):
+        for field in (self.sync_mode, self.sync_scan_interval, self.sync_interval, self.sync_daily_time, self.sync_save_button):
+            field.setEnabled(not busy)
+        self.sync_now_button.setEnabled(not busy)
+        self.sync_stop_button.setVisible(running)
+        self.sync_stop_button.setEnabled(running and not busy)
+        self.sync_activity_label.setText(
+            "正在托管同步。关闭窗口后可在托盘继续。" if running else "同步未运行。已有共享可点击「立即同步」。"
+        )
+
+    def show_sync_feedback(self, message):
+        self.sync_status.setText(message)
+        self.sync_status.setVisible(bool(message))
+
+    def show_sync_schedule_error(self, message):
+        self.sync_schedule_warning.setText(message)
+        self.sync_schedule_warning.setVisible(bool(message))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

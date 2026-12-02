@@ -6,7 +6,7 @@ from threading import Event
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
@@ -135,11 +135,17 @@ _FOLDER_STATES = {
     "up-to-date": "已同步", "peer-offline": "等待对方上线", "unshared": "尚未共享到对方",
     "waiting-send": "同步中 · 待发送", "waiting-receive": "同步中 · 待接收", "syncing": "同步中",
     "paused": "已暂停", "scanning": "正在扫描", "sync-waiting": "等待同步", "sync-preparing": "准备同步",
-    "idle": "等待确认", "unconfirmed": "等待确认", "error": "同步异常", "unknown": "状态未知",
+    "scheduled-waiting": "等待计划时间", "idle": "等待确认", "unconfirmed": "等待确认",
+    "error": "同步异常", "unknown": "状态未知",
 }
 
 
 class SyncthingPage(_DevicePage):
+    sync_preferences_changed = Signal(dict)
+    sync_activity_changed = Signal(bool, bool)
+    sync_feedback = Signal(str)
+    sync_schedule_error_changed = Signal(str)
+
     def __init__(self, data_dir: Path, parent=None):
         super().__init__("文件夹", "与已配对的设备同步指定文件夹。", parent)
         self.service = FolderPairingService(data_dir / "folder-sync")
@@ -147,14 +153,20 @@ class SyncthingPage(_DevicePage):
         self._starting = False
         self._cancel_start = False
         self._owns_service = False
+        self._open_add_after_start = False
+        self._pairing = False
+        self._peers = []
         self._poll = QTimer(self)
         self._poll.setInterval(3500)
         self._poll.timeout.connect(self._poll_status)
 
-        service_box = QGroupBox("本机同步")
-        self.service_form = QFormLayout(service_box)
-        self.service_status = _note("尚未启用同步。首次启用时会按需准备 Syncthing。")
-        self.service_form.addRow(self.service_status)
+        self.add_folder_button = _button("添加文件夹", self.add_folder)
+        self.add_folder_button.setObjectName("primary")
+        self.sections.addWidget(self.add_folder_button, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self.share_box = QGroupBox("配对新设备")
+        form = QFormLayout(self.share_box)
+        self.service_status = _note()
         self.local_id = QLineEdit()
         self.local_id.setReadOnly(True)
         self.local_id.setPlaceholderText("启动同步后显示")
@@ -164,25 +176,9 @@ class SyncthingPage(_DevicePage):
         id_row.setContentsMargins(0, 0, 0, 0)
         id_row.addWidget(self.local_id, 1)
         id_row.addWidget(self.copy_button)
-        self.service_form.addRow("本机 ID", self.device_id_row)
-        actions = FlowLayout(spacing=8)
-        self.start_button = _button("启用同步", self.start_sync)
-        self.start_button.setObjectName("primary")
-        self.stop_button = _button("停止同步", self.stop_sync)
-        self.refresh_button = _button("刷新状态", self.refresh_status)
-        for button in (self.start_button, self.stop_button, self.refresh_button):
-            actions.addWidget(button)
-        self.service_form.addRow(actions)
-        self.background_note = _note("关闭窗口时可在托盘继续同步。彻底退出会暂停同步，下次打开工具箱时自动恢复。")
-        self.service_form.addRow(self.background_note)
-        self.sections.addWidget(service_box)
-
-        self.share_box = QGroupBox("共享文件夹")
-        form = QFormLayout(self.share_box)
+        form.addRow("本机 ID", self.device_id_row)
         self.peer_id = QLineEdit()
         self.peer_id.setPlaceholderText("粘贴对方的 Syncthing 设备 ID")
-        self.folder_id = QLineEdit()
-        self.folder_id.setPlaceholderText("两台设备使用相同的标识")
         self.folder_path = QLineEdit()
         self.folder_path.setReadOnly(True)
         self.folder_path.setPlaceholderText("选择要同步的本机目录")
@@ -191,7 +187,6 @@ class SyncthingPage(_DevicePage):
         path_row.addWidget(self.folder_path, 1)
         path_row.addWidget(self.choose_button)
         form.addRow("对方 ID", self.peer_id)
-        form.addRow("共享标识", self.folder_id)
         form.addRow("本机目录", path_row)
         share_actions = FlowLayout(spacing=8)
         self.share_button = _button("共享文件夹", self.share_folder)
@@ -199,8 +194,10 @@ class SyncthingPage(_DevicePage):
         self.add_peer_button = _button("仅添加设备", self.add_peer)
         share_actions.addWidget(self.share_button)
         share_actions.addWidget(self.add_peer_button)
+        cancel_pairing = _button("取消", self._close_pairing)
+        share_actions.addWidget(cancel_pairing)
         form.addRow(share_actions)
-        form.addRow(_note("请在对方设备上确认配对与共享。同步会传递文件修改和删除。"))
+        form.addRow(_note("把本机 ID 发给对方。对方接受邀请时可选择自己的目录。"))
 
         self.pending_box = QGroupBox("待确认")
         pending_layout = QVBoxLayout(self.pending_box)
@@ -211,7 +208,7 @@ class SyncthingPage(_DevicePage):
         self.accept_button = _button("接受选中项", self.accept_selected)
         pending_layout.addWidget(self.accept_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self.folders_box = QGroupBox("共享文件夹")
+        self.folders_box = QGroupBox("已共享文件夹")
         folders_layout = QVBoxLayout(self.folders_box)
         self.empty_folders = _note("尚未添加共享文件夹。")
         folders_layout.addWidget(self.empty_folders)
@@ -229,54 +226,34 @@ class SyncthingPage(_DevicePage):
         folders_layout.addWidget(self.folder_action_row)
         self.sections.addWidget(self.folders_box)
         self.sections.addWidget(self.pending_box)
-        self.share_toggle = QPushButton("添加共享文件夹")
-        self.share_toggle.setObjectName("primary")
-        self.share_toggle.setCheckable(True)
-        self.share_toggle.toggled.connect(self._update_buttons)
-        self.sections.addWidget(self.share_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
         self.sections.addWidget(self.share_box)
+        self.sections.addWidget(self.service_status)
+        self.schedule_warning = _note()
+        self.schedule_warning.hide()
+        self.sections.addWidget(self.schedule_warning)
         self.sections.addStretch()
 
-        for field in (self.peer_id, self.folder_id, self.folder_path):
+        for field in (self.peer_id, self.folder_path):
             field.textChanged.connect(self._update_buttons)
         for item_list in (self.pending, self.folders):
             item_list.itemSelectionChanged.connect(self._update_buttons)
         self._update_buttons()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self._running and not self._closing:
-            self._poll.start()
-
-    def hideEvent(self, event):
-        self._poll.stop()
-        super().hideEvent(event)
-
     def _update_buttons(self):
         idle = not self._closing and self._worker is None
         available = idle and self._running
-        self.start_button.setVisible(not self._running and not self._starting)
-        self.start_button.setEnabled(idle and not self._running)
-        self.stop_button.setText("取消启动" if self._starting else "停止同步")
-        self.stop_button.setVisible(self._running or self._starting)
-        self.stop_button.setEnabled(available or (self._starting and not self._closing))
-        self.refresh_button.setVisible(self._running)
-        self.refresh_button.setEnabled(idle)
-        self.service_form.setRowVisible(self.device_id_row, self._running)
-        self.background_note.setVisible(self._running)
+        self.sync_activity_changed.emit(self._running, not idle)
+        self.add_folder_button.setText("取消启动" if self._starting else "添加文件夹")
+        self.add_folder_button.setEnabled(idle or (self._starting and not self._closing))
+        self.service_status.setVisible(self._running)
         self.copy_button.setEnabled(bool(self.local_id.text()))
-        self.folders_box.setVisible(self._running)
         self.empty_folders.setVisible(self.folders.count() == 0)
         self.folders.setVisible(self.folders.count() != 0)
         self.pending_box.setVisible(self._running and self.pending.count() > 0)
-        self.share_toggle.setVisible(self._running)
-        expanded = self.share_toggle.isChecked()
-        self.share_toggle.setText("收起配对表单" if expanded else "添加共享文件夹")
-        self.share_box.setVisible(self._running and expanded)
+        self.share_box.setVisible(self._running and self._pairing)
         has_peer = bool(self.peer_id.text().strip())
         self.add_peer_button.setEnabled(available and has_peer)
-        self.share_button.setEnabled(available and has_peer and bool(self.folder_id.text().strip())
-                                     and bool(self.folder_path.text()))
+        self.share_button.setEnabled(available and has_peer and bool(self.folder_path.text()))
         self.accept_button.setEnabled(available and self.pending.currentItem() is not None)
         folder = self._selected_folder()
         paused = bool(folder and folder.get("paused"))
@@ -287,12 +264,16 @@ class SyncthingPage(_DevicePage):
         self.remove_button.setEnabled(available and folder is not None)
 
     def _operation_finished(self):
+        open_add = self._starting and self._open_add_after_start and self._running
         cancel_start = self._cancel_start
         self._cancel_start = False
+        self._open_add_after_start = False
         self._starting = False
         super()._operation_finished()
         if cancel_start and not self._closing:
             self._stop_requested()
+        elif open_add and not self._closing:
+            QTimer.singleShot(0, self, self.add_folder)
 
     def _apply_snapshot(self, snapshot):
         role = Qt.ItemDataRole.UserRole
@@ -303,10 +284,12 @@ class SyncthingPage(_DevicePage):
         self._running = bool(snapshot["running"])
         self.local_id.setText(snapshot.get("device_id", ""))
         devices = snapshot.get("devices", [])
+        self._peers = devices
         connected = sum(bool(device.get("connected")) for device in devices)
         state_text = f"同步运行中 · {connected}/{len(devices)} 台设备已连接" if self._running else "同步未运行。"
         self.service_status.setText(state_text)
-        if self._running and self.isVisible():
+        self._show_schedule_error(snapshot.get("schedule_error", ""))
+        if self._running and not self._poll.isActive():
             self._poll.start()
         elif not self._running:
             self._poll.stop()
@@ -349,6 +332,36 @@ class SyncthingPage(_DevicePage):
         QApplication.clipboard().setText(self.local_id.text())
         self.status.setText("已复制本机设备 ID。")
 
+    def add_folder(self):
+        if self._starting:
+            self.stop_sync()
+            return
+        if self._closing or self._worker is not None:
+            return
+        if not self._running:
+            self._open_add_after_start = True
+            self.start_sync()
+            return
+        if not self._peers or self._pairing:
+            self._pairing = True
+            self._update_buttons()
+            self.peer_id.setFocus()
+            return
+        device = self._peers[0]["id"]
+        if len(self._peers) > 1:
+            choices = {f"{item.get('name') or '设备'} · {item['id']}": item["id"] for item in self._peers}
+            choice, accepted = QInputDialog.getItem(self, "选择设备", "与哪台设备同步？", list(choices), 0, False)
+            if not accepted:
+                return
+            device = choices[choice]
+        folder = QFileDialog.getExistingDirectory(self, "选择要共享的本机文件夹")
+        if folder:
+            self._share_to(device, Path(folder))
+
+    def _close_pairing(self):
+        self._pairing = False
+        self._update_buttons()
+
     def start_sync(self):
         if self._worker is not None or self._closing or self._running:
             return
@@ -359,7 +372,7 @@ class SyncthingPage(_DevicePage):
             if self._cancel_start:
                 return
             self._apply_snapshot(snapshot)
-            self.status.setText("同步已启动。可复制本机 ID 进行配对。")
+            self._sync_message("同步已启动。")
 
         self._run(lambda worker: self.service.start(progress=worker.progress.emit,
                                                     cancelled=worker.isInterruptionRequested),
@@ -376,22 +389,85 @@ class SyncthingPage(_DevicePage):
             if self.service.auto_start_requested():
                 self.start_sync()
         except (OSError, RuntimeError, ValueError) as error:
-            self.status.setText(str(error))
+            self._sync_message(str(error))
+
+    def _sync_message(self, message):
+        self.status.setText(message)
+        self.sync_feedback.emit(message)
+
+    def _show_schedule_error(self, error):
+        message = f"定时同步遇到问题。{error}" if error else ""
+        if message != self.schedule_warning.text():
+            self.schedule_warning.setText(message)
+            self.schedule_warning.setVisible(bool(message))
+            self.sync_schedule_error_changed.emit(message)
+
+    def _operation_failed(self, message):
+        if not self._closing:
+            self._sync_message(message)
+
+    def load_sync_preferences(self):
+        try:
+            self.sync_preferences_changed.emit(self.service.sync_preferences())
+        except (OSError, RuntimeError, ValueError) as error:
+            self._sync_message(str(error))
+
+    def save_sync_preferences(self, preferences):
+        def saved(value):
+            self.sync_preferences_changed.emit(value)
+            self._sync_message("同步设置已保存。")
+
+        self._run(lambda _: self.service.configure_sync(**preferences), saved, "正在保存同步设置…")
+
+    def sync_now(self):
+        if self._closing or self._worker is not None:
+            return
+        self._owns_service = True
+
+        def request(worker):
+            if not self.service.has_shared_folders():
+                raise ValueError("请先在「文件夹」页添加共享文件夹。")
+            snapshot = self.service.start(progress=worker.progress.emit, cancelled=worker.isInterruptionRequested,
+                                          remember=False)
+            if worker.isInterruptionRequested():
+                return snapshot, ""
+            try:
+                self.service.sync_now()
+                return self.service.status(), ""
+            except (OSError, RuntimeError, ValueError) as error:
+                return snapshot, str(error)
+
+        def requested(result):
+            snapshot, error = result
+            self._apply_snapshot(snapshot)
+            self._sync_message(error or "已请求立即同步。双方在线且允许同步时会传输更新。")
+
+        self._sync_message("正在请求同步…")
+        self._run(request, requested)
 
     def _poll_status(self):
+        if self._closing or self._worker is not None:
+            return
+        if not self.isVisible():
+            running, schedule_error = self.service.runtime_health()
+            self._show_schedule_error(schedule_error)
+            if running:
+                return
         self._run(lambda _: self.service.status(), self._apply_snapshot)
 
     def refresh_status(self):
         self._mutate("正在读取同步状态…", "已刷新同步状态。", lambda: None)
 
-    def _mutate(self, pending_text, done_text, action):
+    def _mutate(self, pending_text, done_text, action, *, after=None):
         def perform(_):
             action()
             return self.service.status()
 
         def updated(snapshot):
             self._apply_snapshot(snapshot)
-            self.status.setText(done_text)
+            self._sync_message(done_text)
+            if after is not None:
+                after()
 
         self._run(perform, updated, pending_text)
 
@@ -413,12 +489,19 @@ class SyncthingPage(_DevicePage):
 
     def add_peer(self):
         device = self.peer_id.text().strip()
-        self._mutate("正在添加设备…", "设备已添加，等待对方确认。", lambda: self.service.add_device(device))
+        self._mutate("正在添加设备…", "设备已添加，等待对方确认。", lambda: self.service.add_device(device),
+                     after=self._close_pairing)
 
     def share_folder(self):
-        device, identifier = self.peer_id.text().strip(), self.folder_id.text().strip()
-        path = Path(self.folder_path.text())
-        self._mutate("正在保存共享…", "共享已保存，等待对方确认。", lambda: self.service.pair(device, path, identifier))
+        self._share_to(self.peer_id.text().strip(), Path(self.folder_path.text()))
+
+    def _share_to(self, device, path):
+        def shared():
+            self.folder_path.clear()
+            self._close_pairing()
+
+        self._mutate("正在保存共享…", "共享已保存，等待对方确认。",
+                     lambda: self.service.share_new_folder(device, path, label=path.name), after=shared)
 
     def accept_selected(self):
         item = self.pending.currentItem()
@@ -475,193 +558,261 @@ class SyncthingPage(_DevicePage):
         self._shutdown_worker.start()
 
 
-class RustDeskPage(_DevicePage):
+class OminiDeskPage(_DevicePage):
     def __init__(self, data_dir: Path, parent=None):
-        super().__init__("远程控制", "使用 RustDesk 连接对方设备，在原生窗口完成协助授权。", parent)
+        from remote_desktop_window import EmbeddedRemoteDesktop
+
+        super().__init__("远程控制", "OminiDesk", parent)
         self.client = RemoteDesktop(data_dir)
         self._settings = None
-        self._client_available = None
+        self._started = False
+        self._ready = False
+        self._id_reads = 0
+        self._id_timer = QTimer(self)
+        self._id_timer.setSingleShot(True)
+        self._id_timer.timeout.connect(self._read_id)
 
-        group = QGroupBox("连接对方")
-        form = QFormLayout(group)
-        self.route_status = _note()
-        form.addRow(self.route_status)
-        self.peer_id = QLineEdit()
-        self.peer_id.setPlaceholderText("输入对方的 RustDesk ID")
-        form.addRow("对方 ID", self.peer_id)
-        actions = FlowLayout(spacing=8)
-        self.connect_button = _button("连接对方", self.connect_peer)
-        self.connect_button.setObjectName("primary")
-        actions.addWidget(self.connect_button)
-        self.install_button = _button("准备客户端", self.prepare_client)
-        self.install_button.setToolTip("仅在本机找不到客户端时下载并校验官方版本。")
-        actions.addWidget(self.install_button)
-        form.addRow(actions)
-        self.client_status = _note("正在检查本机 RustDesk 客户端…")
-        form.addRow(self.client_status)
-        self.sections.addWidget(group)
-
-        receiver = QGroupBox("接收协助")
-        receive_form = QFormLayout(receiver)
-        self.local_id = QLineEdit()
-        self.local_id.setReadOnly(True)
-        self.local_id.setPlaceholderText("可在 RustDesk 原生窗口查看")
+        self.home = QWidget()
+        home = QVBoxLayout(self.home)
+        home.setContentsMargins(0, 0, 0, 0)
+        home.setSpacing(12)
+        receive = QGroupBox("本机 ID")
+        receive_layout = QVBoxLayout(receive)
+        row = QHBoxLayout()
+        self.local_id = QLabel("待读取")
+        self.local_id.setAccessibleName("本机 ID")
+        self.local_id.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        font = self.local_id.font()
+        font.setPointSize(22)
+        font.setBold(True)
+        self.local_id.setFont(font)
+        row.addWidget(self.local_id)
         self.copy_button = _button("复制 ID", self._copy_id)
-        id_row = QHBoxLayout()
-        id_row.addWidget(self.local_id, 1)
-        id_row.addWidget(self.copy_button)
-        receive_form.addRow("本机 ID", id_row)
-        self.read_id_button = _button("读取本机 ID", self.read_id)
-        self.receive_button = _button("准备接收协助", self.prepare_receiver)
-        self.open_button = _button("打开 RustDesk", self.open_client)
-        self.copy_settings_button = _button("复制服务器配置", self.copy_native_settings)
-        receive_actions = FlowLayout(spacing=8)
-        for button in (self.receive_button, self.read_id_button, self.open_button):
-            receive_actions.addWidget(button)
-        receive_form.addRow(receive_actions)
-        receive_form.addRow(_note("每次协助均在 RustDesk 原生窗口确认。"))
-        self.sections.addWidget(receiver)
+        row.addWidget(self.copy_button)
+        row.addStretch()
+        receive_layout.addLayout(row)
+        receive_layout.addWidget(_note("将 ID 发给对方。收到请求后，由你确认是否允许控制。"))
+        home.addWidget(receive)
 
-        route_box = QGroupBox("国内中继")
-        route_layout = QVBoxLayout(route_box)
-        self.settings_button = QPushButton("中继设置")
+        send = QGroupBox("连接对方")
+        send_layout = QHBoxLayout(send)
+        self.peer_id = QLineEdit()
+        self.peer_id.setAccessibleName("对方 ID")
+        self.peer_id.setPlaceholderText("输入对方 ID")
+        self.peer_id.setMaxLength(32)
+        send_layout.addWidget(self.peer_id, 1)
+        self.connect_button = _button("连接", self.connect_peer)
+        self.connect_button.setObjectName("primary")
+        send_layout.addWidget(self.connect_button)
+        self.peer_id.returnPressed.connect(self.connect_peer)
+        home.addWidget(send)
+
+        options = QHBoxLayout()
+        self.settings_button = QPushButton("连接设置")
         self.settings_button.setCheckable(True)
-        route_layout.addWidget(self.settings_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        self.settings_panel = QWidget()
+        options.addWidget(self.settings_button)
+        self.retry_button = _button("重新读取 ID", self._prepare)
+        self.retry_button.hide()
+        options.addWidget(self.retry_button)
+        self.migrate_button = _button("应用连接设置", self._confirm_configuration)
+        self.migrate_button.hide()
+        options.addWidget(self.migrate_button)
+        options.addStretch()
+        home.addLayout(options)
+        self.settings_panel = QGroupBox("连接设置")
         fields = QFormLayout(self.settings_panel)
-        fields.setContentsMargins(0, 2, 0, 2)
         self.id_server = QLineEdit()
         self.relay_server = QLineEdit()
         self.public_key = QLineEdit()
-        self.id_server.setPlaceholderText("主机名或 IP，可含端口")
-        self.relay_server.setPlaceholderText("主机名或 IP，可含端口")
-        self.public_key.setPlaceholderText("中继服务提供方的服务器公钥")
-        for label, widget in (("ID 服务器", self.id_server), ("中继服务器", self.relay_server), ("服务器公钥", self.public_key)):
-            fields.addRow(label, widget)
-        self.save_button = _button("保存中继设置", self.save_settings)
+        for title, field in (("ID 服务地址", self.id_server), ("转发地址", self.relay_server), ("服务公钥", self.public_key)):
+            fields.addRow(title, field)
+        actions = QHBoxLayout()
         self.import_button = _button("导入配置", self.import_settings)
-        settings_actions = FlowLayout(spacing=8)
-        settings_actions.addWidget(self.import_button)
-        settings_actions.addWidget(self.save_button)
-        settings_actions.addWidget(self.copy_settings_button)
-        fields.addRow(settings_actions)
-        fields.addRow(_note("接收端如已有 RustDesk 配置，可先导出备份，再在「设置 → 网络」导入复制的配置，"
-                            "并在安全设置允许点击批准。"))
-        route_layout.addWidget(self.settings_panel)
+        self.save_button = _button("保存", self.save_settings)
+        actions.addWidget(self.import_button)
+        actions.addWidget(self.save_button)
+        actions.addStretch()
+        fields.addRow(actions)
         self.settings_panel.hide()
         self.settings_button.toggled.connect(self.settings_panel.setVisible)
-        self.sections.addWidget(route_box)
-        self.sections.addStretch()
+        home.addWidget(self.settings_panel)
+        home.addStretch()
+        self.sections.addWidget(self.home, 1)
+
+        self.session = QWidget()
+        session_layout = QVBoxLayout(self.session)
+        session_layout.setContentsMargins(0, 0, 0, 0)
+        session_header = QHBoxLayout()
+        self.session_title = QLabel()
+        session_header.addWidget(self.session_title, 1)
+        self.host = EmbeddedRemoteDesktop(self.session)
+        self.disconnect_button = _button("断开连接", self.host.close_session)
+        session_header.addWidget(self.disconnect_button)
+        session_layout.addLayout(session_header)
+        session_layout.addWidget(self.host, 1)
+        self.session.hide()
+        self.sections.addWidget(self.session, 1)
+        self.host.session_changed.connect(self._session_changed)
+        self.host.status_changed.connect(self.status.setText)
         self.peer_id.textChanged.connect(self._update_buttons)
         try:
-            self._apply_settings(self.client.load_settings())
-        except (OSError, RuntimeError, ValueError) as error:
-            self._apply_settings(None)
+            self._settings = self.client.load_settings()
+            if self._settings:
+                self._fill_settings(self._settings)
+            else:
+                self.status.setText("首次使用，请打开「连接设置」导入配置。")
+        except (ValueError, OSError, RuntimeError) as error:
             self.status.setText(str(error))
+        self._local_digits = ""
         self._update_buttons()
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._client_available is None:
-            self._run(lambda _: self.client.find_client(), self._show_client_availability)
+        if self._settings and not self._started:
+            self._prepare()
 
-    def _show_client_availability(self, path):
-        self._client_available = bool(path)
-        self.client_status.setText("" if path else "本机缺少可用客户端，点击「准备客户端」后再连接。")
-        self.client_status.setVisible(not path)
+    def _update_buttons(self):
+        idle = not self._closing and self._worker is None
+        self.copy_button.setEnabled(bool(self._local_digits))
+        self.connect_button.setEnabled(idle and self._ready and bool(self.peer_id.text().strip()))
+        for button in (self.settings_button, self.save_button, self.import_button, self.retry_button, self.migrate_button):
+            button.setEnabled(idle)
 
-    def _populate_settings(self, settings):
+    def _prepare(self, *, allow_reconfigure=False):
+        from remote_desktop import ReceiverConfigurationRequired
+
+        if not self._settings or self._closing or self._worker is not None:
+            return
+        self._started = True
+        self._ready = False
+        self._local_digits = ""
+        self._id_reads = 0
+        self._id_timer.stop()
+        self.retry_button.hide()
+        self.migrate_button.hide()
+        self.local_id.setText("读取中…")
+
+        def prepare(worker):
+            self.client.ensure_client(progress=worker.progress.emit, cancelled=worker.isInterruptionRequested)
+            if worker.isInterruptionRequested():
+                return None
+            try:
+                self.client.prepare_receiver(allow_reconfigure=allow_reconfigure)
+            except ReceiverConfigurationRequired as error:
+                return error
+            return self.client.get_local_id()
+
+        def prepared(result):
+            if isinstance(result, ReceiverConfigurationRequired):
+                self._ready = True
+                self.local_id.setText("待读取")
+                self.migrate_button.show()
+                self.status.setText(str(result))
+            else:
+                self._ready = True
+                self._show_id(result)
+
+        self._run(prepare, prepared, "正在准备 OminiDesk…")
+
+    def _confirm_configuration(self):
+        if QMessageBox.question(self, "应用连接设置", "使用当前连接地址和公钥，并要求每次协助由本机点击批准？",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self._prepare(allow_reconfigure=True)
+
+    def _show_id(self, value):
+        if value:
+            self._local_digits = str(value)
+            display = self._local_digits
+            if display.isdecimal():
+                display = " ".join(display[i:i + 3] for i in range(0, len(display), 3))
+            self.local_id.setText(display)
+            self.status.clear()
+        elif self._id_reads < 4:
+            self._id_timer.start(1500)
+        else:
+            self.local_id.setText("等待读取")
+            self.status.setText("尚未获取本机 ID，请检查网络后重试。")
+            self.retry_button.show()
+
+    def _read_id(self):
+        if self._worker is not None:
+            self._id_timer.start(500)
+            return
+        self._id_reads += 1
+        self._run(lambda _: self.client.get_local_id(), self._show_id, "正在获取本机 ID…")
+
+    def _copy_id(self):
+        QApplication.clipboard().setText(self._local_digits)
+        self.status.setText("已复制本机 ID。")
+
+    def _operation_failed(self, message):
+        super()._operation_failed(message)
+        if not self._closing and self._settings and not self._local_digits:
+            self.local_id.setText("待读取")
+            self.retry_button.show()
+
+    def _fill_settings(self, settings):
         self.id_server.setText(settings.id_server)
         self.relay_server.setText(settings.relay_server)
         self.public_key.setText(settings.public_key)
 
-    def _apply_settings(self, settings):
-        self._settings = settings
-        if settings is None:
-            self.route_status.setText("尚未配置国内中继，请先保存服务器配置。")
-        else:
-            self._populate_settings(settings)
-            self.route_status.setText(f"已配置中继 · {settings.relay_server or settings.id_server}")
-
-    def _update_buttons(self):
-        idle = not self._closing and self._worker is None
-        ready = idle and bool(self._client_available) and self._settings is not None
-        self.copy_button.setEnabled(bool(self.local_id.text()))
-        self.connect_button.setEnabled(ready and bool(self.peer_id.text().strip()))
-        self.copy_settings_button.setEnabled(idle and self._settings is not None)
-        self.read_id_button.setEnabled(ready)
-        self.receive_button.setEnabled(ready)
-        self.open_button.setEnabled(idle and bool(self._client_available))
-        for button in (self.read_id_button, self.receive_button, self.open_button):
-            button.setVisible(bool(self._client_available))
-        self.install_button.setVisible(not self._client_available)
-        for button in (self.install_button, self.import_button, self.save_button):
-            button.setEnabled(idle)
-        for field in (self.id_server, self.relay_server, self.public_key):
-            field.setEnabled(idle)
-
-    def _copy_id(self):
-        QApplication.clipboard().setText(self.local_id.text())
-        self.status.setText("已复制本机 RustDesk ID。")
-
-    def prepare_client(self):
-        def installed(path):
-            self._show_client_availability(path)
-            self.status.setText("RustDesk 客户端已就绪。")
-
-        self._run(lambda worker: self.client.ensure_client(progress=worker.progress.emit,
-                                                           cancelled=worker.isInterruptionRequested),
-                  installed, "正在准备 RustDesk…")
-
-    def copy_native_settings(self):
-        def copied(text):
-            QApplication.clipboard().setText(text)
-            self.status.setText("已复制服务器配置，请在 RustDesk 的「设置 → 网络」导入。")
-
-        self._run(lambda _: self.client.native_settings_text(), copied)
-
-    def read_id(self):
-        def shown(identifier):
-            self.local_id.setText(identifier or "")
-            self.status.setText("已读取本机 ID。" if identifier else "请在 RustDesk 原生窗口查看本机 ID。")
-
-        self._run(lambda _: self.client.get_local_id(), shown, "正在读取本机 ID…")
-
-    def open_client(self):
-        self._run(lambda _: self.client.open_client(), lambda _: self.status.setText("已打开 RustDesk 原生窗口。"),
-                  "正在打开 RustDesk…")
-
-    def prepare_receiver(self):
-        if QMessageBox.question(
-            self, "准备接收协助",
-            "为新的便携 RustDesk 配置国内中继和单击批准，并打开原生窗口？已有设置会保留。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
-            self._run(lambda _: self.client.prepare_receiver(),
-                      lambda _: self.status.setText("已打开 RustDesk，请将本机 ID 发给对方并在原生窗口确认。"),
-                      "正在准备接收协助…")
-
-    def connect_peer(self):
-        peer = self.peer_id.text().strip()
-        self._run(lambda _: self.client.connect(peer),
-                  lambda _: self.status.setText("已交给 RustDesk，在原生窗口确认本次连接。"), "正在交给 RustDesk…")
-
     def import_settings(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "导入 RustDesk 配置", "", "JSON 文件 (*.json)")
-        if not filename:
-            return
-
-        def imported(settings):
-            self._populate_settings(settings)
-            self.status.setText("配置已填入表单。确认后点击「保存中继设置」。")
-
-        self._run(lambda _: RemoteDesktopSettings.from_file(Path(filename)), imported, "正在读取配置…")
+        filename, _ = QFileDialog.getOpenFileName(self, "导入 OminiDesk 配置", "", "JSON 文件 (*.json)")
+        if filename:
+            try:
+                self._fill_settings(RemoteDesktopSettings.from_file(Path(filename)))
+                self.status.setText("请确认后保存。")
+            except (ValueError, OSError) as error:
+                self.status.setText(str(error))
 
     def save_settings(self):
-        values = self.id_server.text().strip(), self.relay_server.text().strip(), self.public_key.text().strip()
+        try:
+            self._settings = self.client.save_settings(self.id_server.text(), self.relay_server.text(),
+                                                       self.public_key.text())
+        except (ValueError, OSError) as error:
+            self.status.setText(str(error))
+            return
+        self.settings_button.setChecked(False)
+        self._prepare()
 
-        def saved(settings):
-            self._apply_settings(settings)
-            self.status.setText("中继设置已保存。接收端也需在 RustDesk 中使用同一套设置。")
+    def connect_peer(self):
+        if not self.connect_button.isEnabled() or self.host.is_active():
+            return
+        peer = "".join(self.peer_id.text().split())
+        if peer == self._local_digits:
+            self.status.setText("请输入对方设备的 ID。")
+            return
+        self.session_title.setText(f"OminiDesk · {peer}")
+        self._session_changed(True)
+        try:
+            self.host.start(self.client, peer)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._session_changed(False)
+            self.status.setText(str(error))
 
-        self._run(lambda _: self.client.save_settings(*values), saved, "正在保存中继设置…")
+    def _session_changed(self, active):
+        self.home.setVisible(not active)
+        self.session.setVisible(active)
+        if not active:
+            self.peer_id.setFocus()
+
+    def stop(self):
+        if self._closing:
+            return
+        self._id_timer.stop()
+        self.host.close_session()
+        preparing = self._worker.done if self._worker is not None else None
+        super().stop()
+        if self._started:
+            def shutdown(_):
+                if preparing is not None:
+                    preparing.wait()
+                self.client.stop_receiver()
+
+            self._shutdown_worker = _DeviceWorker(shutdown, None, self)
+            self._shutdown_worker.start()
+
+
+# Retain the module's earlier public page name for existing callers.
+RustDeskPage = OminiDeskPage

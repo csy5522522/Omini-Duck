@@ -28,10 +28,21 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 文件夹和远程控制
 
-- 在两台电脑的「文件夹」页启用 Syncthing，交换设备 ID。为同一份资料选择相同的共享标识，两端的本机路径可以不同。两台电脑同时在线时会双向同步，离线期间的修改会在重连后传输。删除也会同步。文件副本保存在配对电脑上，中继只转发加密流量。
-- 「远程控制」使用开源 RustDesk。首次使用时配置自己的 ID 服务器、中继地址与公钥，两台电脑使用同一组服务器信息。连接时输入对方设备 ID，在对方电脑上确认远程协助。国内服务器运行 RustDesk 的 `hbbs` 和 `hbbr`，通过 `ALWAYS_USE_RELAY=Y` 和显式中继连接传输画面。
+### 文件夹同步
 
-参考 [Syncthing 中继说明](https://docs.syncthing.net/users/relaying.html) 和 [RustDesk 开源服务端配置](https://github.com/rustdesk/rustdesk-server/blob/master/docs/environment-variables.md)。
+1. 打开「文件夹」，点击「添加文件夹」。首次使用时按提示交换设备 ID 并确认配对。工具箱会自动生成共享标识。
+2. 对方接受共享邀请后，为同一份文件选择自己的本机文件夹。已配对时直接选择要共享的目录，有多台设备时再选接收方。
+3. 两台电脑在线且允许同步时，任一方的修改和删除都会传到对方。待传输的修改可在重连后继续同步。同步引擎使用 [Syncthing](https://github.com/syncthing/syncthing)，文件副本保存在配对电脑上。[Syncthing 中继说明](https://docs.syncthing.net/users/relaying.html)
+
+在「设置 → 文件夹同步」可选择自动同步、按分钟间隔同步或每天定时同步。自动模式会检测变更并定期补扫。双方使用定时模式时，请让同步窗口重叠。已有共享时可点击「立即同步」，引擎按需启动，并保留下次启动偏好。关闭窗口时可以在托盘继续运行，彻底退出后暂停，下次打开工具箱会恢复已启用的同步。
+
+### OminiDesk 远程控制
+
+1. 两台电脑使用同一组 ID 服务器、中继服务器和公钥。打开「远程控制 → 连接设置」，导入配置后点击「保存」。若工具箱提示已有 RustDesk 配置，确认「应用连接设置」后可继续。
+2. 接收方打开「远程控制」，等页面显示本机 ID 后复制给对方。发起方输入该 ID 并点击「连接」，接收方在原生批准提示中同意本次协助。
+3. 远程画面嵌入工具箱的 OminiDesk 页面。协助结束后点击「断开连接」。
+
+OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用 AGPL-3.0 许可证。[RustDesk 源码](https://github.com/rustdesk/rustdesk) · [许可证](https://github.com/rustdesk/rustdesk/blob/master/LICENCE) · [开源服务端配置](https://github.com/rustdesk/rustdesk-server/blob/master/docs/environment-variables.md)
 
 ## Codex 桌面版
 

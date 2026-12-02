@@ -1,4 +1,4 @@
-"""Windows RustDesk handoff for attended sessions on an Omini-configured server."""
+"""Windows integration with the official RustDesk client for attended sessions."""
 from __future__ import annotations
 
 import base64
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import tomllib
 from urllib.parse import urlencode
 
@@ -27,23 +28,38 @@ _CLIENT_NAME = f"rustdesk-{_CLIENT_VERSION}-x86_64.exe"
 _CLIENT_URL = f"https://github.com/rustdesk/rustdesk/releases/download/{_CLIENT_VERSION}/{_CLIENT_NAME}"
 _CLIENT_SIZE = 26_233_712
 _CLIENT_SHA256 = "523ba0efbf62a21739961b62c7daaffb44d3da86139c546b364fd4e1333ed249"
+_RUNTIME_SHA256 = "34170d41670e8c3f8824d8c3cd7de5388cc547205fe696021bde528933b3c21d"
 _MIN_VERSION = (1, 5, 3)
 _PEER_ID = re.compile(r"(?:[0-9]{6,16}|[A-Za-z][A-Za-z0-9_-]{5,15})")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 _ID_PORT = 21116
 _RELAY_PORT = 21117
+_NATIVE_CONFIG_LIMIT = 262_144
+
+
+class ReceiverConfigurationRequired(ValueError):
+    """The existing receiver needs the user's consent to change settings."""
+
+
+@dataclass(frozen=True)
+class RemoteDesktopRequest:
+    client: Path
+    images: tuple[Path, ...]
+    peer_id: str
+    server: str
+    uri: str
 
 
 def _endpoint(value: str, default_port: int) -> str:
     if not isinstance(value, str):
-        raise ValueError("请输入 RustDesk 服务器的域名或 IPv4 地址。")
+        raise ValueError("请输入远程服务器的域名或 IPv4 地址。")
     host, separator, port = value.strip().partition(":")
     if not 0 < len(host) <= 253 or not _HOST.fullmatch(host) or host.casefold() == "public":
-        raise ValueError("请输入自己的 RustDesk 服务器域名或 IPv4 地址。")
+        raise ValueError("请输入自己的远程服务器域名或 IPv4 地址。")
     if not separator:
         return f"{host.lower()}:{default_port}"
     if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) <= 65535:
-        raise ValueError("RustDesk 服务器端口应为 1 至 65535。")
+        raise ValueError("远程服务器端口应为 1 至 65535。")
     return f"{host.lower()}:{int(port)}"
 
 
@@ -57,7 +73,7 @@ class RemoteDesktopSettings:
         id_server = _endpoint(self.id_server, _ID_PORT)
         relay_server = _endpoint(self.relay_server or id_server.partition(":")[0], _RELAY_PORT)
         if not isinstance(self.public_key, str):
-            raise ValueError("请填写自建 RustDesk 服务器的公钥。")
+            raise ValueError("请填写自建远程服务器的公钥。")
         try:
             key = base64.b64decode(self.public_key.strip(), validate=True)
         except ValueError:
@@ -124,11 +140,11 @@ def _client_version(path: Path) -> tuple[int, ...]:
 
 
 @lru_cache(maxsize=8)
-def _verified_client(path: Path, modified: int, changed: int) -> bool:
+def _verified_engine_file(path: Path, modified: int, changed: int, digest: str) -> bool:
     del modified, changed
     try:
         with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest() == _CLIENT_SHA256
+            return hashlib.file_digest(stream, "sha256").hexdigest() == digest
     except OSError:
         return False
 
@@ -138,7 +154,22 @@ def _has_verified_client(path: Path) -> bool:
         info = path.stat()
     except OSError:
         return False
-    return info.st_size == _CLIENT_SIZE and _verified_client(path, info.st_mtime_ns, info.st_ctime_ns)
+    return info.st_size == _CLIENT_SIZE and _verified_engine_file(path, info.st_mtime_ns, info.st_ctime_ns, _CLIENT_SHA256)
+
+
+def _portable_runtime() -> Path | None:
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "rustdesk" / "rustdesk.exe"
+    return None
+
+
+def _portable_runtime_is_verified(path: Path) -> bool:
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return _verified_engine_file(path, info.st_mtime_ns, info.st_ctime_ns, _RUNTIME_SHA256)
 
 
 def _running_client_paths():
@@ -147,7 +178,7 @@ def _running_client_paths():
 
 def _check_running_client():
     if any(path is None or _client_version(Path(path)) < _MIN_VERSION for path in _running_client_paths()):
-        raise ValueError("当前 RustDesk 窗口版本无法确认支持一次性批准，请先结束现有会话并退出旧客户端。")
+        raise ValueError("当前远程引擎版本无法确认支持一次性批准，请先结束现有会话并退出旧版本。")
 
 
 def _native_profile() -> Path:
@@ -157,8 +188,8 @@ def _native_profile() -> Path:
 def _read_native_options(profile: Path) -> dict:
     try:
         with (profile / "config" / "RustDesk2.toml").open("rb") as stream:
-            data = stream.read(262_145)
-        options = tomllib.loads(data.decode("utf-8-sig")).get("options", {}) if len(data) <= 262_144 else {}
+            data = stream.read(_NATIVE_CONFIG_LIMIT + 1)
+        options = tomllib.loads(data.decode("utf-8-sig")).get("options", {}) if len(data) <= _NATIVE_CONFIG_LIMIT else {}
     except (OSError, ValueError):
         options = {}
     return options if isinstance(options, dict) else {}
@@ -178,6 +209,45 @@ def _native_matches(profile: Path, settings: RemoteDesktopSettings) -> bool:
         return False
 
 
+def _receiver_options(settings: RemoteDesktopSettings) -> dict[str, str]:
+    return {
+        "custom-rendezvous-server": settings.id_server,
+        "relay-server": settings.relay_server,
+        "key": settings.public_key,
+        "approve-mode": "click",
+    }
+
+
+def _merge_receiver_options(data: bytes, options: dict[str, str]) -> bytes:
+    try:
+        if len(data) > _NATIVE_CONFIG_LIMIT:
+            raise ValueError
+        text = data.decode("utf-8-sig")
+        expected = tomllib.loads(text)
+        receiver = expected.setdefault("options", {})
+        if not isinstance(receiver, dict):
+            raise ValueError
+        receiver.update(options)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        values = "".join(f"{key} = {json.dumps(value)}{newline}" for key, value in options.items())
+        section = re.search(r"(?m)^[ \t]*\[options\][ \t]*(?:#[^\r\n]*)?\r?\n", text)
+        if section:
+            body_start = section.end()
+            next_section = re.search(r"(?m)^[ \t]*\[", text[body_start:])
+            body_end = body_start + next_section.start() if next_section else len(text)
+            body = text[body_start:body_end]
+            keys = "|".join(re.escape(key) for key in options)
+            body = re.sub(rf"""(?m)^[ \t]*["']?(?:{keys})["']?[ \t]*=[^\r\n]*(?:\r?\n|$)""", "", body)
+            text = text[:body_start] + values + body + text[body_end:]
+        else:
+            text += (newline if text else "") + f"[options]{newline}" + values
+        if tomllib.loads(text) != expected:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("本机远程引擎配置无法保留现有设置并更新。") from None
+    return text.encode("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8")
+
+
 def _download_client(path: Path, progress, cancelled):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -190,21 +260,21 @@ def _download_client(path: Path, progress, cancelled):
                 total = 0
                 for chunk in response.iter_content(256 * 1024):
                     if cancelled and cancelled():
-                        raise ValueError("RustDesk 下载已取消。")
+                        raise ValueError("远程引擎下载已取消。")
                     total += len(chunk)
                     if total > _CLIENT_SIZE:
-                        raise ValueError("RustDesk 下载文件大小与官方发布记录不符。")
+                        raise ValueError("远程引擎文件大小与官方发布记录不符。")
                     output.write(chunk)
                     digest.update(chunk)
                     if progress:
-                        progress(f"正在下载官方 RustDesk（{total * 100 // _CLIENT_SIZE}%）")
+                        progress(f"正在下载远程引擎（{total * 100 // _CLIENT_SIZE}%）")
         if cancelled and cancelled():
-            raise ValueError("RustDesk 下载已取消。")
+            raise ValueError("远程引擎下载已取消。")
         if total != _CLIENT_SIZE or digest.hexdigest() != _CLIENT_SHA256:
-            raise ValueError("RustDesk 下载文件校验失败，请重试。")
+            raise ValueError("远程引擎下载文件校验失败，请重试。")
         temporary.replace(path)
     except requests.RequestException:
-        raise ValueError("下载官方 RustDesk 失败，请检查到 GitHub 的网络连接。") from None
+        raise ValueError("下载远程引擎失败，请检查到 GitHub 的网络连接。") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -214,6 +284,8 @@ class RemoteDesktop:
     def __init__(self, data_dir: Path):
         self._settings_file = Path(data_dir) / "remote-desktop.json"
         self._cached_client = Path(data_dir) / "remote-desktop" / _CLIENT_NAME
+        self._receiver_lock = Lock()
+        self._receiver_process: subprocess.Popen | None = None
 
     def load_settings(self) -> RemoteDesktopSettings | None:
         try:
@@ -229,7 +301,7 @@ class RemoteDesktop:
     def _require_settings(self) -> RemoteDesktopSettings:
         settings = self.load_settings()
         if settings is None:
-            raise ValueError("请先保存自己的 RustDesk 服务器地址和公钥。")
+            raise ValueError("请先保存远程服务器地址和公钥。")
         return settings
 
     def native_settings_text(self) -> str:
@@ -240,27 +312,27 @@ class RemoteDesktop:
     def find_client(self) -> Path | None:
         if sys.platform != "win32":
             return None
+        if _has_verified_client(self._cached_client):
+            return self._cached_client.resolve()
         for candidate in _client_candidates():
             if candidate.is_file() and _client_version(candidate) >= _MIN_VERSION:
                 return candidate.resolve()
-        if _has_verified_client(self._cached_client):
-            return self._cached_client.resolve()
         return None
 
     def ensure_client(self, progress=None, cancelled=None) -> Path:
         if sys.platform != "win32":
-            raise ValueError("此工具箱的 RustDesk 接入适用于 Windows。")
+            raise ValueError("OminiDesk 远程协助适用于 Windows。")
         if path := self.find_client():
             return path
         if cancelled and cancelled():
-            raise ValueError("RustDesk 下载已取消。")
+            raise ValueError("远程引擎下载已取消。")
         _download_client(self._cached_client, progress, cancelled)
         return self._cached_client.resolve()
 
     def _require_client(self) -> Path:
         client = self.find_client()
         if client is None:
-            raise ValueError(f"请先准备支持一次性批准的 RustDesk {_CLIENT_VERSION} 或更新版本。")
+            raise ValueError("请先在 OminiDesk 中准备支持一次性批准的远程引擎。")
         _check_running_client()
         return client
 
@@ -270,45 +342,84 @@ class RemoteDesktop:
     def open_client(self) -> int:
         return self._start(self._require_client())
 
-    def prepare_receiver(self) -> int:
-        """One-click initialization for a new portable client after the user confirms."""
+    def prepare_receiver(self, *, allow_reconfigure: bool = False) -> int:
+        """Initialize the background receiver with explicit, click-only approval."""
+        with self._receiver_lock:
+            return self._prepare_receiver(allow_reconfigure)
+
+    def _prepare_receiver(self, allow_reconfigure: bool) -> int:
         settings = self._require_settings()
         client = self._require_client()
         profile = _native_profile()
-        if _native_matches(profile, settings):
-            return self._start(client)
-        if client != self._cached_client.resolve() or any(path.is_file() for path in _client_candidates()):
-            raise ValueError("请在 RustDesk 原生窗口备份旧设置，再导入此处复制的服务器配置。")
+        if _native_matches(profile, settings) and _read_native_options(profile).get("approve-mode") == "click":
+            return self._start_receiver(client)
+        existing = profile.exists()
+        if existing and not allow_reconfigure:
+            raise ReceiverConfigurationRequired("远程引擎已有本机设置，请确认更新服务器和仅点击批准方式。")
         if _running_client_paths():
-            raise ValueError("RustDesk 正在运行，请在原生窗口导入服务器配置。")
-        try:
-            profile.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
-            raise ValueError("RustDesk 已有本机设置，请先在原生窗口导出旧设置，再导入服务器配置。") from None
-        options = {
-            "custom-rendezvous-server": settings.id_server,
-            "relay-server": settings.relay_server,
-            "key": settings.public_key,
-            "approve-mode": "click",
-        }
-        payload = "[options]\n" + "".join(f"{name} = {json.dumps(value)}\n" for name, value in options.items())
+            raise ValueError("远程引擎正在运行，请先结束现有会话并退出引擎，再更新本机接收设置。")
+        if not existing:
+            try:
+                profile.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                raise ReceiverConfigurationRequired("远程引擎已有本机设置，请确认更新本机接收配置。") from None
         target = profile / "config" / "RustDesk2.toml"
-        target.parent.mkdir(exist_ok=True)
-        with target.open("x", encoding="utf-8") as stream:
-            stream.write(payload)
-        return self._start(client)
+        try:
+            with target.open("rb") as stream:
+                data = stream.read(_NATIVE_CONFIG_LIMIT + 1)
+        except FileNotFoundError:
+            data = b""
+        atomic_bytes(target, _merge_receiver_options(data, _receiver_options(settings)))
+        return self._start_receiver(client)
+
+    def _start_receiver(self, client: Path) -> int:
+        if self._receiver_process is not None and self._receiver_process.poll() is None:
+            return self._receiver_process.pid
+        # RustDesk uses one per-user engine. The user retains ownership of a
+        # separately started instance, and we avoid starting a second server.
+        if _running_client_paths():
+            return 0
+        executable = client
+        if client == self._cached_client.resolve():
+            runtime = _portable_runtime()
+            if runtime is None:
+                raise ValueError("未找到远程引擎的本机运行目录。")
+            if not _portable_runtime_is_verified(runtime):
+                # Let the official wrapper unpack the signed runtime once.
+                try:
+                    self._read_client_id(client)
+                except subprocess.TimeoutExpired:
+                    pass
+            if not _portable_runtime_is_verified(runtime):
+                raise ValueError("远程引擎运行文件校验未通过，请重新准备引擎。")
+            executable = runtime
+        self._receiver_process = subprocess.Popen(
+            [str(executable), "--server"], cwd=str(executable.parent), close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return self._receiver_process.pid
+
+    def stop_receiver(self) -> None:
+        """Stop only the background receiver this instance started."""
+        with self._receiver_lock:
+            process, self._receiver_process = self._receiver_process, None
+            if process is not None and process.poll() is None:
+                process.terminate()
+
+    @staticmethod
+    def _require_click_approval(profile: Path) -> None:
+        if _read_native_options(profile).get("approve-mode") != "click":
+            raise ValueError("请在 OminiDesk 中开启需要点击批准的本机接收。")
 
     def get_local_id(self) -> str:
         settings = self._require_settings()
         client = self._require_client()
         profile = _native_profile()
         if not _native_matches(profile, settings):
-            raise ValueError("请先在 RustDesk 原生网络设置中导入同一服务器配置，再读取本机 ID。")
-        if _read_native_options(profile).get("approve-mode") == "password":
-            raise ValueError("请在 RustDesk 的安全设置中允许通过点击批准远程连接。")
+            raise ValueError("请先在 OminiDesk 中应用相同的网络设置，再读取本机 ID。")
+        self._require_click_approval(profile)
         try:
-            result = subprocess.run([str(client), "--get-id"], cwd=str(client.parent), capture_output=True,
-                                    timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = self._read_client_id(client)
         except subprocess.TimeoutExpired:
             return ""
         if result.returncode:
@@ -317,13 +428,35 @@ class RemoteDesktop:
         value = lines[-1].strip() if lines else ""
         return value if _PEER_ID.fullmatch(value) else ""
 
-    def connect(self, peer_id: str) -> int:
+    @staticmethod
+    def _read_client_id(client: Path):
+        return subprocess.run([str(client), "--get-id"], cwd=str(client.parent), capture_output=True,
+                              timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def session_request(self, peer_id: str) -> RemoteDesktopRequest:
         value = "".join(peer_id.split())
         if not _PEER_ID.fullmatch(value):
-            raise ValueError("请输入对方在 RustDesk 原生窗口里显示的设备 ID。")
+            raise ValueError("请输入对方在 OminiDesk 中显示的设备 ID。")
         settings = self._require_settings()
+        client = self._require_client()
+        images = [client]
+        if client == self._cached_client.resolve() and (runtime := _portable_runtime()):
+            # The signed portable executable extracts and starts this official
+            # runtime. The wrapper's process can exit before the window exists.
+            images.append(runtime)
+        # A validated RustDesk main process can receive the new URI by IPC.
+        # Its own session HWND may therefore belong to a different image.
+        for running in _running_client_paths():
+            if running and (image := Path(running)) not in images and _client_version(image) >= _MIN_VERSION:
+                images.append(image)
         # One URI keeps public key and native approval in the same query even when
         # RustDesk forwards this request to an already-running Windows GUI.
         query = urlencode({"key": settings.public_key, "request-approval": "true"})
         target = f"rustdesk://connect/{value}/r@{settings.id_server}?{query}"
-        return self._start(self._require_client(), target)
+        return RemoteDesktopRequest(client, tuple(images), value, settings.id_server, target)
+
+    def start_session(self, request: RemoteDesktopRequest) -> int:
+        return self._start(request.client, request.uri)
+
+    def connect(self, peer_id: str) -> int:
+        return self.start_session(self.session_request(peer_id))

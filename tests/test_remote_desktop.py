@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import remote_desktop as module
+from remote_desktop_window import _NativeWindow
 
 
 PUBLIC_KEY = base64.b64encode(b"\xff" * 32).decode("ascii")
@@ -70,6 +71,21 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(module._client_version(running), (1, 5, 3))
             module._check_running_client()
 
+    def test_embedded_session_only_matches_the_requested_peer_and_server(self):
+        with patch.object(self.desktop, "_require_client", return_value=self.client):
+            request = self.desktop.session_request("123456789")
+        for label in ("123456789", "123456789/r@assist.example.test:21116?key=public@peer-host"):
+            caption = f"{label} - Remote Desktop - RustDesk"
+            self.assertTrue(_NativeWindow(1, 25, 42, caption).matches(request))
+        for caption in (
+            "RustDesk", "RustDesk - Connection Manager", "123456789 - File Transfer - RustDesk",
+            "1234567890/r@assist.example.test:21116 - Remote Desktop - RustDesk",
+            "123456789/r@other.example.test:21116 - Remote Desktop - RustDesk",
+            "123456789/r@assist.example.test:211160 - Remote Desktop - RustDesk",
+        ):
+            with self.subTest(caption=caption):
+                self.assertFalse(_NativeWindow(1, 25, 42, caption).matches(request))
+
     def test_unknown_or_older_running_client_is_left_alone(self):
         with patch.object(self.desktop, "find_client", return_value=self.client), \
                 patch.object(module, "_windows_process_images", return_value=["RustDesk.exe"]), \
@@ -84,7 +100,7 @@ class RemoteDesktopTests(unittest.TestCase):
                 patch.object(module, "_client_candidates", return_value=[]), \
                 patch.object(module, "_running_client_paths", return_value=[]), \
                 patch.object(module, "_native_profile", return_value=self.native), \
-                patch.object(self.desktop, "_start", return_value=17) as launch:
+                patch.object(self.desktop, "_start_receiver", return_value=17) as launch:
             self.assertEqual(self.desktop.prepare_receiver(), 17)
             startup = self.native / "config" / "RustDesk2.toml"
             text = startup.read_bytes()
@@ -99,13 +115,61 @@ class RemoteDesktopTests(unittest.TestCase):
                 self.desktop.prepare_receiver()
             self.assertEqual(startup.read_bytes(), text)
             self.assertEqual(launch.call_count, 2)
+            self.assertTrue(all(call.args == (self.client,) for call in launch.call_args_list))
+
+    def test_reconfigure_preserves_unrelated_native_settings_and_requires_consent(self):
+        config = self.native / "config" / "RustDesk2.toml"
+        config.parent.mkdir(parents=True)
+        original = (b"rendezvous_server = 'old.example.test:21116'\r\n"
+                    b"[options]\r\ncustom-rendezvous-server = 'old.example.test'\r\n"
+                    b"approve-mode = 'password'\r\nallow-file-transfer = 'N'\r\n"
+                    b"[other]\r\nname = 'keep'\r\n")
+        config.write_bytes(original)
+        with patch.object(self.desktop, "_require_client", return_value=self.client), \
+                patch.object(module, "_native_profile", return_value=self.native), \
+                patch.object(module, "_running_client_paths", return_value=[]) as running, \
+                patch.object(self.desktop, "_start_receiver", return_value=17) as launch:
+            with self.assertRaises(module.ReceiverConfigurationRequired):
+                self.desktop.prepare_receiver()
+            running.return_value = [str(self.client)]
+            with self.assertRaisesRegex(ValueError, "正在运行"):
+                self.desktop.prepare_receiver(allow_reconfigure=True)
+            self.assertEqual(config.read_bytes(), original)
+            running.return_value = []
+            self.assertEqual(self.desktop.prepare_receiver(allow_reconfigure=True), 17)
+            updated = tomllib.loads(config.read_text(encoding="utf-8"))
+            self.assertEqual(updated["rendezvous_server"], "old.example.test:21116")
+            self.assertEqual(updated["other"]["name"], "keep")
+            self.assertEqual(updated["options"]["allow-file-transfer"], "N")
+            self.assertEqual(updated["options"]["approve-mode"], "click")
+            self.assertEqual(updated["options"]["custom-rendezvous-server"], self.settings.id_server)
+            launch.assert_called_once_with(self.client)
+
+    def test_receiver_launches_once_and_stops_only_its_own_background_process(self):
+        runtime = self.root / "rustdesk.exe"
+        process = Mock(pid=415, poll=Mock(return_value=None))
+        with patch.object(module, "_portable_runtime", return_value=runtime), \
+                patch.object(module, "_portable_runtime_is_verified", return_value=True), \
+                patch.object(module, "_running_client_paths", return_value=[]) as running, \
+                patch.object(subprocess, "Popen", return_value=process) as spawn:
+            self.assertEqual(self.desktop._start_receiver(self.client), 415)
+            self.assertEqual(self.desktop._start_receiver(self.client), 415)
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0], [str(runtime), "--server"])
+            self.desktop.stop_receiver()
+            process.terminate.assert_called_once()
+            running.return_value = [str(runtime)]
+            self.assertEqual(self.desktop._start_receiver(self.client), 0)
+            self.desktop.stop_receiver()
+            process.terminate.assert_called_once()
+            spawn.assert_called_once()
 
     def test_local_id_requires_the_expected_native_server_and_click_approval(self):
         with patch.object(self.desktop, "_require_client", return_value=self.client), \
                 patch.object(module, "_client_candidates", return_value=[]), \
                 patch.object(module, "_running_client_paths", return_value=[]), \
                 patch.object(module, "_native_profile", return_value=self.native), \
-                patch.object(self.desktop, "_start"), \
+                patch.object(self.desktop, "_start_receiver"), \
                 patch.object(subprocess, "run", return_value=Mock(stdout=b"123456789\r\n", returncode=0)) as run:
             with self.assertRaisesRegex(ValueError, "网络设置"):
                 self.desktop.get_local_id()

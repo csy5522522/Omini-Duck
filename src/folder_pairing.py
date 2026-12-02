@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,9 +12,9 @@ import secrets
 import socket
 import subprocess
 import tempfile
-from threading import RLock
+from threading import Event, RLock, Thread
 from time import monotonic, sleep
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 import zipfile
 
@@ -40,6 +42,9 @@ _DEVICE_ID = re.compile(r"[A-Z2-7]{56}")
 _REST_ROOT = "/rest/"
 _LOCAL_NEEDS = ("needBytes", "needTotalItems", "needDeletes")
 _REMOTE_NEEDS = ("needBytes", "needItems", "needDeletes")
+_SYNC_DEFAULTS = {"mode": "automatic", "scan_interval_seconds": 3600, "interval_minutes": 30, "daily_time": "02:00"}
+_SYNC_WINDOW_SECONDS = 300
+_DAILY_CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 def _install_syncthing(directory: Path, progress, cancelled) -> Path:
@@ -148,6 +153,20 @@ def _has_pending_work(report: dict, keys: tuple[str, ...]) -> bool | None:
     return any(counts)
 
 
+def _validate_preferences(values: dict) -> dict:
+    if values["mode"] not in ("automatic", "interval", "daily"):
+        raise ValueError("请选择自动、按间隔或每日定时同步。")
+    for key, limit, title in (("scan_interval_seconds", 86400, "检测间隔秒数"),
+                              ("interval_minutes", 1440, "定时间隔分钟数")):
+        value = values[key]
+        if type(value) is not int or not 1 <= value <= limit:
+            raise ValueError(f"{title}应在 1–{limit} 之间。")
+    clock = values["daily_time"]
+    if not isinstance(clock, str) or not _DAILY_CLOCK.fullmatch(clock):
+        raise ValueError("每日时间应为 HH:mm（24 小时制）。")
+    return values
+
+
 class FolderPairingService:
     """One managed Syncthing process. Call blocking operations from a worker."""
 
@@ -167,9 +186,19 @@ class FolderPairingService:
         self._process = None
         self._session = None
         self._device_id = ""
+        self._sync_settings = None
+        self._windows: dict[str, float] = {}
+        self._next_interval = 0.0
+        self._scheduler_stop = Event()
+        self._scheduler_thread = None
+        self._scheduler_error = ""
 
     def _running(self) -> bool:
-        return self._process is not None and self._process.poll() is None and self._session is not None
+        process = self._process
+        return process is not None and process.poll() is None and self._session is not None
+
+    def runtime_health(self) -> tuple[bool, str]:
+        return self._running(), self._scheduler_error
 
     def auto_start_requested(self) -> bool:
         try:
@@ -182,11 +211,102 @@ class FolderPairingService:
         if self.auto_start_requested() != enabled:
             atomic_bytes(self.root / "auto-start", b"1\n" if enabled else b"0\n")
 
+    def _read_sync_settings(self) -> dict:
+        try:
+            saved = json.loads((self.root / "sync-preferences.json").read_bytes())
+        except FileNotFoundError:
+            saved = {}
+        except (UnicodeError, ValueError):
+            raise ValueError("同步设置文件已损坏，原文件已保留。") from None
+        if not isinstance(saved, dict):
+            raise ValueError("同步设置文件结构无效，原文件已保留。")
+        settings = _validate_preferences({**_SYNC_DEFAULTS, **saved})
+        paused = settings.setdefault("manually_paused", None)
+        if paused is not None and (not isinstance(paused, list)
+                                   or any(not isinstance(item, str) for item in paused)):
+            raise ValueError("同步暂停设置无效，原文件已保留。")
+        return settings
+
+    def _write_sync_settings(self, settings: dict) -> None:
+        atomic_bytes(self.root / "sync-preferences.json", json.dumps(settings, ensure_ascii=False).encode("utf-8"))
+
+    def sync_preferences(self) -> dict:
+        with self._guard:
+            settings = self._sync_settings if self._running() else self._read_sync_settings()
+            return {name: settings[name] for name in _SYNC_DEFAULTS}
+
+    @staticmethod
+    def _folder_policy(settings: dict, identifier: str, *, window=False) -> dict:
+        automatic = settings["mode"] == "automatic"
+        return {
+            "paused": identifier in (settings["manually_paused"] or ()) or (not automatic and not window),
+            "fsWatcherEnabled": automatic,
+            "rescanIntervalS": settings["scan_interval_seconds"] if automatic else 0,
+        }
+
+    def _save_live_policy(self, before: dict, after: dict, settings: dict) -> None:
+        self._api("PUT", "config", payload=after)
+        try:
+            self._write_sync_settings(settings)
+        except OSError:
+            self._api("PUT", "config", payload=before)
+            raise
+        self._sync_settings = settings
+
+    def _acquire_engine_lock(self) -> QLockFile:
+        self.root.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(self.root / "engine.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            raise RuntimeError("另一个工具箱窗口正在使用这个同步配置。")
+        return lock
+
+    def configure_sync(self, mode, *, scan_interval_seconds=None, interval_minutes=None, daily_time=None) -> dict:
+        with self._guard:
+            running = self._running()
+            settings = self._sync_settings if running else self._read_sync_settings()
+            changes = {"mode": mode, "scan_interval_seconds": scan_interval_seconds,
+                       "interval_minutes": interval_minutes, "daily_time": daily_time}
+            changes = {key: value for key, value in changes.items() if value is not None}
+            updated = _validate_preferences({**settings, **changes})
+            if updated == settings:
+                return self.sync_preferences()
+            if running:
+                before = self._api("GET", "config")
+                after = copy.deepcopy(before)
+                for folder in after["folders"]:
+                    folder.update(self._folder_policy(updated, folder["id"]))
+                self._save_live_policy(before, after, updated)
+                self._windows.clear()
+                self._next_interval = monotonic() + updated["interval_minutes"] * 60
+                self._scheduler_error = ""
+            else:
+                self._release_process()
+                lock = self._acquire_engine_lock()
+                try:
+                    # A different instance could save settings between the first read and acquiring the lock.
+                    updated = _validate_preferences({**self._read_sync_settings(), **changes})
+                    self._write_sync_settings(updated)
+                finally:
+                    lock.unlock()
+            return self.sync_preferences()
+
     def _environment(self):
         # Keep ambient user Syncthing locations, GUI credentials and debug listeners outside this instance.
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("ST")}
         env.update(STNODEFAULTFOLDER="1", STMONITORED="1")
         return env
+
+    @staticmethod
+    def _parse_config_xml(original: bytes):
+        try:
+            configuration = ElementTree.fromstring(original)
+        except ElementTree.ParseError:
+            raise ValueError("同步配置文件已损坏，原文件已保留。") from None
+        if (configuration.tag != "configuration" or configuration.find("gui") is None
+                or configuration.find("options") is None):
+            raise ValueError("同步配置结构无效，原文件已保留。")
+        return configuration
 
     def _configure(self, executable: Path) -> str:
         self.home.mkdir(parents=True, exist_ok=True)
@@ -202,17 +322,24 @@ class FolderPairingService:
             if result.returncode:
                 raise RuntimeError("同步引擎未能生成本机设备身份。")
         original = path.read_bytes()
-        try:
-            configuration = ElementTree.fromstring(original)
-        except ElementTree.ParseError:
-            raise ValueError("同步配置文件已损坏，原文件已保留。") from None
+        configuration = self._parse_config_xml(original)
         gui = configuration.find("gui")
         options = configuration.find("options")
-        if configuration.tag != "configuration" or gui is None or options is None:
-            raise ValueError("同步配置结构无效，原文件已保留。")
         if created:
             for folder in configuration.findall("folder"):
                 configuration.remove(folder)
+        if self._sync_settings["manually_paused"] is None:
+            self._sync_settings["manually_paused"] = [
+                folder.attrib["id"] for folder in configuration.findall("folder")
+                if folder.findtext("paused") == "true" and "id" in folder.attrib
+            ]
+            self._write_sync_settings(self._sync_settings)
+        for folder in configuration.findall("folder"):
+            if identifier := folder.get("id"):
+                policy = self._folder_policy(self._sync_settings, identifier)
+                _element_value(folder, "paused", str(policy.pop("paused")).lower())
+                for name, value in policy.items():
+                    folder.set(name, str(value).lower())
         gui.set("enabled", "true")
         gui.set("tls", "false")
         address = f"127.0.0.1:{self.gui_port}"
@@ -243,18 +370,14 @@ class FolderPairingService:
                     self._remember_start(True)
                 return result
             self._release_process()
-            self.root.mkdir(parents=True, exist_ok=True)
-            lock = QLockFile(str(self.root / "engine.lock"))
-            lock.setStaleLockTime(0)
-            if not lock.tryLock(0):
-                raise RuntimeError("另一个工具箱窗口正在使用这个同步配置。")
-            self._lock = lock
+            self._lock = self._acquire_engine_lock()
             try:
                 _cancel_check(cancelled)
                 executable = self.executable or _install_syncthing(self.root / "engine", progress, cancelled)
                 if not executable.is_file():
                     raise ValueError("找不到同步引擎程序。")
                 _cancel_check(cancelled)
+                self._sync_settings = self._read_sync_settings()
                 self.gui_port = self._requested_gui_port or _local_port()
                 if self.local_only and self.listen_port is None:
                     self.listen_port = _local_port()
@@ -286,6 +409,7 @@ class FolderPairingService:
                     result = self.status()
                     if remember:
                         self._remember_start(True)
+                    self._start_scheduler()
                     return result
                 raise RuntimeError("同步引擎未启动或本机管理接口未响应，请检查占用端口后重试。")
             except subprocess.TimeoutExpired:
@@ -309,6 +433,8 @@ class FolderPairingService:
             raise RuntimeError("同步引擎本机接口连接或返回数据异常。") from None
 
     def _release_process(self):
+        self._scheduler_stop.set()
+        self._windows.clear()
         process = self._process
         try:
             if process is not None and process.poll() is None:
@@ -328,6 +454,7 @@ class FolderPairingService:
                 self._lock = None
 
     def stop(self, *, remember=False) -> None:
+        self._scheduler_stop.set()
         with self._guard:
             try:
                 if remember:
@@ -341,6 +468,114 @@ class FolderPairingService:
                     pass
                 finally:
                     self._release_process()
+        if self._scheduler_thread is not None:
+            self._scheduler_thread.join(timeout=2)
+
+    def _start_scheduler(self) -> None:
+        self._next_interval = monotonic() + self._sync_settings["interval_minutes"] * 60
+        self._scheduler_error = ""
+        self._scheduler_stop = Event()
+        self._scheduler_thread = Thread(target=self._run_scheduler, args=(self._scheduler_stop,),
+                                        name="OminiFolderSchedule", daemon=True)
+        self._scheduler_thread.start()
+
+    def _run_scheduler(self, stop: Event) -> None:
+        while not stop.wait(0.5):
+            with self._guard:
+                if stop.is_set() or not self._running():
+                    return
+                try:
+                    self._schedule_tick(monotonic(), datetime.now().astimezone())
+                except (OSError, RuntimeError, ValueError) as error:
+                    self._scheduler_error = str(error)
+                    if any(monotonic() >= deadline for deadline in self._windows.values()):
+                        # Do not leave a scheduled transfer running beyond a window we failed to close.
+                        self._release_process()
+                        return
+
+    def _schedule_tick(self, tick: float, local_now: datetime) -> None:
+        settings = self._sync_settings
+        if settings["mode"] == "automatic":
+            return
+        expired = [identifier for identifier, deadline in self._windows.items() if tick >= deadline]
+        if expired:
+            config = self._api("GET", "config")
+            for folder in config["folders"]:
+                if folder["id"] in expired:
+                    folder["paused"] = True
+            self._api("PUT", "config", payload=config)
+            for identifier in expired:
+                self._windows.pop(identifier, None)
+        if settings["mode"] == "interval":
+            if tick < self._next_interval:
+                return
+            self._next_interval = tick + settings["interval_minutes"] * 60
+        else:
+            day = local_now.date().isoformat()
+            if local_now.strftime("%H:%M") != settings["daily_time"] or settings.get("last_daily_run") == day:
+                return
+            settings = {**settings, "last_daily_run": day}
+            self._write_sync_settings(settings)
+            self._sync_settings = settings
+        self._open_sync_window(None, tick)
+        self._scheduler_error = ""
+
+    def _open_sync_window(self, folder_id: str | None, tick: float) -> None:
+        if self._scheduler_stop.is_set():
+            raise RuntimeError("同步服务正在停止。")
+        settings = self._sync_settings
+        config = self._api("GET", "config")
+        targets = [folder for folder in config["folders"] if folder_id is None or folder["id"] == folder_id]
+        if folder_id is not None and not targets:
+            raise ValueError("找不到要同步的文件夹。")
+        eligible = [folder for folder in targets if folder["id"] not in (settings["manually_paused"] or ())]
+        if folder_id is not None and not eligible:
+            raise ValueError("请先继续已手动暂停的文件夹。")
+        if not eligible:
+            return
+        if settings["mode"] == "automatic":
+            for folder in eligible:
+                self._api("POST", "db/scan", params={"folder": folder["id"]}, timeout=20)
+            return
+        length = _SYNC_WINDOW_SECONDS
+        if settings["mode"] == "interval":
+            length = min(length, settings["interval_minutes"] * 45)
+        already_open = [folder["id"] for folder in eligible if not folder.get("paused")]
+        for folder in eligible:
+            folder["paused"] = False
+        if self._scheduler_stop.is_set():
+            raise RuntimeError("同步服务正在停止。")
+        # Syncthing performs an initial scan when unpaused, even when periodic scans and the watcher are disabled.
+        try:
+            self._api("PUT", "config", payload=config)
+        except RuntimeError as error:
+            # A lost response may follow a successful unpause. Stop the process to close any untracked window.
+            self._scheduler_error = str(error)
+            self._release_process()
+            raise
+        for folder in eligible:
+            self._windows[folder["id"]] = tick + length
+        for identifier in already_open:
+            self._api("POST", "db/scan", params={"folder": identifier}, timeout=20)
+
+    def sync_now(self, folder_id=None) -> None:
+        with self._guard:
+            self._open_sync_window(_folder_id(folder_id) if folder_id is not None else None, monotonic())
+            self._scheduler_error = ""
+
+    def has_shared_folders(self) -> bool:
+        with self._guard:
+            if self._running():
+                return any(entry["deviceID"] != self._device_id
+                           for folder in self._api("GET", "config").get("folders", [])
+                           for entry in folder.get("devices", []))
+            try:
+                config = self._parse_config_xml((self.home / "config.xml").read_bytes())
+            except FileNotFoundError:
+                return False
+            # Syncthing always includes the local device in each stored folder, even if it is unshared.
+            return any(len({entry.get("id") for entry in folder.findall("device") if entry.get("id")}) > 1
+                       for folder in config.findall("folder"))
 
     def _pending(self) -> list[dict]:
         pending = []
@@ -388,8 +623,10 @@ class FolderPairingService:
     def status(self) -> dict:
         with self._guard:
             result = {"running": False, "device_id": self._device_id, "folders": [],
-                      "pending": [], "pending_devices": [], "devices": []}
+                      "pending": [], "pending_devices": [], "devices": [], "schedule_error": self._scheduler_error,
+                      "has_shared_folders": False}
             if not self._running():
+                result["has_shared_folders"] = self.has_shared_folders()
                 return result
             result["running"] = True
             config = self._api("GET", "config")
@@ -412,10 +649,13 @@ class FolderPairingService:
                 folder_id = folder["id"]
                 peer_ids = [entry["deviceID"] for entry in folder.get("devices", [])
                             if entry["deviceID"] != self._device_id]
-                paused = bool(folder.get("paused"))
+                if peer_ids:
+                    result["has_shared_folders"] = True
+                paused = folder_id in self._sync_settings["manually_paused"]
+                waiting = self._sync_settings["mode"] != "automatic" and folder_id not in self._windows
                 error = ""
                 info = {}
-                if not paused:
+                if not paused and not waiting:
                     try:
                         info = self._api("GET", "db/status", params={"folder": folder_id})
                     except RuntimeError:
@@ -425,7 +665,12 @@ class FolderPairingService:
                 pull_errors = int(info.get("pullErrors", 0))
                 if pull_errors:
                     error = f"{pull_errors} 个项目同步出错。"
-                state = "paused" if paused else self._folder_state(folder_id, info, peer_ids, connections)
+                if paused:
+                    state = "paused"
+                elif waiting:
+                    state = "scheduled-waiting"
+                else:
+                    state = self._folder_state(folder_id, info, peer_ids, connections)
                 result["folders"].append({
                     "id": folder_id, "label": folder.get("label", ""), "path": folder.get("path", ""),
                     "state": state, "paused": paused, "devices": peer_ids,
@@ -478,9 +723,24 @@ class FolderPairingService:
                 folder.update(id=folder_id, path=str(selected), label=label.strip() or selected.name,
                               type="sendreceive", devices=[{"deviceID": self._device_id}])
                 folders.append(folder)
+            folder.update(self._folder_policy(self._sync_settings, folder_id, window=folder_id in self._windows))
             if not any(device["deviceID"] == device_id for device in folder["devices"]):
                 folder["devices"].append({"deviceID": device_id})
             self._api("PUT", "config", payload=config)
+
+    def share_new_folder(self, device_id, path, *, label="", name="", address="dynamic") -> str:
+        with self._guard:
+            selected = Path(path).expanduser().resolve()
+            folders = self._api("GET", "config")["folders"]
+            identifier = next((folder["id"] for folder in folders
+                               if Path(folder["path"]).expanduser().resolve() == selected), None)
+            if identifier is None:
+                used = {folder["id"] for folder in folders}
+                identifier = "omini-" + secrets.token_hex(8)
+                while identifier in used:
+                    identifier = "omini-" + secrets.token_hex(8)
+            self.pair(device_id, path, identifier, label=label, name=name, address=address)
+            return identifier
 
     def accept_folder(self, device_id, folder_id, path, *, label="") -> None:
         with self._guard:
@@ -493,13 +753,34 @@ class FolderPairingService:
 
     def set_folder_paused(self, folder_id, paused) -> None:
         with self._guard:
-            self._api("PATCH", "config/folders/" + quote(_folder_id(folder_id), safe=""),
-                      payload={"paused": bool(paused)})
+            identifier = _folder_id(folder_id)
+            before = self._api("GET", "config")
+            after = copy.deepcopy(before)
+            target = next((folder for folder in after["folders"] if folder["id"] == identifier), None)
+            if target is None:
+                raise ValueError("找不到要暂停的文件夹。")
+            manual = set(self._sync_settings["manually_paused"])
+            if paused:
+                manual.add(identifier)
+            else:
+                manual.discard(identifier)
+            settings = {**self._sync_settings, "manually_paused": sorted(manual)}
+            target.update(self._folder_policy(settings, identifier, window=not paused and identifier in self._windows))
+            self._save_live_policy(before, after, settings)
+            if paused:
+                self._windows.pop(identifier, None)
 
     def scan(self, folder_id) -> None:
-        with self._guard:
-            self._api("POST", "db/scan", params={"folder": _folder_id(folder_id)}, timeout=20)
+        self.sync_now(folder_id)
 
     def remove_folder(self, folder_id) -> None:
         with self._guard:
-            self._api("DELETE", "config/folders/" + quote(_folder_id(folder_id), safe=""))
+            identifier = _folder_id(folder_id)
+            before = self._api("GET", "config")
+            remaining = [folder for folder in before["folders"] if folder["id"] != identifier]
+            if len(remaining) == len(before["folders"]):
+                raise ValueError("找不到要解除的文件夹。")
+            after = {**before, "folders": remaining}
+            manual = [folder for folder in self._sync_settings["manually_paused"] if folder != identifier]
+            self._save_live_policy(before, after, {**self._sync_settings, "manually_paused": manual})
+            self._windows.pop(identifier, None)

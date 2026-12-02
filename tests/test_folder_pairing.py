@@ -1,10 +1,12 @@
 """Folder pairing unit checks and an opt-in integration against two real engines."""
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import tempfile
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import requests
 
@@ -73,6 +75,65 @@ class FolderPairingTests(unittest.TestCase):
             with self.subTest(remote=remote), patch.object(service, "_api", side_effect=[confirmed, remote]):
                 self.assertEqual(service._folder_state("files", local, peers, online), expected)
 
+    def test_daily_schedule_uses_local_calendar_and_only_opens_once_per_date(self):
+        with tempfile.TemporaryDirectory(prefix="omini-pairing-daily-") as directory:
+            root = Path(directory)
+            service = FolderPairingService(root)
+            service.configure_sync("daily", daily_time="01:30", interval_minutes=9, scan_interval_seconds=12)
+            service._sync_settings = service._read_sync_settings()
+            east = timezone(timedelta(hours=8))
+            west = timezone(timedelta(hours=-4))
+            with patch.object(service, "_open_sync_window") as opened:
+                service._schedule_tick(100, datetime(2026, 12, 2, 1, 29, tzinfo=east))
+                service._schedule_tick(101, datetime(2026, 12, 2, 1, 30, tzinfo=east))
+                service._schedule_tick(102, datetime(2026, 12, 2, 1, 30, 40, tzinfo=west))
+                service._schedule_tick(103, datetime(2026, 12, 3, 1, 30, tzinfo=west))
+                self.assertEqual([call.args for call in opened.call_args_list], [(None, 101), (None, 103)])
+            reopened = FolderPairingService(root)
+            self.assertEqual(reopened.sync_preferences()["scan_interval_seconds"], 12)
+            reopened._sync_settings = reopened._read_sync_settings()
+            with patch.object(reopened, "_open_sync_window") as opened:
+                reopened._schedule_tick(104, datetime(2026, 12, 3, 1, 30, 54, tzinfo=west))
+            opened.assert_not_called()
+
+    def test_offline_shared_detection_and_legacy_manual_pause_migration(self):
+        with tempfile.TemporaryDirectory(prefix="omini-pairing-existing-") as directory:
+            service = FolderPairingService(Path(directory))
+            self.assertEqual(service.runtime_health(), (False, ""))
+            self.assertFalse(service.status()["has_shared_folders"])
+            service.home.mkdir()
+            path = service.home / "config.xml"
+            path.write_text(
+                '<configuration><gui/><options/><folder id="legacy"><device id="local"/>'
+                '<paused>true</paused></folder></configuration>', encoding="utf-8",
+            )
+            self.assertFalse(service.has_shared_folders())
+            config = ElementTree.parse(path)
+            ElementTree.SubElement(config.find("folder"), "device", {"id": "peer"})
+            config.write(path, encoding="utf-8")
+            self.assertTrue(service.status()["has_shared_folders"])
+            service.configure_sync("automatic", scan_interval_seconds=21)
+            service._sync_settings = service._read_sync_settings()
+            service._configure(Path("unused"))
+            self.assertEqual(service._read_sync_settings()["manually_paused"], ["legacy"])
+            folder = ElementTree.parse(path).find("folder")
+            self.assertEqual(folder.findtext("paused"), "true")
+            self.assertEqual(folder.get("rescanIntervalS"), "21")
+
+    def test_unconfirmed_opening_stops_engine_instead_of_allowing_unscheduled_transfers(self):
+        with tempfile.TemporaryDirectory(prefix="omini-pairing-unconfirmed-") as directory:
+            service = FolderPairingService(Path(directory))
+            service.configure_sync("interval")
+            service._sync_settings = service._read_sync_settings()
+            service._scheduler_stop.clear()
+            config = {"folders": [{"id": "shared", "paused": True}]}
+            with (patch.object(service, "_api", side_effect=[config, RuntimeError("lost response")]),
+                  patch.object(service, "_release_process") as released):
+                with self.assertRaisesRegex(RuntimeError, "lost response"):
+                    service.sync_now("shared")
+            self.assertEqual(service.runtime_health(), (False, "lost response"))
+            released.assert_called_once()
+
 
 _SYNCTHING = os.environ.get("OMINI_TEST_SYNCTHING", "")
 
@@ -101,6 +162,7 @@ class FolderPairingIntegrationTests(unittest.TestCase):
                 state_a, state_b = first.start(), second.start()
                 self.assertEqual(state_a["folders"], [])
                 self.assertEqual(state_b["folders"], [])
+                self.assertFalse(state_a["has_shared_folders"])
                 self.assertTrue(second.auto_start_requested())
                 id_a, id_b = state_a["device_id"], state_b["device_id"]
                 self.assertNotEqual(id_a, id_b)
@@ -135,6 +197,7 @@ class FolderPairingIntegrationTests(unittest.TestCase):
 
                 second.stop()
                 self.assertFalse(second.status()["running"])
+                self.assertTrue(second.status()["has_shared_folders"])
                 self.assertTrue(second.auto_start_requested())
                 (share_a / "offline-change.txt").write_text("written while peer offline", encoding="utf-8")
                 first.scan("project-files")
@@ -153,10 +216,91 @@ class FolderPairingIntegrationTests(unittest.TestCase):
 
                 second.remove_folder("project-files")
                 self.assertEqual(second.status()["folders"], [])
+                self.assertFalse(second.status()["has_shared_folders"])
                 self.assertTrue((share_b / "from-a.txt").is_file())
                 self.assertTrue((share_b / "from-b.txt").is_file())
                 second.stop(remember=True)
                 self.assertFalse(FolderPairingService(second.root).auto_start_requested())
+            finally:
+                second.stop()
+                first.stop()
+
+    def test_scheduled_mode_blocks_both_directions_outside_windows(self):
+        with tempfile.TemporaryDirectory(prefix="omini-pairing-scheduled-") as directory:
+            root = Path(directory)
+            first = FolderPairingService(root / "instance-a", executable=_SYNCTHING, local_only=True)
+            second = FolderPairingService(root / "instance-b", executable=_SYNCTHING, local_only=True)
+            share_a, share_b = root / "share-a", root / "share-b"
+            share_a.mkdir()
+            share_b.mkdir()
+            (share_a / "a.txt").write_text("first window sends this", encoding="utf-8")
+            (share_b / "b.txt").write_text("first window receives this", encoding="utf-8")
+            first.configure_sync("interval", interval_minutes=9)
+            try:
+                id_a, id_b = first.start()["device_id"], second.start()["device_id"]
+                with self.assertRaisesRegex(RuntimeError, "另一个工具箱"):
+                    FolderPairingService(first.root).configure_sync("automatic")
+                identifier = first.share_new_folder(id_b, share_a, address=f"tcp://127.0.0.1:{second.listen_port}")
+                self.assertEqual(first.share_new_folder(id_b, share_a), identifier)
+                second.add_device(id_a, address=f"tcp://127.0.0.1:{first.listen_port}")
+                self.wait_for(lambda: any(row["folder_id"] == identifier for row in second.status()["pending"]),
+                              "scheduled sender still advertises its folder offer")
+                second.accept_folder(id_a, identifier, share_b)
+                self.assertEqual(first.status()["folders"][0]["state"], "scheduled-waiting")
+                sleep(1)
+                self.assertFalse((share_b / "a.txt").exists())
+                self.assertFalse((share_a / "b.txt").exists())
+                with patch("folder_pairing._SYNC_WINDOW_SECONDS", 10):
+                    with first._guard:
+                        first._next_interval = monotonic()
+                    self.wait_for(lambda: (share_b / "a.txt").exists() and (share_a / "b.txt").exists(),
+                                  "scheduled window transfers both ways")
+                    self.wait_for(lambda: first.status()["folders"][0]["state"] == "scheduled-waiting",
+                                  "engine pauses after the scheduled window")
+                    (share_b / "later.txt").write_text("wait for manual action", encoding="utf-8")
+                    second.sync_now(identifier)
+                    sleep(1)
+                    self.assertFalse((share_a / "later.txt").exists())
+                    first.sync_now(identifier)
+                    self.wait_for(lambda: (share_a / "later.txt").exists(), "immediate sync overrides a closed window")
+
+                    first.configure_sync("interval", interval_minutes=10)
+                    second.configure_sync("interval", interval_minutes=10)
+                    (share_a / "overlap-a.txt").write_text("from A", encoding="utf-8")
+                    (share_b / "overlap-b.txt").write_text("from B", encoding="utf-8")
+                    first.sync_now(identifier)
+                    sleep(1)
+                    self.assertFalse((share_b / "overlap-a.txt").exists())
+                    self.assertFalse((share_a / "overlap-b.txt").exists())
+                    second.sync_now(identifier)
+                    self.wait_for(lambda: (share_b / "overlap-a.txt").exists() and (share_a / "overlap-b.txt").exists(),
+                                  "two scheduled peers transfer only in overlapping windows")
+
+                    first.stop(remember=True)
+                    (share_b / "scheduled-restart.txt").write_text("still waiting", encoding="utf-8")
+                    second.sync_now(identifier)
+                    reopened = FolderPairingService(first.root, executable=_SYNCTHING,
+                                                    listen_port=first.listen_port, local_only=True)
+                    first = reopened
+                    self.assertTrue(first.has_shared_folders())
+                    self.assertFalse(first.auto_start_requested())
+                    state = first.start(remember=False)
+                    self.assertEqual(state["device_id"], id_a)
+                    self.assertEqual(state["folders"][0]["state"], "scheduled-waiting")
+                    self.assertTrue(first._api("GET", "config")["folders"][0]["paused"])
+                    sleep(1)
+                    self.assertFalse((share_a / "scheduled-restart.txt").exists())
+                    second.sync_now(identifier)
+                    first.sync_now()
+                    self.wait_for(lambda: (share_a / "scheduled-restart.txt").exists(),
+                                  "on-demand start and immediate sync still transfer")
+                    self.assertFalse(first.auto_start_requested())
+                first.set_folder_paused(identifier, True)
+                first.configure_sync("automatic", scan_interval_seconds=23)
+                folder = first._api("GET", "config")["folders"][0]
+                self.assertTrue(folder["fsWatcherEnabled"])
+                self.assertEqual(folder["rescanIntervalS"], 23)
+                self.assertTrue(folder["paused"])
             finally:
                 second.stop()
                 first.stop()
