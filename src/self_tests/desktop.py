@@ -38,7 +38,8 @@ def run_desktop_test(app_module):
             })
             queue = root / "tasks.json"
             queue.write_bytes(b'[{"id":"old-queue","status":"queued"}]')
-            with patch.object(app_module, "APP_DIR", root), patch.object(app_module, "SETTINGS_FILE", settings_file):
+            with patch.object(app_module, "APP_DIR", root), patch.object(app_module, "SETTINGS_FILE", settings_file), \
+                    patch("device_pages.RemoteDesktop.load_settings", return_value=None):
                 window = app_module.MainWindow()
                 try:
                     window.show()

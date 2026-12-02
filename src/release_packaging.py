@@ -65,9 +65,36 @@ def copy_release_tools(source: Path, destination: Path) -> None:
             shutil.copy2(item, destination / item.name)
 
 
+def copy_device_services(source: Path, destination: Path) -> None:
+    """Ship only the operator's public client settings and optional trust certificate."""
+    from dataclasses import asdict
+    import json
+    import ssl
+    import re
+
+    from device_services import read_profile
+    from remote_desktop import RemoteDesktopSettings
+
+    value = read_profile(source)
+    public = {"pairing_url": value["pairing_url"].rstrip("/"),
+              "remote_desktop": asdict(RemoteDesktopSettings.from_mapping(value.get("remote_desktop")))}
+    if value.get("pairing_ca"):
+        pem = source.with_name("pairing-ca.pem").read_text(encoding="ascii")
+        certs = re.findall(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----", pem)
+        if not certs or "".join("".join(certs).split()) != "".join(pem.split()):
+            raise ValueError("配对服务的信任文件应只包含公开证书。")
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
+        (destination / "pairing-ca.pem").write_text(pem, encoding="ascii")
+        public["pairing_ca"] = "pairing-ca.pem"
+    (destination / "device-services.json").write_text(json.dumps(public, indent=2), encoding="utf-8")
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--copy-tools', type=Path, required=True)
+    parser.add_argument('--device-services', type=Path)
     args = parser.parse_args()
     copy_release_tools(PROJECT_ROOT / 'tools', args.copy_tools)
+    if args.device_services:
+        copy_device_services(args.device_services, args.copy_tools.parent / "_internal")

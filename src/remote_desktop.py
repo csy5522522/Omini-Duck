@@ -21,6 +21,7 @@ import requests
 
 from assistant_data import atomic_bytes
 from codex_environments import _windows_process_images
+from device_services import profile_path, read_profile
 from updater import _windows_installer_metadata
 
 _CLIENT_VERSION = "1.5.3"
@@ -83,6 +84,13 @@ class RemoteDesktopSettings:
         return RemoteDesktopSettings(id_server, relay_server, base64.b64encode(key).decode("ascii"))
 
     @classmethod
+    def from_mapping(cls, value) -> RemoteDesktopSettings:
+        try:
+            return cls(value["id_server"], value.get("relay_server", ""), value["public_key"]).normalized()
+        except (TypeError, KeyError, AttributeError):
+            raise ValueError("远程协助配置无法读取。") from None
+
+    @classmethod
     def from_file(cls, path: Path) -> RemoteDesktopSettings:
         with Path(path).open("rb") as stream:
             data = stream.read(8_193)
@@ -90,7 +98,7 @@ class RemoteDesktopSettings:
             if len(data) > 8_192:
                 raise ValueError
             value = json.loads(data.decode("utf-8-sig"))
-            return cls(value["id_server"], value.get("relay_server", ""), value["public_key"]).normalized()
+            return cls.from_mapping(value)
         except (ValueError, TypeError, KeyError, AttributeError):
             raise ValueError("远程协助服务器配置无法读取，请重新填写并保存。") from None
 
@@ -288,6 +296,10 @@ class RemoteDesktop:
         self._receiver_process: subprocess.Popen | None = None
 
     def load_settings(self) -> RemoteDesktopSettings | None:
+        # Both clients of one pairing service must resolve IDs on the same native network.
+        profile = profile_path(self._settings_file.parent)
+        if profile.is_file():
+            return RemoteDesktopSettings.from_mapping(read_profile(profile).get("remote_desktop"))
         try:
             return RemoteDesktopSettings.from_file(self._settings_file)
         except FileNotFoundError:

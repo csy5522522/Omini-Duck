@@ -47,6 +47,24 @@ class RemoteDesktopTests(unittest.TestCase):
         self.assertEqual(imported.id_server, "other.example.test:21116")
         self.assertEqual(self.desktop.load_settings(), self.settings)
 
+    def test_customer_package_selects_one_remote_network_and_ships_only_public_fields(self):
+        from release_packaging import copy_device_services
+
+        source = self.root / "operator.json"
+        source.write_text(json.dumps({
+            "pairing_url": "https://pair.example.test/", "extra": "operator-only",
+            "remote_desktop": {"id_server": "customers.example.test", "public_key": PUBLIC_KEY, "extra": "private"},
+        }), encoding="utf-8")
+        destination = self.root / "bundle"
+        destination.mkdir()
+        copy_device_services(source, destination)
+        bundled = json.loads((destination / "device-services.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(bundled), {"pairing_url", "remote_desktop"})
+        self.assertEqual(set(bundled["remote_desktop"]), {"id_server", "relay_server", "public_key"})
+        with patch("device_services.RESOURCE_ROOT", destination):
+            self.assertEqual(self.desktop.load_settings().id_server, "customers.example.test:21116")
+        self.assertEqual(self.desktop.load_settings(), self.settings)
+
     def test_attended_launch_uses_one_uri_without_touching_native_profile(self):
         with patch.object(self.desktop, "find_client", return_value=self.client), \
                 patch.object(module, "_windows_process_images", return_value=[]), \

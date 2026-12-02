@@ -7,11 +7,12 @@ from threading import Event
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from device_invites import DeviceInvites
 from folder_pairing import FolderPairingService
-from remote_desktop import RemoteDesktop, RemoteDesktopSettings
+from remote_desktop import RemoteDesktop
 from ui_layout import FlowLayout
 
 
@@ -149,60 +150,52 @@ class SyncthingPage(_DevicePage):
     def __init__(self, data_dir: Path, parent=None):
         super().__init__("文件夹", "与已配对的设备同步指定文件夹。", parent)
         self.service = FolderPairingService(data_dir / "folder-sync")
+        self.invites = DeviceInvites(data_dir)
         self._running = False
         self._starting = False
         self._cancel_start = False
         self._owns_service = False
         self._open_add_after_start = False
+        self._issue_after_worker = False
         self._pairing = False
+        self._native_id = ""
+        self._local_invite = None
+        self._incoming_peer = ""
+        self._redeemed_peer = None
         self._peers = []
         self._poll = QTimer(self)
         self._poll.setInterval(3500)
         self._poll.timeout.connect(self._poll_status)
+        self._invite_expiry = QTimer(self)
+        self._invite_expiry.setSingleShot(True)
+        self._invite_expiry.timeout.connect(self._expire_local_invite)
+        self._claim_poll = QTimer(self)
+        self._claim_poll.setInterval(5000)
+        self._claim_poll.timeout.connect(self._poll_invite_claim)
 
         self.add_folder_button = _button("添加文件夹", self.add_folder)
         self.add_folder_button.setObjectName("primary")
-        self.sections.addWidget(self.add_folder_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.new_device_button = _button("配对新设备", self._open_pairing)
+        actions = FlowLayout(spacing=8)
+        actions.addWidget(self.add_folder_button)
+        actions.addWidget(self.new_device_button)
+        self.sections.addLayout(actions)
 
-        self.share_box = QGroupBox("配对新设备")
-        form = QFormLayout(self.share_box)
         self.service_status = _note()
-        self.local_id = QLineEdit()
-        self.local_id.setReadOnly(True)
-        self.local_id.setPlaceholderText("启动同步后显示")
-        self.copy_button = _button("复制 ID", self._copy_id)
-        self.device_id_row = QWidget()
-        id_row = QHBoxLayout(self.device_id_row)
-        id_row.setContentsMargins(0, 0, 0, 0)
-        id_row.addWidget(self.local_id, 1)
-        id_row.addWidget(self.copy_button)
-        form.addRow("本机 ID", self.device_id_row)
-        self.peer_id = QLineEdit()
-        self.peer_id.setPlaceholderText("粘贴对方的 Syncthing 设备 ID")
-        self.folder_path = QLineEdit()
-        self.folder_path.setReadOnly(True)
-        self.folder_path.setPlaceholderText("选择要同步的本机目录")
-        self.choose_button = _button("选择目录", self.choose_folder)
-        path_row = QHBoxLayout()
-        path_row.addWidget(self.folder_path, 1)
-        path_row.addWidget(self.choose_button)
-        form.addRow("对方 ID", self.peer_id)
-        form.addRow("本机目录", path_row)
-        share_actions = FlowLayout(spacing=8)
-        self.share_button = _button("共享文件夹", self.share_folder)
-        self.share_button.setObjectName("primary")
-        self.add_peer_button = _button("仅添加设备", self.add_peer)
-        share_actions.addWidget(self.share_button)
-        share_actions.addWidget(self.add_peer_button)
-        cancel_pairing = _button("取消", self._close_pairing)
-        share_actions.addWidget(cancel_pairing)
-        form.addRow(share_actions)
-        form.addRow(_note("把本机 ID 发给对方。对方接受邀请时可选择自己的目录。"))
+        self.share_box = QTabWidget()
+        self.share_box.setAccessibleName("文件夹配对方式")
+        self.share_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.share_panel = self._build_share_panel()
+        self.receive_panel = self._build_receive_panel()
+        self.share_box.addTab(self.share_panel, "分享文件夹")
+        self.share_box.addTab(self.receive_panel, "接收文件夹")
+        self.share_box.currentChanged.connect(self._pairing_role_changed)
+        self._pairing_role_changed()
 
         self.pending_box = QGroupBox("待确认")
         pending_layout = QVBoxLayout(self.pending_box)
         self.pending = QListWidget()
-        self.pending.setAccessibleName("待确认的设备与文件夹")
+        self.pending.setAccessibleName("待确认的共享文件夹")
         self.pending.setMaximumHeight(100)
         pending_layout.addWidget(self.pending)
         self.accept_button = _button("接受选中项", self.accept_selected)
@@ -233,11 +226,74 @@ class SyncthingPage(_DevicePage):
         self.sections.addWidget(self.schedule_warning)
         self.sections.addStretch()
 
-        for field in (self.peer_id, self.folder_path):
+        for field in (self.peer_id, self.peer_code):
+            field.textChanged.connect(self._clear_redeemed_peer)
             field.textChanged.connect(self._update_buttons)
         for item_list in (self.pending, self.folders):
             item_list.itemSelectionChanged.connect(self._update_buttons)
         self._update_buttons()
+
+    def _build_share_panel(self):
+        panel = QWidget()
+        form = QFormLayout(panel)
+        self.peer_id = QLineEdit()
+        self.peer_id.setPlaceholderText("6 位数字")
+        self.peer_id.setMaxLength(6)
+        self.peer_code = QLineEdit()
+        self.peer_code.setPlaceholderText("6 位数字")
+        self.peer_code.setMaxLength(6)
+        form.addRow("对方短 ID", self.peer_id)
+        form.addRow("对方验证码", self.peer_code)
+
+        self.folder_path = _note()
+        self.folder_path.setAccessibleName("选中的本机目录")
+        self.folder_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.choose_button = _button("选择目录", self.choose_folder)
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.choose_button)
+        path_row.addWidget(self.folder_path, 1)
+        form.addRow("本机目录", path_row)
+
+        self.share_button = _button("配对并共享", self._confirm_pairing)
+        self.share_button.setObjectName("primary")
+        self.cancel_pairing_button = _button("取消", self._cancel_pairing)
+        actions = FlowLayout(spacing=8)
+        actions.addWidget(self.share_button)
+        actions.addWidget(self.cancel_pairing_button)
+        form.addRow(actions)
+        return panel
+
+    def _build_receive_panel(self):
+        panel = QWidget()
+        form = QFormLayout(panel)
+        form.addRow(_note("把本机短 ID 和验证码发给分享方。"))
+        self.local_id = QLabel()
+        self.local_code = QLabel()
+        for label, field in (("本机短 ID", self.local_id), ("本机验证码", self.local_code)):
+            field.setAccessibleName(label)
+            field.setTextFormat(Qt.TextFormat.PlainText)
+            field.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                          Qt.TextInteractionFlag.TextSelectableByKeyboard)
+            form.addRow(label, field)
+        self.copy_button = _button("复制配对信息", self._copy_id)
+        self.invite_button = _button("生成验证码", self._issue_local_invite)
+        self.cancel_receive_button = _button("取消", self._cancel_pairing)
+        actions = FlowLayout(spacing=8)
+        for button in (self.copy_button, self.invite_button, self.cancel_receive_button):
+            actions.addWidget(button)
+        form.addRow(actions)
+
+        self.incoming_pair = QGroupBox("配对请求")
+        incoming_layout = QVBoxLayout(self.incoming_pair)
+        incoming_layout.addWidget(_note("有一台设备使用了本机验证码。"))
+        self.allow_pair_button = _button("允许配对", self._allow_pairing)
+        self.decline_pair_button = _button("拒绝", self._cancel_pairing)
+        incoming_actions = FlowLayout(spacing=8)
+        incoming_actions.addWidget(self.allow_pair_button)
+        incoming_actions.addWidget(self.decline_pair_button)
+        incoming_layout.addLayout(incoming_actions)
+        form.addRow(self.incoming_pair)
+        return panel
 
     def _update_buttons(self):
         idle = not self._closing and self._worker is None
@@ -245,15 +301,24 @@ class SyncthingPage(_DevicePage):
         self.sync_activity_changed.emit(self._running, not idle)
         self.add_folder_button.setText("取消启动" if self._starting else "添加文件夹")
         self.add_folder_button.setEnabled(idle or (self._starting and not self._closing))
-        self.service_status.setVisible(self._running)
-        self.copy_button.setEnabled(bool(self.local_id.text()))
+        self.new_device_button.setVisible(self._running and bool(self._peers) and not self._pairing)
+        self.new_device_button.setEnabled(available)
+        self.service_status.setVisible(self._running and bool(self._peers))
+        self.copy_button.setEnabled(bool(self.local_code.text()))
+        self.invite_button.setEnabled(available and bool(self._native_id))
+        self.cancel_pairing_button.setEnabled(idle)
+        self.cancel_receive_button.setEnabled(idle)
+        self.incoming_pair.setVisible(bool(self._incoming_peer))
+        self.allow_pair_button.setEnabled(available and bool(self._incoming_peer))
+        self.decline_pair_button.setEnabled(available and bool(self._incoming_peer))
         self.empty_folders.setVisible(self.folders.count() == 0)
         self.folders.setVisible(self.folders.count() != 0)
         self.pending_box.setVisible(self._running and self.pending.count() > 0)
         self.share_box.setVisible(self._running and self._pairing)
-        has_peer = bool(self.peer_id.text().strip())
-        self.add_peer_button.setEnabled(available and has_peer)
-        self.share_button.setEnabled(available and has_peer and bool(self.folder_path.text()))
+        peer_fields = (self.peer_id.text(), self.peer_code.text())
+        self.share_button.setEnabled(available and bool(self._native_id) and bool(self.folder_path.text()) and all(
+            len(value) == 6 and value.isascii() and value.isdecimal() for value in peer_fields
+        ))
         self.accept_button.setEnabled(available and self.pending.currentItem() is not None)
         folder = self._selected_folder()
         paused = bool(folder and folder.get("paused"))
@@ -274,6 +339,8 @@ class SyncthingPage(_DevicePage):
             self._stop_requested()
         elif open_add and not self._closing:
             QTimer.singleShot(0, self, self.add_folder)
+        elif self._issue_after_worker and not self._closing:
+            self._pairing_role_changed()
 
     def _apply_snapshot(self, snapshot):
         role = Qt.ItemDataRole.UserRole
@@ -282,7 +349,7 @@ class SyncthingPage(_DevicePage):
         pending = self.pending.currentItem()
         pending_data = pending.data(role) if pending else None
         self._running = bool(snapshot["running"])
-        self.local_id.setText(snapshot.get("device_id", ""))
+        self._native_id = snapshot.get("device_id", "") if self._running else ""
         devices = snapshot.get("devices", [])
         self._peers = devices
         connected = sum(bool(device.get("connected")) for device in devices)
@@ -293,44 +360,53 @@ class SyncthingPage(_DevicePage):
             self._poll.start()
         elif not self._running:
             self._poll.stop()
+            self._clear_local_invite()
         self.folders.clear()
         for row in snapshot.get("folders", []):
             identifier = row["id"]
             state = _FOLDER_STATES.get(row.get("state"), row.get("state") or "状态未知")
-            message = f"{row.get('label') or identifier} · {state}"
+            path = row.get("path") or ""
+            message = f"{row.get('label') or Path(path).name or '共享文件夹'} · {state}"
             if row.get("error"):
                 message += f" · {row['error']}"
             item = QListWidgetItem(message, self.folders)
             item.setData(role, row)
-            item.setToolTip(f"{identifier}\n{row.get('path', '')}\n{message}")
+            item.setToolTip(f"{path}\n{message}" if path else message)
             if identifier == selected_id:
                 self.folders.setCurrentItem(item)
         self.pending.clear()
-        for invitation in snapshot.get("pending_devices", []):
-            self._append_invitation("device", invitation, pending_data)
+        trusted = self._paired_device_labels()
         for invitation in snapshot.get("pending", []):
-            self._append_invitation("folder", invitation, pending_data)
+            if invitation["device_id"] in trusted:
+                label = invitation.get("label") or "共享文件夹"
+                item = QListWidgetItem(f"{label} · {trusted[invitation['device_id']]}", self.pending)
+                item.setData(role, invitation)
+                if pending_data == invitation:
+                    self.pending.setCurrentItem(item)
         self._update_buttons()
-
-    def _append_invitation(self, kind, details, selected):
-        role = Qt.ItemDataRole.UserRole
-        device_id = details["device_id"]
-        name = details.get("name") or device_id
-        label = f"设备 · {name}" if kind == "device" else f"文件夹 · {details.get('label') or details['folder_id']}"
-        item = QListWidgetItem(label, self.pending)
-        data = (kind, details)
-        item.setData(role, data)
-        item.setToolTip(device_id)
-        if selected == data:
-            self.pending.setCurrentItem(item)
 
     def _selected_folder(self):
         item = self.folders.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+    def _paired_device_labels(self):
+        labels = {}
+        used = set()
+        for index, peer in enumerate(self._peers, start=1):
+            native_id = peer["id"]
+            name = (peer.get("name") or "").strip()
+            label = name if name and native_id.casefold() not in name.casefold() else f"设备 {index}"
+            while label in used:
+                label = f"{label}（{index}）"
+            labels[native_id] = label
+            used.add(label)
+        return labels
+
     def _copy_id(self):
-        QApplication.clipboard().setText(self.local_id.text())
-        self.status.setText("已复制本机设备 ID。")
+        code = self.local_code.text()
+        if code:
+            QApplication.clipboard().setText(f"本机短 ID {self.local_id.text()}\n验证码 {code}")
+            self.status.setText("已复制本机短 ID 和验证码。")
 
     def add_folder(self):
         if self._starting:
@@ -343,13 +419,11 @@ class SyncthingPage(_DevicePage):
             self.start_sync()
             return
         if not self._peers or self._pairing:
-            self._pairing = True
-            self._update_buttons()
-            self.peer_id.setFocus()
+            self._open_pairing()
             return
         device = self._peers[0]["id"]
         if len(self._peers) > 1:
-            choices = {f"{item.get('name') or '设备'} · {item['id']}": item["id"] for item in self._peers}
+            choices = {label: peer for peer, label in self._paired_device_labels().items()}
             choice, accepted = QInputDialog.getItem(self, "选择设备", "与哪台设备同步？", list(choices), 0, False)
             if not accepted:
                 return
@@ -360,7 +434,131 @@ class SyncthingPage(_DevicePage):
 
     def _close_pairing(self):
         self._pairing = False
+        self._issue_after_worker = False
+        self._claim_poll.stop()
+        self.peer_id.clear()
+        self.peer_code.clear()
+        self.folder_path.clear()
+        self._clear_redeemed_peer()
         self._update_buttons()
+
+    def _cancel_pairing(self):
+        if self._worker is not None:
+            return
+        invite = self._local_invite
+        self._clear_local_invite()
+        self._close_pairing()
+        if invite is not None:
+            self._run(lambda _: self.invites.revoke("folder", invite),
+                      lambda _: self._sync_message("已取消配对。"))
+
+    def _open_pairing(self):
+        if self._closing or not self._running or self._worker is not None:
+            return
+        if not self._pairing:
+            self.share_box.setCurrentWidget(self.share_panel)
+            self.status.clear()
+        self._pairing = True
+        self._update_buttons()
+        self.peer_id.setFocus()
+
+    def _pairing_role_changed(self):
+        panel = self.share_box.currentWidget()
+        for option in (self.share_panel, self.receive_panel):
+            height = QSizePolicy.Policy.Preferred if option is panel else QSizePolicy.Policy.Ignored
+            option.setSizePolicy(QSizePolicy.Policy.Preferred, height)
+        self._issue_after_worker = False
+        if not self._pairing or panel is not self.receive_panel:
+            self._claim_poll.stop()
+        elif self._local_invite is None:
+            if self._worker is None:
+                self._issue_local_invite()
+            else:
+                self._issue_after_worker = True
+        elif not self._incoming_peer:
+            self._claim_poll.start()
+
+    def _issue_local_invite(self):
+        native_id = self._native_id
+        if (not native_id or self._closing or self._worker is not None
+                or self.share_box.currentWidget() is not self.receive_panel):
+            return
+        previous = self._local_invite
+        self._clear_local_invite()
+
+        def issue(_):
+            if previous is not None:
+                self.invites.revoke("folder", previous)
+            return self.invites.issue("folder", native_id)
+
+        def issued(invite):
+            self._local_invite = invite
+            self.local_id.setText(invite["id"])
+            self.local_code.setText(invite["code"])
+            self._invite_expiry.start(invite["expires_in"] * 1000)
+            if self.share_box.currentWidget() is self.receive_panel:
+                self._claim_poll.start()
+            self.invite_button.setText("更换验证码")
+            self.status.clear()
+
+        self._run(issue, issued, "正在获取本机验证码…")
+
+    def _clear_local_invite(self):
+        self._invite_expiry.stop()
+        self._claim_poll.stop()
+        self._local_invite = None
+        self._incoming_peer = ""
+        self.local_id.clear()
+        self.local_code.clear()
+        self.invite_button.setText("生成验证码")
+        self.copy_button.setEnabled(False)
+        self.incoming_pair.hide()
+
+    def _expire_local_invite(self):
+        self._clear_local_invite()
+        if self._pairing and self.share_box.currentWidget() is self.receive_panel:
+            self.status.setText("验证码已过期，可重新生成。")
+
+    def _poll_invite_claim(self):
+        invite = self._local_invite
+        if (invite is None or not self._pairing or not self.isVisible()
+                or self.share_box.currentWidget() is not self.receive_panel
+                or QApplication.activeModalWidget() is not None):
+            return
+
+        def claimed(peer):
+            if peer and peer != self._native_id and self._local_invite is invite:
+                self._incoming_peer = peer
+                self._claim_poll.stop()
+                self._update_buttons()
+
+        self._run(lambda _: self.invites.claim(invite), claimed)
+
+    def _allow_pairing(self):
+        peer = self._incoming_peer
+        invite = self._local_invite
+        if not peer or invite is None:
+            return
+
+        def accept(_):
+            self.service.add_device(peer)
+            try:
+                self.invites.revoke("folder", invite)
+            except (OSError, RuntimeError, ValueError):
+                # The code has already been redeemed and expires automatically.
+                pass
+            return self.service.status()
+
+        def accepted(snapshot):
+            self._apply_snapshot(snapshot)
+            self._clear_local_invite()
+            self._close_pairing()
+            self._sync_message("设备已配对，可等待文件夹邀请。")
+
+        self._run(accept, accepted, "正在配对…")
+
+    def _clear_redeemed_peer(self):
+        self._redeemed_peer = None
 
     def start_sync(self):
         if self._worker is not None or self._closing or self._running:
@@ -446,7 +644,7 @@ class SyncthingPage(_DevicePage):
         self._run(request, requested)
 
     def _poll_status(self):
-        if self._closing or self._worker is not None:
+        if self._closing or self._worker is not None or QApplication.activeModalWidget() is not None:
             return
         if not self.isVisible():
             running, schedule_error = self.service.runtime_health()
@@ -458,7 +656,7 @@ class SyncthingPage(_DevicePage):
     def refresh_status(self):
         self._mutate("正在读取同步状态…", "已刷新同步状态。", lambda: None)
 
-    def _mutate(self, pending_text, done_text, action, *, after=None):
+    def _mutate(self, pending_text, done_text, action):
         def perform(_):
             action()
             return self.service.status()
@@ -466,8 +664,6 @@ class SyncthingPage(_DevicePage):
         def updated(snapshot):
             self._apply_snapshot(snapshot)
             self._sync_message(done_text)
-            if after is not None:
-                after()
 
         self._run(perform, updated, pending_text)
 
@@ -486,35 +682,60 @@ class SyncthingPage(_DevicePage):
         folder = QFileDialog.getExistingDirectory(self, "选择要同步的本机目录", self.folder_path.text())
         if folder:
             self.folder_path.setText(folder)
+            self._update_buttons()
 
-    def add_peer(self):
-        device = self.peer_id.text().strip()
-        self._mutate("正在添加设备…", "设备已添加，等待对方确认。", lambda: self.service.add_device(device),
-                     after=self._close_pairing)
+    def _confirm_pairing(self):
+        if not self.share_button.isEnabled():
+            return
+        short_id, code = self.peer_id.text(), self.peer_code.text()
+        if short_id == self.local_id.text():
+            self.status.setText("请输入对方的短 ID 和验证码。")
+            return
+        path = Path(self.folder_path.text())
+        native_id = self._native_id
+        redeemed = self._redeemed_peer[2] if self._redeemed_peer and self._redeemed_peer[:2] == (short_id, code) else ""
 
-    def share_folder(self):
-        self._share_to(self.peer_id.text().strip(), Path(self.folder_path.text()))
+        def pair_device(worker):
+            device = redeemed or self.invites.redeem("folder", short_id, code, requester_device_id=native_id)
+            if worker.isInterruptionRequested():
+                return None
+            try:
+                self.service.share_new_folder(device, path, label=path.name)
+                return device, self.service.status(), ""
+            except (OSError, RuntimeError, ValueError) as error:
+                return device, None, str(error)
+
+        def paired(result):
+            if result is None:
+                return
+            device, snapshot, error = result
+            if error:
+                self._redeemed_peer = short_id, code, device
+                self._sync_message(error)
+                return
+            self._apply_snapshot(snapshot)
+            self._close_pairing()
+            self._sync_message("共享已保存，等待对方配对并接受。")
+
+        self._run(pair_device, paired, "正在验证对方的配对信息…")
 
     def _share_to(self, device, path):
-        def shared():
-            self.folder_path.clear()
-            self._close_pairing()
-
         self._mutate("正在保存共享…", "共享已保存，等待对方确认。",
-                     lambda: self.service.share_new_folder(device, path, label=path.name), after=shared)
+                     lambda: self.service.share_new_folder(device, path, label=path.name))
 
     def accept_selected(self):
         item = self.pending.currentItem()
         if item is None:
             return
-        kind, invitation = item.data(Qt.ItemDataRole.UserRole)
+        invitation = item.data(Qt.ItemDataRole.UserRole)
         device = invitation["device_id"]
-        if kind == "device":
-            name = invitation.get("name", "")
-            self._mutate("正在接受设备…", "设备已添加。", lambda: self.service.add_device(device, name=name))
-            return
         folder = QFileDialog.getExistingDirectory(self, "选择接收文件的本机目录")
-        if folder:
+        if not folder:
+            return
+        answer = QMessageBox.question(self, "接受共享文件夹", "接受邀请，并与对方同步所选目录中的文件？",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
             identifier = invitation["folder_id"]
             label = invitation.get("label", "")
             self._mutate("正在接受共享…", "共享已接受。",
@@ -544,6 +765,8 @@ class SyncthingPage(_DevicePage):
         if self._closing:
             return
         self._poll.stop()
+        self._invite_expiry.stop()
+        self._claim_poll.stop()
         active_done = self._worker.done if self._worker is not None else None
         super().stop()
         if not self._owns_service:
@@ -560,251 +783,422 @@ class SyncthingPage(_DevicePage):
 
 class OminiDeskPage(_DevicePage):
     def __init__(self, data_dir: Path, parent=None):
+        from threading import Lock
+
+        from PySide6.QtGui import QKeySequence, QShortcut
+
         from remote_desktop_window import EmbeddedRemoteDesktop
 
         super().__init__("远程控制", "OminiDesk", parent)
         self.client = RemoteDesktop(data_dir)
-        self._settings = None
-        self._started = False
-        self._ready = False
-        self._id_reads = 0
-        self._id_timer = QTimer(self)
-        self._id_timer.setSingleShot(True)
-        self._id_timer.timeout.connect(self._read_id)
+        self.invites = DeviceInvites(data_dir)
+        self._engine_ready = False
+        self._receiver_started = False
+        self._receiver_id = ""
+        self._local_digits = ""
+        self._current_invite = None
+        self._pending_invite = None
+        self._invite_lock = Lock()
+        self._revoke_workers = set()
+        self._view_generation = 0
+        self._worker_generation = 0
+        self._refresh_on_idle = False
+        self._operation = ""
+        self._fullscreen = None
+        self._changing_fullscreen = False
+        self._invite_timer = QTimer(self)
+        self._invite_timer.setSingleShot(True)
+        self._invite_timer.timeout.connect(self._refresh_invite)
 
         self.home = QWidget()
         home = QVBoxLayout(self.home)
         home.setContentsMargins(0, 0, 0, 0)
         home.setSpacing(12)
-        receive = QGroupBox("本机 ID")
-        receive_layout = QVBoxLayout(receive)
-        row = QHBoxLayout()
-        self.local_id = QLabel("待读取")
-        self.local_id.setAccessibleName("本机 ID")
-        self.local_id.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        font = self.local_id.font()
-        font.setPointSize(22)
-        font.setBold(True)
-        self.local_id.setFont(font)
-        row.addWidget(self.local_id)
-        self.copy_button = _button("复制 ID", self._copy_id)
-        row.addWidget(self.copy_button)
-        row.addStretch()
-        receive_layout.addLayout(row)
-        receive_layout.addWidget(_note("将 ID 发给对方。收到请求后，由你确认是否允许控制。"))
+        receive = QGroupBox("本机")
+        receive_layout = QFormLayout(receive)
+        self.local_id = self._credential_label("本机 ID")
+        self.local_code = self._credential_label("本机临时验证码")
+        code_row = QHBoxLayout()
+        code_row.addWidget(self.local_code, 1)
+        self.refresh_button = _button("更换", self._refresh_invite)
+        self.refresh_button.setAccessibleName("更换本机临时验证码")
+        self.refresh_button.hide()
+        code_row.addWidget(self.refresh_button)
+        receive_layout.addRow("数字 ID", self.local_id)
+        receive_layout.addRow("临时验证码", code_row)
         home.addWidget(receive)
 
         send = QGroupBox("连接对方")
-        send_layout = QHBoxLayout(send)
+        send_layout = QFormLayout(send)
         self.peer_id = QLineEdit()
         self.peer_id.setAccessibleName("对方 ID")
-        self.peer_id.setPlaceholderText("输入对方 ID")
-        self.peer_id.setMaxLength(32)
-        send_layout.addWidget(self.peer_id, 1)
+        self.peer_id.setPlaceholderText("输入 6 位数字")
+        self.peer_id.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
+        self.peer_id.setMaxLength(12)
+        self.peer_code = QLineEdit()
+        self.peer_code.setAccessibleName("对方临时验证码")
+        self.peer_code.setPlaceholderText("输入 6 位数字")
+        self.peer_code.setEchoMode(QLineEdit.EchoMode.Password)
+        self.peer_code.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
+        self.peer_code.setMaxLength(12)
+        send_layout.addRow("对方 ID", self.peer_id)
+        send_layout.addRow("临时验证码", self.peer_code)
         self.connect_button = _button("连接", self.connect_peer)
         self.connect_button.setObjectName("primary")
-        send_layout.addWidget(self.connect_button)
-        self.peer_id.returnPressed.connect(self.connect_peer)
+        send_layout.addRow("", self.connect_button)
+        for field in (self.peer_id, self.peer_code):
+            field.textChanged.connect(self._update_buttons)
+            field.returnPressed.connect(self.connect_peer)
         home.addWidget(send)
 
-        options = QHBoxLayout()
-        self.settings_button = QPushButton("连接设置")
-        self.settings_button.setCheckable(True)
-        options.addWidget(self.settings_button)
-        self.retry_button = _button("重新读取 ID", self._prepare)
+        self.retry_button = _button("重新获取", self._retry_receive)
         self.retry_button.hide()
-        options.addWidget(self.retry_button)
-        self.migrate_button = _button("应用连接设置", self._confirm_configuration)
+        home.addWidget(self.retry_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.migrate_button = _button("确认开启接收", self._confirm_configuration)
         self.migrate_button.hide()
-        options.addWidget(self.migrate_button)
-        options.addStretch()
-        home.addLayout(options)
-        self.settings_panel = QGroupBox("连接设置")
-        fields = QFormLayout(self.settings_panel)
-        self.id_server = QLineEdit()
-        self.relay_server = QLineEdit()
-        self.public_key = QLineEdit()
-        for title, field in (("ID 服务地址", self.id_server), ("转发地址", self.relay_server), ("服务公钥", self.public_key)):
-            fields.addRow(title, field)
-        actions = QHBoxLayout()
-        self.import_button = _button("导入配置", self.import_settings)
-        self.save_button = _button("保存", self.save_settings)
-        actions.addWidget(self.import_button)
-        actions.addWidget(self.save_button)
-        actions.addStretch()
-        fields.addRow(actions)
-        self.settings_panel.hide()
-        self.settings_button.toggled.connect(self.settings_panel.setVisible)
-        home.addWidget(self.settings_panel)
+        home.addWidget(self.migrate_button, alignment=Qt.AlignmentFlag.AlignLeft)
         home.addStretch()
         self.sections.addWidget(self.home, 1)
 
         self.session = QWidget()
         session_layout = QVBoxLayout(self.session)
         session_layout.setContentsMargins(0, 0, 0, 0)
-        session_header = QHBoxLayout()
-        self.session_title = QLabel()
-        session_header.addWidget(self.session_title, 1)
+        session_layout.setSpacing(4)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(4, 2, 4, 2)
+        self.session_title = QLabel("远程会话")
+        toolbar.addWidget(self.session_title, 1)
         self.host = EmbeddedRemoteDesktop(self.session)
+        self.fullscreen_button = _button("全屏", self._toggle_fullscreen)
+        toolbar.addWidget(self.fullscreen_button)
         self.disconnect_button = _button("断开连接", self.host.close_session)
-        session_header.addWidget(self.disconnect_button)
-        session_layout.addLayout(session_header)
+        toolbar.addWidget(self.disconnect_button)
+        session_layout.addLayout(toolbar)
         session_layout.addWidget(self.host, 1)
         self.session.hide()
         self.sections.addWidget(self.session, 1)
         self.host.session_changed.connect(self._session_changed)
         self.host.status_changed.connect(self.status.setText)
-        self.peer_id.textChanged.connect(self._update_buttons)
-        try:
-            self._settings = self.client.load_settings()
-            if self._settings:
-                self._fill_settings(self._settings)
-            else:
-                self.status.setText("首次使用，请打开「连接设置」导入配置。")
-        except (ValueError, OSError, RuntimeError) as error:
-            self.status.setText(str(error))
-        self._local_digits = ""
+        self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._escape.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._escape.setEnabled(False)
+        self._escape.activated.connect(self._restore_window)
         self._update_buttons()
+
+    @staticmethod
+    def _credential_label(name):
+        label = QLabel("—")
+        label.setAccessibleName(name)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return label
+
+    @staticmethod
+    def _digits(value):
+        if not isinstance(value, str):
+            return ""
+        digits = "".join(value.split())
+        return digits if len(digits) == 6 and digits.isascii() and digits.isdecimal() else ""
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._settings and not self._started:
-            self._prepare()
+        if not self._changing_fullscreen:
+            QTimer.singleShot(0, self._refresh_visible)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._changing_fullscreen:
+            return
+        self._view_generation += 1
+        self._refresh_on_idle = False
+        if self._worker is not None:
+            self._worker.requestInterruption()
+        self._clear_invite()
+        self.peer_code.clear()
+        self.peer_id.clear()
+        self._restore_window()
+
+    def _clear_invite(self):
+        self._invite_timer.stop()
+        self._local_digits = ""
+        self.local_id.setText("—")
+        self.local_code.setText("—")
+        self.refresh_button.hide()
+        current, self._current_invite = self._current_invite, None
+        with self._invite_lock:
+            pending, self._pending_invite = self._pending_invite, None
+        for invitation in (current, pending):
+            if invitation is not None:
+                self._revoke_async(invitation)
+
+    def _revoke(self, invitation):
+        try:
+            self.invites.revoke("remote", invitation)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # The server also expires an invitation even when revocation fails.
+            pass
+
+    def _revoke_async(self, invitation):
+        worker = _DeviceWorker(lambda _: self._revoke(invitation), None, self)
+        self._revoke_workers.add(worker)
+        worker.finished.connect(self._revoke_finished)
+        worker.start()
+
+    def _revoke_finished(self):
+        worker = self.sender()
+        self._revoke_workers.discard(worker)
+        worker.deleteLater()
+
+    def active_workers(self) -> tuple[QThread, ...]:
+        return (*super().active_workers(), *self._revoke_workers)
 
     def _update_buttons(self):
         idle = not self._closing and self._worker is None
-        self.copy_button.setEnabled(bool(self._local_digits))
-        self.connect_button.setEnabled(idle and self._ready and bool(self.peer_id.text().strip()))
-        for button in (self.settings_button, self.save_button, self.import_button, self.retry_button, self.migrate_button):
-            button.setEnabled(idle)
+        valid = self._digits(self.peer_id.text()) and self._digits(self.peer_code.text())
+        self.connect_button.setEnabled(bool(idle and self._engine_ready and valid))
+        self.retry_button.setEnabled(idle)
+        self.migrate_button.setEnabled(idle)
+        self.refresh_button.setEnabled(idle)
+
+    def _refresh_visible(self):
+        if (self._closing or not self.isVisible() or not self.session.isHidden() or self._local_digits
+                or not self.migrate_button.isHidden() or not self.retry_button.isHidden()):
+            return
+        if self._worker is not None:
+            self._refresh_on_idle = True
+        elif self._receiver_id:
+            self._request_invite()
+        else:
+            self._prepare()
+
+    def _run_visible(self, operation, action, on_success, progress, failure):
+        if not self.isVisible() or self._closing or self._worker is not None:
+            return
+        generation = self._view_generation
+        self._worker_generation = generation
+        self._operation = operation
+
+        def work(worker):
+            try:
+                return action(worker)
+            except (OSError, RuntimeError, ValueError):
+                raise ValueError(failure) from None
+
+        def completed(result):
+            if generation == self._view_generation and self.isVisible():
+                on_success(result)
+
+        self._run(work, completed, progress)
+
+    def _operation_failed(self, message):
+        if self._closing or self._worker_generation != self._view_generation or not self.isVisible():
+            return
+        self.status.setText(message)
+        if self._operation != "connect":
+            self._clear_invite()
+            self.retry_button.show()
+
+    def _operation_finished(self):
+        super()._operation_finished()
+        if self._refresh_on_idle:
+            self._refresh_on_idle = False
+            self._refresh_visible()
 
     def _prepare(self, *, allow_reconfigure=False):
         from remote_desktop import ReceiverConfigurationRequired
 
-        if not self._settings or self._closing or self._worker is not None:
-            return
-        self._started = True
-        self._ready = False
-        self._local_digits = ""
-        self._id_reads = 0
-        self._id_timer.stop()
-        self.retry_button.hide()
-        self.migrate_button.hide()
-        self.local_id.setText("读取中…")
+        self._receiver_started = True
 
         def prepare(worker):
-            self.client.ensure_client(progress=worker.progress.emit, cancelled=worker.isInterruptionRequested)
+            if self.client.load_settings() is None:
+                return None, False
+            self.client.ensure_client(cancelled=worker.isInterruptionRequested)
             if worker.isInterruptionRequested():
-                return None
+                return "", False
             try:
                 self.client.prepare_receiver(allow_reconfigure=allow_reconfigure)
-            except ReceiverConfigurationRequired as error:
-                return error
-            return self.client.get_local_id()
+            except ReceiverConfigurationRequired:
+                return "", True
+            for attempt in range(5):
+                if worker.isInterruptionRequested():
+                    break
+                if device_id := self.client.get_local_id():
+                    return device_id, False
+                if attempt < 4:
+                    worker.msleep(550)
+            return "", False
 
         def prepared(result):
-            if isinstance(result, ReceiverConfigurationRequired):
-                self._ready = True
-                self.local_id.setText("待读取")
+            device_id, needs_consent = result
+            if device_id is None:
+                self.status.setText("此版本尚未接入远程服务，请联系提供安装包的人员。")
+                self.retry_button.show()
+                return
+            self._engine_ready = True
+            if needs_consent:
+                self.status.setText("开启本机接收前，请确认更新现有的接收方式。")
                 self.migrate_button.show()
-                self.status.setText(str(result))
+            elif device_id:
+                self._receiver_id = device_id
+                self._refresh_on_idle = True
             else:
-                self._ready = True
-                self._show_id(result)
+                self.status.setText("暂时无法获取本机信息，请稍后重试。")
+                self.retry_button.show()
 
-        self._run(prepare, prepared, "正在准备 OminiDesk…")
+        self._run_visible("prepare", prepare, prepared, "正在准备远程控制…", "暂时无法启动远程控制，请稍后重试。")
 
     def _confirm_configuration(self):
-        if QMessageBox.question(self, "应用连接设置", "使用当前连接地址和公钥，并要求每次协助由本机点击批准？",
-                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(
+            self, "开启本机接收", "将应用 OminiDesk 接收配置。每次收到协助请求，你仍需在本机点击批准。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self.migrate_button.hide()
             self._prepare(allow_reconfigure=True)
 
-    def _show_id(self, value):
-        if value:
-            self._local_digits = str(value)
-            display = self._local_digits
-            if display.isdecimal():
-                display = " ".join(display[i:i + 3] for i in range(0, len(display), 3))
-            self.local_id.setText(display)
+    def _retry_receive(self):
+        self.retry_button.hide()
+        self._refresh_visible()
+
+    def _refresh_invite(self):
+        self._clear_invite()
+        self._refresh_visible()
+
+    def _request_invite(self):
+        from time import monotonic
+
+        def issue(worker):
+            if worker.isInterruptionRequested():
+                return None
+            started = monotonic()
+            result = self.invites.issue("remote", self._receiver_id)
+            if not isinstance(result, dict):
+                raise ValueError
+            short_id, code = self._digits(result.get("id")), self._digits(result.get("code"))
+            expiry = result.get("expires_in")
+            if not short_id or not code or type(expiry) is not int or not 0 < expiry <= 300:
+                self._revoke(result)
+                raise ValueError
+            deadline = started + expiry
+            if deadline <= monotonic():
+                self._revoke(result)
+                raise ValueError
+            with self._invite_lock:
+                if not worker.isInterruptionRequested():
+                    self._pending_invite = result
+                    return result, short_id, code, deadline
+            self._revoke(result)
+            return None
+
+        def issued(result):
+            if result is None:
+                return
+            invitation, short_id, code, deadline = result
+            with self._invite_lock:
+                if self._pending_invite is not invitation:
+                    return
+                self._pending_invite = None
+            remaining = int((deadline - monotonic()) * 1000)
+            if remaining <= 0:
+                self._revoke_async(invitation)
+                self._refresh_on_idle = True
+                return
+            self._current_invite = invitation
+            self._local_digits = short_id
+            self.local_id.setText(short_id)
+            self.local_code.setText(code)
+            self.refresh_button.show()
             self.status.clear()
-        elif self._id_reads < 4:
-            self._id_timer.start(1500)
-        else:
-            self.local_id.setText("等待读取")
-            self.status.setText("尚未获取本机 ID，请检查网络后重试。")
-            self.retry_button.show()
+            self._invite_timer.start(remaining)
 
-    def _read_id(self):
-        if self._worker is not None:
-            self._id_timer.start(500)
-            return
-        self._id_reads += 1
-        self._run(lambda _: self.client.get_local_id(), self._show_id, "正在获取本机 ID…")
-
-    def _copy_id(self):
-        QApplication.clipboard().setText(self._local_digits)
-        self.status.setText("已复制本机 ID。")
-
-    def _operation_failed(self, message):
-        super()._operation_failed(message)
-        if not self._closing and self._settings and not self._local_digits:
-            self.local_id.setText("待读取")
-            self.retry_button.show()
-
-    def _fill_settings(self, settings):
-        self.id_server.setText(settings.id_server)
-        self.relay_server.setText(settings.relay_server)
-        self.public_key.setText(settings.public_key)
-
-    def import_settings(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "导入 OminiDesk 配置", "", "JSON 文件 (*.json)")
-        if filename:
-            try:
-                self._fill_settings(RemoteDesktopSettings.from_file(Path(filename)))
-                self.status.setText("请确认后保存。")
-            except (ValueError, OSError) as error:
-                self.status.setText(str(error))
-
-    def save_settings(self):
-        try:
-            self._settings = self.client.save_settings(self.id_server.text(), self.relay_server.text(),
-                                                       self.public_key.text())
-        except (ValueError, OSError) as error:
-            self.status.setText(str(error))
-            return
-        self.settings_button.setChecked(False)
-        self._prepare()
+        self._run_visible("issue", issue, issued, "正在获取本机验证码…", "暂时无法获取验证码，请稍后重试。")
 
     def connect_peer(self):
-        if not self.connect_button.isEnabled() or self.host.is_active():
+        if not self.connect_button.isEnabled() or not self.isVisible() or self.host.is_active():
             return
-        peer = "".join(self.peer_id.text().split())
+        peer = self._digits(self.peer_id.text())
+        code = self._digits(self.peer_code.text())
+        self.peer_code.clear()
         if peer == self._local_digits:
-            self.status.setText("请输入对方设备的 ID。")
+            self.status.setText("请输入对方的数字 ID。")
             return
-        self.session_title.setText(f"OminiDesk · {peer}")
-        self._session_changed(True)
-        try:
-            self.host.start(self.client, peer)
-        except (OSError, RuntimeError, ValueError) as error:
-            self._session_changed(False)
-            self.status.setText(str(error))
+
+        def redeem(worker):
+            if worker.isInterruptionRequested():
+                return ""
+            return self.invites.redeem("remote", peer, code)
+
+        def start(device_id):
+            if not isinstance(device_id, str) or not device_id or device_id == self._receiver_id:
+                self.status.setText("连接信息已失效，请向对方获取新的验证码。")
+                return
+            self.session_title.setText("远程会话")
+            try:
+                self.host.start(self.client, device_id)
+            except (OSError, RuntimeError, ValueError):
+                self.status.setText("暂时无法打开远程会话，请稍后重试。")
+
+        self._run_visible("connect", redeem, start, "正在验证连接信息…", "连接信息未通过验证，请核对 ID 和验证码后重试。")
 
     def _session_changed(self, active):
+        if active:
+            self._clear_invite()
+            self.peer_code.clear()
+        else:
+            self._restore_window()
         self.home.setVisible(not active)
         self.session.setVisible(active)
-        if not active:
+        if not active and self.isVisible():
             self.peer_id.setFocus()
+            self._refresh_visible()
+
+    def _toggle_fullscreen(self):
+        if self._fullscreen is not None:
+            self._restore_window()
+        elif not self.session.isHidden():
+            window = self.window()
+            header = self.layout().itemAt(0).widget()
+            sidebar = getattr(window, "sidebar", None)
+            visible_chrome = [item for item in (header, sidebar) if item is not None and not item.isHidden()]
+            self._fullscreen = (window, window.windowState(), self.layout().contentsMargins(), visible_chrome)
+            self._changing_fullscreen = True
+            try:
+                for item in visible_chrome:
+                    item.hide()
+                self.layout().setContentsMargins(4, 2, 4, 2)
+                self._escape.setEnabled(True)
+                self.fullscreen_button.setText("退出全屏")
+                self.fullscreen_button.setToolTip("退出全屏（Esc）")
+                window.showFullScreen()
+            finally:
+                self._changing_fullscreen = False
+
+    def _restore_window(self):
+        if self._fullscreen is None:
+            return
+        window, state, margins, chrome = self._fullscreen
+        self._fullscreen = None
+        self._changing_fullscreen = True
+        try:
+            window.setWindowState(state)
+            for item in chrome:
+                item.show()
+            self.layout().setContentsMargins(margins)
+            self._escape.setEnabled(False)
+            self.fullscreen_button.setText("全屏")
+            self.fullscreen_button.setToolTip("")
+        finally:
+            self._changing_fullscreen = False
 
     def stop(self):
         if self._closing:
             return
-        self._id_timer.stop()
-        self.host.close_session()
         preparing = self._worker.done if self._worker is not None else None
         super().stop()
-        if self._started:
+        self._clear_invite()
+        self.peer_code.clear()
+        self._restore_window()
+        self.host.close_session()
+        if self._receiver_started:
             def shutdown(_):
                 if preparing is not None:
                     preparing.wait()

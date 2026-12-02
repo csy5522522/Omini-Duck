@@ -4,7 +4,8 @@ param(
     [string]$Compiler = '',
     [string]$Python = '',
     [string]$ExpectedTag = '',
-    [string]$OutputDirectory = ''
+    [string]$OutputDirectory = '',
+    [string]$DeviceServicesFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -100,7 +101,7 @@ try {
     Write-Host "Building $tag from $commit in $staging"
 
     Invoke-ReleasePython @('-B', '-m', 'unittest', 'discover', '-v')
-    & (Join-Path $PSScriptRoot 'build_release.ps1') -DistDir $dist -WorkDir $work -Python $Python -RequirePinnedEngine
+    & (Join-Path $PSScriptRoot 'build_release.ps1') -DistDir $dist -WorkDir $work -Python $Python -RequirePinnedEngine -DeviceServicesFile $DeviceServicesFile
     $installerOptions = @{
         Version = $version
         Compiler = $Compiler

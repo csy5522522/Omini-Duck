@@ -2,7 +2,8 @@ param(
     [string]$DistDir = '',
     [string]$WorkDir = '',
     [string]$Python = '',
-    [switch]$RequirePinnedEngine
+    [switch]$RequirePinnedEngine,
+    [string]$DeviceServicesFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,7 +40,11 @@ try {
     }
     Invoke-DesktopPython @('-m', 'PyInstaller', '--noconfirm', '--distpath', $dist, '--workpath', $work, $spec)
     $release = Join-Path $dist $appName
-    Invoke-DesktopPython @('src/release_packaging.py', '--copy-tools', (Join-Path $release 'tools'))
+    $packageArgs = @('src/release_packaging.py', '--copy-tools', (Join-Path $release 'tools'))
+    if ($DeviceServicesFile) {
+        $packageArgs += @('--device-services', (Resolve-Path -LiteralPath $DeviceServicesFile).Path)
+    }
+    Invoke-DesktopPython $packageArgs
     if ($RequirePinnedEngine) {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $release 'tools/cli-proxy-api.exe'))
     }
