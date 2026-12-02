@@ -42,7 +42,7 @@ def main():
         assert not (release / '_internal/PySide6/Qt6Quick.dll').exists()
         assert not (release / '_internal/PySide6/Qt6Qml.dll').exists()
         forbidden = [p for p in release.rglob('*') if 'webengine' in p.name.lower()
-                     or p.name.lower().startswith(('ffmpeg', 'ffprobe', 'ffplay', 'syncthing',
+                     or p.name.lower().startswith(('ffmpeg', 'ffprobe', 'ffplay', 'syncthing', 'rustdesk',
                                                    'yt-dlp', 'aria2c', 'gallery-dl', 'spotdl'))]
         assert not forbidden, forbidden
         from PyInstaller.archive.readers import CArchiveReader
@@ -66,7 +66,7 @@ def main():
             if name == 'desktop':
                 assert all(data.get(key) for key in ('single_ai_window', 'ai_sidebar_navigation', 'version_update_button',
                                                     'theme_toggle_persistence', 'legacy_local_data_preserved',
-                                                    'welcome_page', 'tray_launch_presets')), data
+                                                    'welcome_page', 'tray_launch_presets', 'device_pages')), data
                 if args.expected_version:
                     assert data.get('app_version') == args.expected_version, data
                     checks['packaged_app_version'] = True

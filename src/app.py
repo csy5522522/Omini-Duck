@@ -66,11 +66,13 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         from ai_assistants_page import AiAssistantsPage
+        from device_pages import RustDeskPage, SyncthingPage
         from desktop_settings import DesktopSettingsPage
         from prompt_library import PromptLibraryPage
         from updater_page import DesktopUpdateController
 
         APP_DIR.mkdir(parents=True, exist_ok=True)
+        self.layout_file = APP_DIR / "window-layout.json"
         settings = load_json(SETTINGS_FILE, {})
         if not isinstance(settings, dict):
             settings = {}
@@ -88,6 +90,8 @@ class MainWindow(QMainWindow):
             APP_DIR, source_launcher=PROJECT_ROOT / "app.py", tray_available=QSystemTrayIcon.isSystemTrayAvailable()
         )
         self.prompt_library_page = PromptLibraryPage(APP_DIR)
+        self.folder_page = SyncthingPage(APP_DIR)
+        self.remote_page = RustDeskPage(APP_DIR)
         self.update_controller = DesktopUpdateController(APP_VERSION, APP_DIR / "updates", self)
         self.update_controller.install_requested.connect(self.install_update)
         self._build_ui()
@@ -100,6 +104,7 @@ class MainWindow(QMainWindow):
         self.window_layout_timer.setInterval(500)
         self.window_layout_timer.timeout.connect(self.save_window_layout)
         self._build_tray()
+        QTimer.singleShot(0, self.folder_page.resume_if_requested)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -148,7 +153,8 @@ class MainWindow(QMainWindow):
         }
         entries = [("home", "首页")]
         entries.extend((key, tabs.tabText(index)) for key, index in self.assistant_sections.items())
-        entries.extend((("prompt_library", "提示词工程"), ("settings", "设置")))
+        entries.extend((("prompt_library", "提示词工程"), ("folders", "文件夹"),
+                        ("remote_control", "远程控制"), ("settings", "设置")))
         self.nav_items = {}
         for key, label in entries:
             item = QListWidgetItem(label)
@@ -190,11 +196,15 @@ class MainWindow(QMainWindow):
         self.standalone_pages = {
             "home": self.welcome_page,
             "prompt_library": self.prompt_library_page,
+            "folders": self.folder_page,
+            "remote_control": self.remote_page,
             "settings": self.settings_page,
         }
         self.content_stack.addWidget(self.welcome_page)
         self.content_stack.addWidget(self.ai_assistants_page)
         self.content_stack.addWidget(self.prompt_library_page)
+        self.content_stack.addWidget(self.folder_page)
+        self.content_stack.addWidget(self.remote_page)
         self.content_stack.addWidget(self.settings_page)
         layout.addWidget(self.content_stack, 1)
 
@@ -360,7 +370,7 @@ class MainWindow(QMainWindow):
 
     def restore_window_layout(self):
         import base64
-        value = load_json(APP_DIR / "window-layout.json", {})
+        value = load_json(self.layout_file, {})
         if not isinstance(value, dict):
             return
         theme = value.get("theme")
@@ -377,7 +387,7 @@ class MainWindow(QMainWindow):
     def save_window_layout(self):
         import base64
         if self.isMinimized(): return
-        save_json(APP_DIR / "window-layout.json", {
+        save_json(self.layout_file, {
             "geometry": base64.b64encode(bytes(self.saveGeometry())).decode("ascii"),
             "sidebar_collapsed": self.sidebar_collapsed,
             "theme": "深色" if self.dark_theme else "浅色",
@@ -399,15 +409,20 @@ class MainWindow(QMainWindow):
             self.restore_window()
             event.ignore()
             return
+        self.window_layout_timer.stop()
         self.save_window_layout()
-        if not self.quitting and self.ai_assistants_page.wants_background and QSystemTrayIcon.isSystemTrayAvailable():
+        if (not self.quitting and QSystemTrayIcon.isSystemTrayAvailable()
+                and (self.ai_assistants_page.wants_background or self.folder_page.wants_background)):
             self.hide()
             self.tray.showMessage(APP_NAME, "已在托盘后台运行，右键托盘图标可退出。")
             event.ignore()
             return
         self.ai_assistants_page.stop()
         self.update_controller.stop()
-        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers())
+        self.folder_page.stop()
+        self.remote_page.stop()
+        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers(),
+                   *self.folder_page.active_workers(), *self.remote_page.active_workers())
         if any(worker and worker.isRunning() for worker in workers):
             self.quitting = True
             # A thread may finish between isRunning() and connecting finished.

@@ -66,6 +66,21 @@ def navigation_icon(section: str, dark: bool) -> QIcon:
         for y, end in ((6.5, 13), (10, 13), (13.5, 10.5)):
             path.moveTo(7, y)
             path.lineTo(end, y)
+    elif section == "folders":
+        path.moveTo(2.5, 6)
+        path.lineTo(2.5, 4.5)
+        path.lineTo(8, 4.5)
+        path.lineTo(10, 7)
+        path.lineTo(17.5, 7)
+        path.lineTo(17.5, 16)
+        path.lineTo(2.5, 16)
+        path.closeSubpath()
+    elif section == "remote_control":
+        path.addRoundedRect(2.5, 3.5, 15, 10.5, 1.5, 1.5)
+        path.moveTo(10, 14)
+        path.lineTo(10, 17)
+        path.moveTo(6.5, 17)
+        path.lineTo(13.5, 17)
     elif section == "settings":
         for index in range(24):
             angle = radians(15 * index - 7.5)

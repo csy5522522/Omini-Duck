@@ -17,6 +17,14 @@ APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{87C65C31-3F6B-4
 VERIFICATION_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
 PROMPT_FIXTURE = {"title": "升级验证提示词", "body": "升级和卸载后保留这条提示。"}
 TOKEN_FIXTURES = {"claude_desktop": 12345, "deepseek": 23456}
+DEVICE_FIXTURES = {
+    "folder-sync/syncthing/config.xml": b'<configuration><folder id="fixture-documents" type="sendreceive"/></configuration>',
+    "folder-sync/auto-start": b"0\n",
+    "remote-desktop.json": json.dumps({
+        "id_server": "desk.example.invalid", "relay_server": "desk.example.invalid:21117",
+        "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    }).encode(),
+}
 
 
 def uninstall_entry(app_key=APP_KEY):
@@ -51,6 +59,10 @@ def seed_desktop_feature_data(data_dir, scratch):
     from prompt_library import PromptLibraryStore
 
     PromptLibraryStore(data_dir).update("installer-verification", PROMPT_FIXTURE, expected=None)
+    for relative, content in DEVICE_FIXTURES.items():
+        path = data_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
     for client, expected in TOKEN_FIXTURES.items():
         usage = scratch / f"{client}-fixture.json"
         usage.write_text(json.dumps({"client": client, "records": [{
@@ -65,6 +77,9 @@ def verify_desktop_feature_data(data_dir, report, operation):
     from prompt_library import PromptLibraryStore
 
     prompts = PromptLibraryStore(data_dir).prompts
+    report[f"{operation}_preserves_device_settings"] = all(
+        (data_dir / relative).read_bytes() == content for relative, content in DEVICE_FIXTURES.items()
+    )
     report[f"{operation}_preserves_prompt_library"] = prompts.get("installer-verification") == PROMPT_FIXTURE
     report[f"{operation}_preserves_imported_token_usage"] = all(
         scan_extra_usage(client, workspace_root=data_dir / "ai-assistants")["summary"]["total_tokens"] == expected

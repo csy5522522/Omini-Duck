@@ -1,0 +1,138 @@
+"""RustDesk handoff and first-run configuration using local fixtures."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+import remote_desktop as module
+
+
+PUBLIC_KEY = base64.b64encode(b"\xff" * 32).decode("ascii")
+
+
+class RemoteDesktopTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="omini-rustdesk-test-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.native = self.root / "native" / "RustDesk"
+        self.desktop = module.RemoteDesktop(self.root / "omini")
+        self.client = self.desktop._cached_client
+        self.settings = self.desktop.save_settings("assist.example.test", "", PUBLIC_KEY)
+
+    def test_settings_are_public_and_native_import_matches_upstream_format(self):
+        self.assertEqual(self.desktop.load_settings(), self.settings)
+        self.assertEqual(self.settings.id_server, "assist.example.test:21116")
+        self.assertEqual(self.settings.relay_server, "assist.example.test:21117")
+        imported = json.loads(base64.urlsafe_b64decode(self.desktop.native_settings_text()[::-1]))
+        self.assertEqual(imported, {"host": self.settings.id_server, "relay": self.settings.relay_server,
+                                    "api": "", "key": PUBLIC_KEY})
+        for endpoint, key in (("public", PUBLIC_KEY), ("host@public", PUBLIC_KEY), ("https://host", PUBLIC_KEY),
+                              ("host:0", PUBLIC_KEY), ("host:22", "not-a-key")):
+            with self.subTest(endpoint=endpoint, key=key), self.assertRaises(ValueError):
+                self.desktop.save_settings(endpoint, "", key)
+        self.assertEqual(self.desktop.load_settings(), self.settings)
+
+    def test_import_reads_a_separate_settings_file_without_publishing_it(self):
+        file = self.root / "shared.json"
+        file.write_text(json.dumps({"id_server": "other.example.test", "public_key": PUBLIC_KEY}), encoding="utf-8")
+        imported = module.RemoteDesktopSettings.from_file(file)
+        self.assertEqual(imported.id_server, "other.example.test:21116")
+        self.assertEqual(self.desktop.load_settings(), self.settings)
+
+    def test_attended_launch_uses_one_uri_without_touching_native_profile(self):
+        with patch.object(self.desktop, "find_client", return_value=self.client), \
+                patch.object(module, "_windows_process_images", return_value=[]), \
+                patch.object(subprocess, "Popen", return_value=Mock(pid=42)) as launch:
+            self.assertEqual(self.desktop.connect("123 456 789"), 42)
+            executable, uri = launch.call_args.args[0]
+            self.assertEqual(Path(executable), self.client)
+            parsed = urlsplit(uri)
+            self.assertEqual((parsed.scheme, parsed.netloc), ("rustdesk", "connect"))
+            self.assertEqual(parsed.path, "/123456789/r@assist.example.test:21116")
+            self.assertEqual(parse_qs(parsed.query), {"key": [PUBLIC_KEY], "request-approval": ["true"]})
+            self.assertFalse(self.native.exists())
+            with self.assertRaises(ValueError):
+                self.desktop.connect("123456789@public")
+            launch.assert_called_once()
+
+    def test_verified_portable_runner_build_metadata_passes_version_gate(self):
+        running = self.root / "RustDesk.exe"
+        running.touch()
+        with patch.object(module, "_windows_installer_metadata", return_value=("RustDesk", "1.5.3+71")), \
+                patch.object(module, "_windows_process_images", return_value=[str(running)]):
+            self.assertEqual(module._client_version(running), (1, 5, 3))
+            module._check_running_client()
+
+    def test_unknown_or_older_running_client_is_left_alone(self):
+        with patch.object(self.desktop, "find_client", return_value=self.client), \
+                patch.object(module, "_windows_process_images", return_value=["RustDesk.exe"]), \
+                patch.object(module, "_client_version", return_value=(1, 4, 9)), \
+                patch.object(subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(ValueError, "一次性批准"):
+                self.desktop.connect("123456789")
+            launch.assert_not_called()
+
+    def test_native_settings_are_only_seeded_for_new_portable_profile(self):
+        with patch.object(self.desktop, "_require_client", return_value=self.client), \
+                patch.object(module, "_client_candidates", return_value=[]), \
+                patch.object(module, "_running_client_paths", return_value=[]), \
+                patch.object(module, "_native_profile", return_value=self.native), \
+                patch.object(self.desktop, "_start", return_value=17) as launch:
+            self.assertEqual(self.desktop.prepare_receiver(), 17)
+            startup = self.native / "config" / "RustDesk2.toml"
+            text = startup.read_bytes()
+            self.assertEqual(tomllib.loads(text.decode())["options"],
+                             {"custom-rendezvous-server": self.settings.id_server,
+                              "relay-server": self.settings.relay_server,
+                              "key": PUBLIC_KEY, "approve-mode": "click"})
+            self.assertEqual(self.desktop.prepare_receiver(), 17)
+            self.assertEqual(startup.read_bytes(), text)
+            self.desktop.save_settings("another.example.test", "", PUBLIC_KEY)
+            with self.assertRaisesRegex(ValueError, "已有本机设置"):
+                self.desktop.prepare_receiver()
+            self.assertEqual(startup.read_bytes(), text)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_local_id_requires_the_expected_native_server_and_click_approval(self):
+        with patch.object(self.desktop, "_require_client", return_value=self.client), \
+                patch.object(module, "_client_candidates", return_value=[]), \
+                patch.object(module, "_running_client_paths", return_value=[]), \
+                patch.object(module, "_native_profile", return_value=self.native), \
+                patch.object(self.desktop, "_start"), \
+                patch.object(subprocess, "run", return_value=Mock(stdout=b"123456789\r\n", returncode=0)) as run:
+            with self.assertRaisesRegex(ValueError, "网络设置"):
+                self.desktop.get_local_id()
+            run.assert_not_called()
+            self.desktop.prepare_receiver()
+            self.assertEqual(self.desktop.get_local_id(), "123456789")
+            self.assertEqual(run.call_args.args[0], [str(self.client), "--get-id"])
+            config = self.native / "config" / "RustDesk2.toml"
+            config.write_text(config.read_text(encoding="utf-8").replace('approve-mode = "click"', 'approve-mode = "password"'),
+                              encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "点击批准"):
+                self.desktop.get_local_id()
+
+    def test_download_validates_hash_and_does_not_leave_partial_files(self):
+        body = b"MZstateless-fixture"
+        digest = hashlib.sha256(body).hexdigest()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.iter_content.return_value = [body]
+        with patch.object(module.requests, "get", return_value=response) as fetch, \
+                patch.object(module, "_CLIENT_SIZE", len(body)):
+            with self.assertRaisesRegex(ValueError, "校验失败"):
+                module._download_client(self.client, None, None)
+            self.assertEqual(list(self.client.parent.iterdir()), [])
+            with patch.object(module, "_CLIENT_SHA256", digest):
+                module._download_client(self.client, None, None)
+            self.assertEqual(self.client.read_bytes(), body)
+            self.assertEqual(list(self.client.parent.iterdir()), [self.client])
+            self.assertTrue(all(call.args[0] == module._CLIENT_URL for call in fetch.call_args_list))

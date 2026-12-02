@@ -73,11 +73,11 @@ def run_desktop_test(app_module):
                         window.nav.setCurrentItem(window.nav_items["home"])
                     report["tray_launch_presets"] = True
                     assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
-                    assert window.nav.isVisible() and window.nav.count() == 8
+                    assert window.nav.isVisible() and window.nav.count() == 10
                     assert not page.tabs.tabBar().isVisible()
                     assert [window.nav.item(row).text() for row in range(window.nav.count())] == [
                         "首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-                        "提示词工程", "设置",
+                        "提示词工程", "文件夹", "远程控制", "设置",
                     ]
                     for row in range(1, page.tabs.count() + 1):
                         rectangle = window.nav.visualItemRect(window.nav.item(row))
@@ -105,6 +105,10 @@ def run_desktop_test(app_module):
                         antigravity.detect_button, antigravity.test_button,
                     ))
                     assert not page.antigravity_token_stats.details_button.isChecked()
+                    for key, device_page in (("folders", window.folder_page), ("remote_control", window.remote_page)):
+                        window.nav.setCurrentItem(window.nav_items[key])
+                        assert window.content_stack.currentWidget() is device_page
+                    report["device_pages"] = True
                     rectangle = window.nav.visualItemRect(window.nav_items["prompt_library"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     library = window.prompt_library_page

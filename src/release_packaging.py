@@ -39,7 +39,7 @@ def keep_resource(destination: str) -> bool:
 
 def external_tool_file(name: str) -> bool:
     name = name.lower()
-    return name in RETIRED_TOOL_NAMES or name.startswith(('ffmpeg', 'ffprobe', 'ffplay', 'syncthing'))
+    return name in RETIRED_TOOL_NAMES or name.startswith(('ffmpeg', 'ffprobe', 'ffplay', 'syncthing', 'rustdesk'))
 
 
 def copy_release_tools(source: Path, destination: Path) -> None:

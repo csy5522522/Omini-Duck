@@ -60,6 +60,14 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual((window.width(), window.height()), (1150, 780))
         self.assertNotIn("geometry", app.load_json(self.settings_file, {}))
 
+    def test_deferred_layout_save_uses_the_windows_own_data_directory(self):
+        window = self.create_window()
+        other_root = self.root / "other-instance"
+        with patch.object(app, "APP_DIR", other_root):
+            window.window_layout_timer.timeout.emit()
+        self.assertTrue((self.root / "window-layout.json").is_file())
+        self.assertFalse((other_root / "window-layout.json").exists())
+
     def test_launch_opens_welcome_and_keeps_version_button(self):
         queue = self.root / "tasks.json"
         queue.write_bytes(b'[{"id":"previous-task","status":"queued"}]')
@@ -115,7 +123,7 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual(
             [window.nav.item(index).text() for index in range(window.nav.count())],
             ["首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-             "提示词工程", "设置"],
+             "提示词工程", "文件夹", "远程控制", "设置"],
         )
         for row in range(1, page.tabs.count() + 1):
             item_rect = window.nav.visualItemRect(window.nav.item(row))

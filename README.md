@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.11-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.0-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -25,6 +25,13 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
 工具箱管理 **Codex 桌面版、Antigravity 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
+
+## 文件夹和远程控制
+
+- 在两台电脑的「文件夹」页启用 Syncthing，交换设备 ID。为同一份资料选择相同的共享标识，两端的本机路径可以不同。两台电脑同时在线时会双向同步，离线期间的修改会在重连后传输。删除也会同步。文件副本保存在配对电脑上，中继只转发加密流量。
+- 「远程控制」使用开源 RustDesk。首次使用时配置自己的 ID 服务器、中继地址与公钥，两台电脑使用同一组服务器信息。连接时输入对方设备 ID，在对方电脑上确认远程协助。国内服务器运行 RustDesk 的 `hbbs` 和 `hbbr`，通过 `ALWAYS_USE_RELAY=Y` 和显式中继连接传输画面。
+
+参考 [Syncthing 中继说明](https://docs.syncthing.net/users/relaying.html) 和 [RustDesk 开源服务端配置](https://github.com/rustdesk/rustdesk-server/blob/master/docs/environment-variables.md)。
 
 ## Codex 桌面版
 
@@ -95,7 +102,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.11
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.0
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。
