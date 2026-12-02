@@ -7,11 +7,12 @@ from threading import Event
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from device_invites import DeviceInvites
-from folder_pairing import FolderPairingService
+from folder_pairing import FolderPairingService, preview_receive_folder, receive_folder_name
 from remote_desktop import ReceiverInUse, RemoteDesktop
 from ui_layout import FlowLayout
 
@@ -198,7 +199,13 @@ class SyncthingPage(_DevicePage):
         self.pending.setAccessibleName("待确认的共享文件夹")
         self.pending.setMaximumHeight(100)
         pending_layout.addWidget(self.pending)
-        self.accept_button = _button("接受选中项", self.accept_selected)
+        self.accept_button = QToolButton()
+        self.accept_button.setText("接收到新文件夹")
+        self.accept_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.accept_button.clicked.connect(self.accept_selected)
+        receive_menu = QMenu(self.accept_button)
+        receive_menu.addAction("使用已有目录…", lambda: self.accept_selected(existing=True))
+        self.accept_button.setMenu(receive_menu)
         pending_layout.addWidget(self.accept_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self.folders_box = QGroupBox("已共享文件夹")
@@ -378,7 +385,7 @@ class SyncthingPage(_DevicePage):
         trusted = self._paired_device_labels()
         for invitation in snapshot.get("pending", []):
             if invitation["device_id"] in trusted:
-                label = invitation.get("label") or "共享文件夹"
+                label = receive_folder_name(invitation.get("label"), invitation["folder_id"])
                 item = QListWidgetItem(f"{label} · {trusted[invitation['device_id']]}", self.pending)
                 item.setData(role, invitation)
                 if pending_data == invitation:
@@ -723,23 +730,49 @@ class SyncthingPage(_DevicePage):
         self._mutate("正在保存共享…", "共享已保存，等待对方确认。",
                      lambda: self.service.share_new_folder(device, path, label=path.name))
 
-    def accept_selected(self):
+    def accept_selected(self, *, existing=False):
         item = self.pending.currentItem()
-        if item is None:
+        if item is None or not self.accept_button.isEnabled():
             return
         invitation = item.data(Qt.ItemDataRole.UserRole)
         device = invitation["device_id"]
-        folder = QFileDialog.getExistingDirectory(self, "选择接收文件的本机目录")
-        if not folder:
+        picker_title = "选择直接参与双向同步的已有目录" if existing else "选择父目录，将在其中新建接收文件夹"
+        directory = QFileDialog.getExistingDirectory(self, picker_title)
+        if not directory:
             return
-        answer = QMessageBox.question(self, "接受共享文件夹", "接受邀请，并与对方同步所选目录中的文件？",
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                      QMessageBox.StandardButton.No)
+        identifier = invitation["folder_id"]
+        label = invitation.get("label", "")
+        try:
+            if existing:
+                target = Path(directory).resolve(strict=True)
+                if not target.is_dir():
+                    raise ValueError("请选择已存在的本地文件夹。")
+            else:
+                target = preview_receive_folder(Path(directory), identifier, label)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._sync_message(str(error))
+            return
+        if existing:
+            peer = self._paired_device_labels().get(device, "对方设备")
+            warning = QMessageBox(self)
+            warning.setWindowTitle("同步已有目录")
+            warning.setIcon(QMessageBox.Icon.Warning)
+            warning.setTextFormat(Qt.TextFormat.PlainText)
+            warning.setText(f"将与{peer}（设备 ID {device}）双向同步整个目录\n\n{target}\n\n"
+                            "目录中已有的文件可能会发送给对方。在任一端删除文件，删除也会同步到另一端。"
+                            "确认使用这个目录？")
+            warning.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            warning.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            answer = warning.exec()
+            warning.deleteLater()
+        else:
+            answer = QMessageBox.question(self, "接受共享文件夹", f"将在以下位置新建空文件夹\n\n{target}\n\n"
+                                          "只有这个子文件夹会与对方双向同步。接受共享？",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
-            identifier = invitation["folder_id"]
-            label = invitation.get("label", "")
-            self._mutate("正在接受共享…", "共享已接受。",
-                         lambda: self.service.accept_folder(device, identifier, Path(folder), label=label))
+            self._mutate("正在接受共享…", f"共享已接受，接收位置为 {target}",
+                         lambda: self.service.accept_folder(device, identifier, target, label=label, create=not existing))
 
     def toggle_selected(self):
         if (folder := self._selected_folder()) is not None:
@@ -846,6 +879,10 @@ class OminiDeskPage(_DevicePage):
         self.connect_button = _button("连接", self.connect_peer)
         self.connect_button.setObjectName("primary")
         send_layout.addRow("", self.connect_button)
+        self.session_result = _note()
+        self.session_result.setAccessibleName("上次远程会话结果")
+        self.session_result.hide()
+        send_layout.addRow("", self.session_result)
         for field in (self.peer_id, self.peer_code):
             field.textChanged.connect(self._update_buttons)
             field.returnPressed.connect(self.connect_peer)
@@ -873,12 +910,17 @@ class OminiDeskPage(_DevicePage):
         toolbar.addWidget(self.fullscreen_button)
         self.disconnect_button = _button("断开连接", self.host.close_session)
         toolbar.addWidget(self.disconnect_button)
+        self.handoff_button = _button("交由 RustDesk 管理", self._handoff)
+        self.handoff_button.hide()
+        toolbar.addWidget(self.handoff_button)
         session_layout.addLayout(toolbar)
         session_layout.addWidget(self.host, 1)
         self.session.hide()
         self.sections.addWidget(self.session, 1)
         self.host.session_changed.connect(self._session_changed)
         self.host.status_changed.connect(self.status.setText)
+        self.host.close_stalled.connect(self.handoff_button.show)
+        self.host.session_result.connect(self._show_session_result)
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._escape.setContext(Qt.ShortcutContext.WindowShortcut)
         self._escape.setEnabled(False)
@@ -1142,7 +1184,9 @@ class OminiDeskPage(_DevicePage):
         self._run_visible("connect", redeem, start, "正在验证连接信息…", "连接信息未通过验证，请核对 ID 和验证码后重试。")
 
     def _session_changed(self, active):
+        self.handoff_button.hide()
         if active:
+            self.session_result.hide()
             self._clear_invite()
             self.peer_code.clear()
         else:
@@ -1152,6 +1196,19 @@ class OminiDeskPage(_DevicePage):
         if not active and self.isVisible():
             self.peer_id.setFocus()
             self._refresh_visible()
+
+    def _show_session_result(self, message):
+        # Refreshing the receiving credentials has its own, independent status.
+        self.session_result.setText(message)
+        self.session_result.show()
+
+    def _handoff(self):
+        if QMessageBox.question(
+            self, "交由 RustDesk 管理",
+            "此次远程连接可能仍在运行。停止跟踪后，请在 RustDesk 中检查并结束连接。现在停止跟踪？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self.host.handoff()
 
     def _toggle_fullscreen(self):
         if self._fullscreen is not None:

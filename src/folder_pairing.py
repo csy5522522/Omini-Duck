@@ -4,9 +4,10 @@ from __future__ import annotations
 import copy
 from datetime import datetime
 import hashlib
+from itertools import count
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import socket
@@ -113,6 +114,32 @@ def _folder_id(value: str) -> str:
     if not _FOLDER_ID.fullmatch(value):
         raise ValueError("文件夹 ID 需以字母或数字开头，使用 1–64 位字母、数字、点、下划线或连字符。")
     return value
+
+
+def receive_folder_name(label: str, folder_id: str) -> str:
+    for value in (label, folder_id):
+        if not isinstance(value, str):
+            continue
+        name = value.strip(" ").rstrip(". ")
+        if (name and not name.startswith(".") and name.isprintable()
+                and not any(char in '<>:"/\\|?*' for char in name)
+                and not PureWindowsPath(name).is_reserved() and len(name.encode("utf-8")) <= 180):
+            return name
+    return "共享文件夹"
+
+
+def preview_receive_folder(parent: Path, folder_id: str, label: str) -> Path:
+    """Return an available direct child without creating anything until confirmation."""
+    if not parent.is_absolute() or not parent.is_dir():
+        raise ValueError("请选择已存在的接收父目录。")
+    parent = parent.resolve(strict=True)
+    name = receive_folder_name(label, _folder_id(folder_id))
+    for number in count(1):
+        candidate = parent / (name if number == 1 else f"{name} ({number})")
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            return candidate
 
 
 def _device_address(value: str) -> str:
@@ -764,32 +791,35 @@ class FolderPairingService:
             self._add_to_config(config, _device_id(device_id), name, address)
             self._api("PUT", "config", payload=config)
 
+    def _pairing_config(self, device_id, selected, folder_id, *, label, name="", address="dynamic", fresh=False):
+        if _overlap(selected, self.root):
+            raise ValueError("同步文件夹不可包含或位于本机同步配置目录。")
+        config = self._api("GET", "config")
+        folders = config["folders"]
+        folder = next((value for value in folders if value["id"] == folder_id), None)
+        if folder is not None and (fresh or Path(folder["path"]).expanduser().resolve() != selected):
+            raise ValueError("此文件夹 ID 已用于另一个目录。")
+        if any(other["id"] != folder_id and _overlap(selected, Path(other["path"]).expanduser().resolve())
+               for other in folders):
+            raise ValueError("所选目录与已配对文件夹重叠。")
+        self._add_to_config(config, device_id, name, address)
+        if folder is None:
+            folder = copy.deepcopy(config["defaults"]["folder"])
+            folder.update(id=folder_id, path=str(selected), label=label.strip() or selected.name,
+                          type="sendreceive", devices=[{"deviceID": self._device_id}])
+            folders.append(folder)
+        folder.update(self._folder_policy(self._sync_settings, folder_id, window=folder_id in self._windows))
+        if not any(device["deviceID"] == device_id for device in folder["devices"]):
+            folder["devices"].append({"deviceID": device_id})
+        return config
+
     def pair(self, device_id, path, folder_id, *, label="", name="", address="dynamic") -> None:
         with self._guard:
             device_id, folder_id = _device_id(device_id), _folder_id(folder_id)
             selected = Path(path).expanduser()
             if not selected.is_absolute() or not selected.is_dir():
                 raise ValueError("请选择已存在的本地文件夹。")
-            selected = selected.resolve()
-            if _overlap(selected, self.root):
-                raise ValueError("同步文件夹不可包含或位于本机同步配置目录。")
-            config = self._api("GET", "config")
-            folders = config["folders"]
-            folder = next((value for value in folders if value["id"] == folder_id), None)
-            if folder is not None and Path(folder["path"]).expanduser().resolve() != selected:
-                raise ValueError("此文件夹 ID 已用于另一个目录。")
-            if any(other["id"] != folder_id and _overlap(selected, Path(other["path"]).expanduser().resolve())
-                   for other in folders):
-                raise ValueError("所选目录与已配对文件夹重叠。")
-            self._add_to_config(config, device_id, name, address)
-            if folder is None:
-                folder = copy.deepcopy(config["defaults"]["folder"])
-                folder.update(id=folder_id, path=str(selected), label=label.strip() or selected.name,
-                              type="sendreceive", devices=[{"deviceID": self._device_id}])
-                folders.append(folder)
-            folder.update(self._folder_policy(self._sync_settings, folder_id, window=folder_id in self._windows))
-            if not any(device["deviceID"] == device_id for device in folder["devices"]):
-                folder["devices"].append({"deviceID": device_id})
+            config = self._pairing_config(device_id, selected.resolve(), folder_id, label=label, name=name, address=address)
             self._api("PUT", "config", payload=config)
 
     def share_new_folder(self, device_id, path, *, label="", name="", address="dynamic") -> str:
@@ -806,14 +836,36 @@ class FolderPairingService:
             self.pair(device_id, path, identifier, label=label, name=name, address=address)
             return identifier
 
-    def accept_folder(self, device_id, folder_id, path, *, label="") -> None:
+    def accept_folder(self, device_id, folder_id, path, *, label="", create=False) -> None:
+        """Accept at the confirmed path. With create=True the path must still be unused."""
         with self._guard:
             device_id, folder_id = _device_id(device_id), _folder_id(folder_id)
             offer = next((row for row in self._pending()
                           if row["device_id"] == device_id and row["folder_id"] == folder_id), None)
             if offer is None:
                 raise ValueError("此设备的文件夹邀请已不在待接收列表。")
-            self.pair(device_id, path, folder_id, label=label or offer["label"])
+            label = label or offer["label"]
+            if not create:
+                self.pair(device_id, path, folder_id, label=label)
+                return
+            selected = Path(path)
+            if not selected.is_absolute() or selected.parent.resolve(strict=True) != selected.parent:
+                raise ValueError("接收位置已变更，请重新选择父目录。")
+            config = self._pairing_config(device_id, selected, folder_id, label=receive_folder_name(label, folder_id),
+                                          fresh=True)
+            try:
+                selected.mkdir(mode=0o700)
+            except FileExistsError:
+                raise ValueError("预览的接收路径已被占用，请重新选择父目录并确认新路径。") from None
+            except PermissionError:
+                raise ValueError(f"没有权限在 {selected.parent} 新建文件夹，请选择其他接收位置。") from None
+            if selected.resolve(strict=True) != selected or any(selected.iterdir()):
+                raise ValueError("新建的接收目录发生了变化，请重新选择接收位置。")
+            # A lost REST reply can mean Syncthing already uses this directory. Keep it even on failure.
+            try:
+                self._api("PUT", "config", payload=config)
+            except RuntimeError as error:
+                raise RuntimeError(f"{error} 已创建接收目录 {selected}，请刷新共享状态。") from error
 
     def set_folder_paused(self, folder_id, paused) -> None:
         with self._guard:

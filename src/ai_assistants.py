@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import requests
 
 from assistant_data import atomic_bytes, read_protected, write_protected
-from api_members import api_providers, validate_api_members
+from api_members import api_providers, effective_api_keys, validate_api_members
 from cli_proxy_engine import (
     ENGINE_REPOSITORY, EngineInstallation, EngineRelease, fetch_latest_engine, find_engine,
     install_verified_engine, version_key,
@@ -714,7 +714,7 @@ def remember_member_rules(pool: dict, rows: list[dict]) -> dict:
     value = copy.deepcopy(pool)
     rules = value.setdefault("member_rules", {})
     for row in rows:
-        if row["name"] not in rules:
+        if not row.get("pending_removal") and row["name"] not in rules:
             rules[row["name"]] = member_rule(value, row)
     return value
 
@@ -771,9 +771,11 @@ class PoolClient:
         self.pool = copy.deepcopy(pool)
         self.base = f"http://127.0.0.1:{int(pool['port'])}"
 
-    def request(self, method: str, path: str, *, management=True, **kwargs):
+    def request(self, method: str, path: str, *, management=True, runtime_config=False, **kwargs):
         key = self.pool["management_key" if management else "api_key"]
         prefix = "/v8/management" if management else "/v1"
+        if runtime_config:
+            prefix = "/v0/management"
         timeout = kwargs.pop("timeout", (2, 12))
         with requests.Session() as session:
             session.trust_env = False
@@ -790,7 +792,12 @@ class PoolClient:
                 raise ValueError("本地代理连接失败，请先启动账号池服务。") from None
 
     def accounts(self) -> list[dict]:
-        return [row for row in self.request("GET", "/credentials").get("files", [])
+        data = self.request("GET", "/credentials")
+        if not isinstance(data, dict) or not isinstance(data.get("files"), list) or not all(
+            isinstance(row, dict) and row.get("name") for row in data["files"]
+        ):
+            raise ValueError("引擎返回的成员列表不完整，请刷新后重试。")
+        return [row for row in data["files"]
                 if row.get("provider", row.get("type")) == "codex" and not row.get("runtime_only")]
 
     def quota(self, row: dict) -> dict:
@@ -816,7 +823,33 @@ class PoolClient:
         except (json.JSONDecodeError, TypeError):
             raise ValueError("额度服务未返回有效 JSON，请检查网络后重试。") from None
 
-    def apply_scheduling(self, pool: dict, rows=None, cancelled=lambda: False) -> list[dict]:
+    def saved_api_providers(self) -> dict:
+        groups = self.request("GET", "/config/api-keys")
+        effective_api_keys(groups)
+        # v8 injects the diagnostic auth_index on reads. It is not a config field.
+        for entries in groups.values():
+            for entry in entries:
+                for key in entry["keys"]:
+                    key.pop("auth_index", None)
+        return groups
+
+    def confirm_api_providers(self, expected: dict, cancelled=lambda: False) -> None:
+        # v8 GET projects the on-disk YAML. v0 GET exposes the engine's in-memory
+        # config, which can still be on the preceding revision during a hot reload.
+        expected_keys = effective_api_keys(expected)
+        if self.saved_api_providers() != expected:
+            raise ValueError("引擎保存的 API 线路与所选配置不一致，请重新应用。")
+        deadline = time.monotonic() + 3
+        while not cancelled():
+            actual = self.request("GET", "/config", runtime_config=True)
+            if effective_api_keys(actual, runtime=True) == expected_keys:
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.1)
+        raise ValueError("引擎尚未确认 API 线路变更，请重新应用。")
+
+    def apply_scheduling(self, pool: dict, rows=None, cancelled=lambda: False, *, force_providers=False) -> list[dict]:
         routing = routing_config(pool)
         rows = self.accounts() if rows is None else rows
         changes = []
@@ -827,13 +860,14 @@ class PoolClient:
             if any(row.get(key, 0 if key == "priority" else 1) != value for key, value in effective.items()):
                 changes.append((row, effective))
         previous = self.request("GET", "/config/routing")
-        update_providers = bool(pool.get("api_members") or self.pool.get("api_members"))
-        previous_providers = self.request("GET", "/config").get("api-keys", {}) if update_providers else None
+        update_providers = bool(force_providers or pool.get("api_members") or self.pool.get("api_members"))
+        previous_providers = self.saved_api_providers() if update_providers else None
+        expected_providers = api_providers(pool) if update_providers else None
         applied = []
         try:
             if update_providers:
                 if cancelled(): raise ValueError("调度更新已取消。")
-                self.request("PUT", "/config/api-keys", json=api_providers(pool))
+                self.request("PUT", "/config/api-keys", json=expected_providers)
             for row, fields in changes:
                 if cancelled(): raise ValueError("调度更新已取消。")
                 # Record before sending: a timeout may occur after the server commits.
@@ -841,21 +875,32 @@ class PoolClient:
                 self.request("PATCH", "/credentials/fields", json={"name": row["name"], **fields})
             if cancelled(): raise ValueError("调度更新已取消。")
             self.request("PATCH", "/config/routing", json=routing)
-        except ValueError:
+            if update_providers:
+                self.confirm_api_providers(expected_providers, cancelled)
+            confirmed_rows = self.accounts()
+        except ValueError as error:
+            rollback_failed = False
             for row in reversed(applied):
                 try:
                     self.request("PATCH", "/credentials/fields", json={"name": row["name"],
                         "priority": row.get("priority"), "weight": row.get("weight")})
                 except ValueError:
-                    pass
-            try: self.request("PUT", "/config/routing", json=previous)
-            except ValueError: pass
+                    rollback_failed = True
+            try:
+                self.request("PUT", "/config/routing", json=previous)
+            except ValueError:
+                rollback_failed = True
             if previous_providers is not None:
-                try: self.request("PUT", "/config/api-keys", json=previous_providers)
-                except ValueError: pass
+                try:
+                    self.request("PUT", "/config/api-keys", json=previous_providers)
+                    self.confirm_api_providers(previous_providers)
+                except ValueError:
+                    rollback_failed = True
+            if rollback_failed:
+                raise ValueError(f"{error} 原配置恢复情况待确认，请重新应用。") from error
             raise
         self.pool = copy.deepcopy(pool)
-        return self.accounts()
+        return confirmed_rows
 
     def models(self) -> list[str]:
         # Use credential-specific models to exclude other imported providers.
@@ -875,11 +920,19 @@ class PoolClient:
         name, data = normalize_codex_credential(path)
         self.request("POST", "/credentials", params={"name": name}, data=data)
 
-    def set_disabled(self, name: str, disabled: bool) -> None:
+    def set_disabled(self, name: str, disabled: bool) -> list[dict]:
         self.request("PATCH", "/credentials/status", json={"name": name, "disabled": disabled})
+        rows = self.accounts()
+        if not any(row["name"] == name and row.get("disabled") is disabled for row in rows):
+            raise ValueError("引擎尚未确认成员的参与状态，请刷新或重试。")
+        return rows
 
-    def remove(self, name: str) -> None:
+    def remove(self, name: str) -> list[dict]:
         self.request("DELETE", "/credentials", params={"name": name})
+        rows = self.accounts()
+        if any(row["name"] == name for row in rows):
+            raise ValueError("引擎尚未确认移出成员，请刷新或重试。")
+        return rows
 
     def begin_login(self) -> dict:
         return self.request("GET", "/oauth/auth-url", params={"provider": "codex", "is_webui": "true"})

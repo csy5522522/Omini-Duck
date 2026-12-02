@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.2-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.3-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -31,7 +31,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 ### 文件夹同步
 
 1. 双方打开「文件夹 → 添加文件夹」。接收方切到「接收文件夹」，把 6 位 ID 和 6 位验证码发给分享者。分享者在「分享文件夹」输入这两组数字，选择要共享的目录。
-2. 接收方点击「允许配对」，再接受文件夹邀请并选择保存位置。此后直接选择要共享的目录，有多台已配对设备时再选接收方。
+2. 接收方点击「允许配对」，再接受文件夹邀请并选择保存位置。默认会预览并新建一个空子目录。主动选择已有目录时，需要再次确认，因为目录中已有的文件也会发给对方。此后直接选择要共享的目录，有多台已配对设备时再选接收方。
 3. 两台电脑在线且允许同步时，任一方的修改和删除都会传到对方。待传输的修改可在重连后继续同步。同步引擎使用 [Syncthing](https://github.com/syncthing/syncthing)，文件副本保存在配对电脑上。[Syncthing 中继说明](https://docs.syncthing.net/users/relaying.html)
 
 在「设置 → 文件夹同步」可选择自动同步、按分钟间隔同步或每天定时同步。自动模式会检测变更并定期补扫。双方使用定时模式时，请让同步窗口重叠。已有共享时可点击「立即同步」，引擎按需启动，并保留下次启动偏好。关闭窗口时可以在托盘继续运行，彻底退出后暂停，下次打开工具箱会恢复已启用的同步。
@@ -41,6 +41,8 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 1. 接收方打开「远程控制」，将本机的 6 位 ID 和临时验证码发给对方。发起方输入这两组数字，点击「连接」。
 2. 接收方点击批准，本次远程桌面即在工具箱内打开。可点击「全屏」放大画面，结束时点击「断开连接」。
 3. 验证码一次有效，5 分钟到期。「更换」可获取一组新的 ID 和验证码。文件夹和远控分别使用各自页面上的邀请码。
+
+点「断开连接」后，工具箱会等待本次远控窗口所属的引擎进程退出。若其他会话仍共用该进程，页面会提示继续确认。此时可重试，或交由 RustDesk 查看会话状态。
 
 OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用 AGPL-3.0 许可证。[RustDesk 源码](https://github.com/rustdesk/rustdesk) · [许可证](https://github.com/rustdesk/rustdesk/blob/master/LICENCE) · [开源服务端配置](https://github.com/rustdesk/rustdesk-server/blob/master/docs/environment-variables.md)
 
@@ -52,6 +54,8 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 | API 配置 | 点击「添加配置」，选择 API 登录或官方登录并输入名称。选择已添加的配置，即可编辑对应的登录设置或模型。 |
 | Token 统计 | 汇总官方 `~/.codex` 与 Omini 隔离环境的 Token 消耗、缓存命中率、推理 Token、20 周活跃热力图、按模型/会话/日期/工作区明细与 CSV/JSON 导出。 |
 | 账号池 | 启动或停止服务，添加成员或 API 线路，查看额度。展开设置可调整连接与调度；「检查引擎更新」会查询 CLIProxyAPI 的 GitHub 正式版。 |
+
+停用 API 线路时，「待停用」表示选择已保存，引擎尚待确认。「已停用」表示运行中的引擎已确认。服务停止时保存的选择会在下次启动时核对。
 
 ## Antigravity 反重力
 
@@ -113,7 +117,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.2 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.3 -DeviceServicesFile $deviceServicesFile
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。

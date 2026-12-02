@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 import time
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -155,6 +156,38 @@ def api_providers(pool: dict) -> dict:
             fields["headers"] = member["headers"]
         providers[API_PROTOCOLS[member["protocol"]][1]].append(fields)
     return providers
+
+
+def effective_api_keys(providers: dict, *, runtime=False) -> list[str]:
+    """Compare v8's named groups with the running engine's flattened provider config."""
+    if not isinstance(providers, dict):
+        raise ValueError("引擎返回的 API 线路配置格式有误。")
+    entries = []
+    for _, provider, _ in API_PROTOCOLS.values():
+        openai = provider == "openai-compatibility"
+        field = provider + "-api-key" if runtime and not openai else provider
+        groups = providers.get(field)
+        if not isinstance(groups, list):
+            raise ValueError("引擎返回的 API 线路列表不完整。")
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError("引擎返回的 API 线路格式有误。")
+            if runtime and not openai:
+                keys = [group]
+            else:
+                keys = group.get("api-key-entries" if runtime else "keys")
+            if not isinstance(keys, list) or not keys:
+                raise ValueError("引擎返回的 API 线路密钥列表有误。")
+            for key in keys:
+                if not isinstance(key, dict) or not key.get("api-key"):
+                    raise ValueError("引擎返回的 API 线路密钥格式有误。")
+                # The legacy runtime view retains group names only for OpenAI compatibility.
+                entry = [provider, group.get("name") if openai else None, group.get("base-url"),
+                         key["api-key"], group.get("priority", 0), key.get("weight", 1),
+                         key.get("proxy-url") or group.get("proxy-url", ""),
+                         group.get("models", []), group.get("headers", {})]
+                entries.append(json.dumps(entry, sort_keys=True, ensure_ascii=False))
+    return sorted(entries)
 
 
 def probe_api_member(member: dict, pool_proxy="", *, generate=False) -> dict:

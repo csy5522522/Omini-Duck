@@ -464,7 +464,7 @@ class MainWindow(QMainWindow):
             self._exit_after_remote = False
             self.pending_update = None
             self.quitting = False
-            self.remote_page.status.setText("远程会话仍在运行。请先在画面内结束会话，再退出或安装更新。")
+            self.remote_page.status.setText("尚未确认远程会话已结束。请查看 RustDesk 中的会话，再退出或安装更新。")
 
 
 def main() -> None:

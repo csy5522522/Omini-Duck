@@ -2,17 +2,20 @@
 import base64
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+import sys
 import tempfile
-import tomllib
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-import remote_desktop as module
-from remote_desktop_window import _NativeWindow
+import tomllib
+from PySide6.QtWidgets import QApplication
 
+import remote_desktop as module
+from remote_desktop_window import EmbeddedRemoteDesktop, _AttachedWindow, _NativeWindow
 
 PUBLIC_KEY = base64.b64encode(b"\xff" * 32).decode("ascii")
 
@@ -264,3 +267,213 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(self.client.read_bytes(), body)
             self.assertEqual(list(self.client.parent.iterdir()), [self.client])
             self.assertTrue(all(call.args[0] == module._CLIENT_URL for call in fetch.call_args_list))
+
+
+class EmbeddedSessionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.host = EmbeddedRemoteDesktop()
+        self.addCleanup(self.host.deleteLater)
+        self.addCleanup(self.host._shutdown)
+        self.native = self.host._native = Mock()
+        self.remote = Mock()
+        self.request = self.remote.session_request.return_value = module.RemoteDesktopRequest(
+            Path(sys.executable), (Path(sys.executable),), "123456789", "relay.test:21116", "fixture"
+        )
+        self.window = _NativeWindow(71, 27, 39, "123456789 - Remote Desktop - RustDesk")
+        self.native.remote_windows.return_value = []
+        self.native.owner_exited.return_value = False
+        self.native.is_target.return_value = True
+        self.native.is_visible.return_value = True
+        self.native.close.return_value = True
+        self.native.watch_owner.return_value = 91
+        self.native.attach.side_effect = lambda window, parent: _AttachedWindow(window, parent, 0, 0, (0, 0, 90, 60))
+        self.results, self.active, self.messages = [], [], []
+        self.host.session_result.connect(self.results.append)
+        self.host.session_changed.connect(self.active.append)
+        self.host.status_changed.connect(self.messages.append)
+        self.now = 100
+        timer = patch("remote_desktop_window.monotonic", side_effect=lambda: self.now)
+        timer.start()
+        self.addCleanup(timer.stop)
+
+    def start(self):
+        self.host.start(self.remote, self.request.peer_id)
+        self.host._timer.stop()
+
+    def attach(self):
+        self.start()
+        self.native.remote_windows.return_value = [self.window]
+        self.host._poll()
+        self.assertIsNotNone(self.host._attached)
+
+    def test_failed_post_keeps_ownership_and_retry_waits_for_the_actual_gui(self):
+        self.attach()
+        self.native.close.return_value = False
+        self.host.close_session()
+        self.assertIn("未送达", self.messages[-1])
+        self.assertTrue(self.host.is_active())
+        self.assertEqual(self.results, [])
+        self.native.close.return_value = True
+        self.host.close_session()
+        self.now += 7
+        self.host._poll()
+        self.assertIn("尚未确认", self.messages[-1])
+        self.assertEqual(self.active, [True])
+        self.native.owner_exited.return_value = True
+        self.host._poll()
+        self.assertEqual(self.results, ["远程会话已断开。"])
+        self.assertEqual(self.active, [True, False])
+        self.native.close_handle.assert_called_once_with(91)
+        self.native.close.assert_called_with(self.window)
+
+    def test_cancel_before_window_waits_past_both_timeouts_and_closes_late_matching_window_once(self):
+        self.start()
+        self.host.close_session()
+        self.native.remote_windows.return_value = [_NativeWindow(72, 28, 40, "987654321 - Remote Desktop - RustDesk")]
+        self.now += 30
+        self.host._poll()
+        self.assertEqual(self.active, [True])
+        self.native.close.assert_not_called()
+        self.native.remote_windows.return_value.append(self.window)
+        self.host._poll()
+        self.host._poll()
+        self.native.close.assert_called_once_with(self.window)
+        self.native.attach.assert_not_called()
+        self.assertEqual(self.results, [])
+        self.native.owner_exited.return_value = True
+        self.host._poll()
+        self.assertIn("已断开", self.results[-1])
+
+    def test_hidden_reparented_or_reused_window_is_neither_resized_nor_closed(self):
+        self.attach()
+        for visible, matches in ((False, True), (True, False)):
+            with self.subTest(visible=visible, matches=matches):
+                self.native.is_visible.return_value = visible
+                self.native.is_target.return_value = matches
+                self.host._poll()
+                self.host.close_session()
+                self.assertTrue(self.host.is_active())
+                self.assertEqual(self.results, [])
+                self.native.close.assert_not_called()
+                self.native.resize.assert_not_called()
+        self.host.handoff()
+        self.assertIn("停止跟踪", self.results[-1])
+        self.assertNotIn("已断开", self.results[-1])
+        self.native.detach.assert_called_once()
+
+    def test_hidden_preexisting_window_is_not_claimed_when_it_reappears(self):
+        self.native.remote_windows.return_value = [self.window]
+        self.native.is_visible.return_value = False
+        self.start()
+        self.native.is_visible.return_value = True
+        self.now += 25
+        self.host._poll()
+        self.host.close_session()
+        self.host._poll()
+        self.native.watch_owner.assert_not_called()
+        self.native.close.assert_not_called()
+        self.assertTrue(self.host.is_active())
+
+    def test_ambiguous_candidates_are_never_taken_over_when_one_of_them_later_disappears(self):
+        self.start()
+        self.host.close_session()
+        other = _NativeWindow(72, 28, 40, self.window.title)
+        self.native.remote_windows.return_value = [self.window, other]
+        self.host._poll()
+        self.native.remote_windows.return_value = [other]
+        self.host._poll()
+        self.native.close.assert_not_called()
+        self.assertTrue(self.host.is_active())
+
+    def test_switched_tab_cannot_be_closed_by_switching_back_to_original_title(self):
+        self.attach()
+        self.native.is_target.return_value = False
+        self.host._poll()
+        self.native.is_target.return_value = True
+        self.host.close_session()
+        self.native.close.assert_not_called()
+        self.assertTrue(self.host.is_active())
+
+    def test_failed_embed_requests_close_but_external_shutdown_never_claims_success(self):
+        self.start()
+        self.native.remote_windows.return_value = [self.window]
+        self.native.attach.side_effect = OSError("embed failed")
+        self.host._poll()
+        self.native.close.assert_called_once_with(self.window)
+        self.assertTrue(self.host.is_active())
+        self.host._shutdown()
+        self.assertEqual(self.results, [])
+        self.assertEqual(self.active, [True])
+
+    def test_unsuccessful_handoff_keeps_tracking_the_window(self):
+        self.attach()
+        self.native.close.return_value = False
+        self.host.close_session()
+        self.native.detach.side_effect = OSError("busy")
+        self.host.handoff()
+        self.assertTrue(self.host.is_active())
+        self.assertEqual(self.results, [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 process/window evidence")
+    def test_native_hidden_window_does_not_end_session_until_its_owner_exits(self):
+        from remote_desktop_window import _Win32
+
+        if self.qt.platformName() != "windows":
+            self.skipTest("Embedding a real Win32 HWND requires the Qt Windows platform plugin.")
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "exit"
+            # The fixture emulates a shared GUI that hides its peer window
+            # on WM_CLOSE but continues running until separately released.
+            script = """
+import pathlib, sys, tkinter
+root = tkinter.Tk()
+root.geometry('1x1+0+0')
+root.title('123456789 - Remote Desktop - RustDesk')
+root.protocol('WM_DELETE_WINDOW', root.withdraw)
+def poll():
+    if pathlib.Path(sys.argv[1]).exists():
+        root.destroy()
+    else:
+        root.after(20, poll)
+root.after(20, poll)
+root.mainloop()
+"""
+            self.host._native = native = _Win32()
+            children = []
+
+            def launch(_):
+                children.append(subprocess.Popen([sys.executable, "-c", script, str(marker)]))
+                return 1  # URI launcher, deliberately different from the GUI owner
+
+            def wait_for(check):
+                deadline = time.monotonic() + 8
+                while not check():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.03)
+
+            self.remote.start_session.side_effect = launch
+            try:
+                self.start()
+                wait_for(lambda: any(native.is_visible(w.handle) for w in native.remote_windows(self.request)))
+                self.host._poll()
+                self.assertEqual(self.host._window.pid, children[0].pid)
+                self.assertEqual(native.get_parent(self.host._window.handle), int(self.host.winId()))
+                self.host.close_session()
+                wait_for(lambda: not native.is_visible(self.host._window.handle))
+                self.now += 15
+                self.host._poll()
+                self.assertTrue(self.host.is_active())
+                self.assertEqual(self.results, [])
+                self.assertFalse(native.get_parent(self.host._window.handle))
+                marker.touch()
+                children[0].wait(5)
+                self.host._poll()
+                self.assertEqual(self.results, ["远程会话已断开。"])
+            finally:
+                marker.touch()
+                for child in children:
+                    child.wait(5)

@@ -14,10 +14,78 @@ from xml.etree import ElementTree
 import psutil
 import requests
 
-from folder_pairing import FolderPairingService, _device_address, _device_id, _folder_id
+from folder_pairing import FolderPairingService, _device_address, _device_id, _folder_id, preview_receive_folder
 
 
 class FolderPairingTests(unittest.TestCase):
+    def test_receive_preview_is_one_unused_child_of_the_selected_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            for label in ("../outside", r"C:\outside", r"..\outside", "CON.txt", "LPT¹", ".stfolder",
+                          "a:b", "a\nb", "文\u202e件", "a" * 300, "", None):
+                with self.subTest(label=label):
+                    self.assertEqual(preview_receive_folder(parent, "folder-id", label), parent / "folder-id")
+            self.assertEqual(preview_receive_folder(parent, "NUL", ""), parent / "共享文件夹")
+            self.assertEqual(list(parent.iterdir()), [])
+            (parent / "项目").mkdir()
+            (parent / "项目 (2)").write_bytes(b"private")
+            self.assertEqual(preview_receive_folder(parent, "folder-id", " 项目. "), parent / "项目 (3)")
+            with self.assertRaises(ValueError):
+                preview_receive_folder(parent, "../bad", "项目")
+
+    def test_fresh_receive_checks_the_offer_config_and_exclusively_creates_the_previewed_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            service = FolderPairingService(parent / "engine")
+            peer = _device_id("A" * 56)
+            service._device_id = _device_id("B" * 56)
+            service._sync_settings = {"mode": "automatic", "manually_paused": [], "scan_interval_seconds": 60}
+            offer = {"folder_id": "work", "device_id": peer, "label": "Work"}
+            target = preview_receive_folder(parent, "work", "Work")
+            with patch.object(service, "_pending", return_value=[]) as pending, patch.object(service, "_api") as api:
+                with self.assertRaisesRegex(ValueError, "邀请"):
+                    service.accept_folder(peer, "work", target, create=True)
+                api.assert_not_called()
+                pending.return_value = [offer]
+                for identifier, path in (("work", parent / "old"), ("other", parent)):
+                    with self.subTest(identifier=identifier):
+                        api.return_value = {"folders": [{"id": identifier, "path": str(path)}]}
+                        with self.assertRaises(ValueError):
+                            service.accept_folder(peer, "work", target, create=True)
+                        self.assertFalse(target.exists())
+
+                def config(method, *args, **kwargs):
+                    self.assertEqual(method, "GET")
+                    return {"folders": [], "devices": [], "defaults": {"device": {}, "folder": {}}}
+
+                api.side_effect = config
+                with (patch.object(Path, "mkdir", side_effect=PermissionError("read-only")),
+                      self.assertRaisesRegex(ValueError, "权限")):
+                    service.accept_folder(peer, "work", target, create=True)
+                self.assertFalse(target.exists())
+                target.mkdir()
+                (target / "private").write_text("keep me")
+                with self.assertRaisesRegex(ValueError, "占用"):
+                    service.accept_folder(peer, "work", target, create=True)
+                self.assertEqual((target / "private").read_text(), "keep me")
+                self.assertFalse((parent / "Work (2)").exists())
+                self.assertTrue(all(call.args[0] == "GET" for call in api.call_args_list))
+
+                retry = preview_receive_folder(parent, "work", "Work")
+
+                def lost_reply(method, *args, **kwargs):
+                    if method == "GET":
+                        return config(method)
+                    self.assertEqual(kwargs["payload"]["folders"][0]["path"], str(retry))
+                    self.assertEqual(list(retry.iterdir()), [])
+                    (retry / "arrived").write_text("received before reply")
+                    raise RuntimeError("lost reply")
+
+                api.side_effect = lost_reply
+                with self.assertRaisesRegex(RuntimeError, "刷新共享状态"):
+                    service.accept_folder(peer, "work", retry, create=True)
+                self.assertEqual((retry / "arrived").read_text(), "received before reply")
+
     def test_normalizes_pairing_inputs_without_building_an_arbitrary_api_url(self):
         device = "P56IOI7-MZJNU2Y-IQGDREY-DM2MGTI-MGL3BXN-PQ6W5BM-TBBZ4TJ-XZWICQ2"
         self.assertEqual(_device_id(device.replace("-", "").lower()), device)
@@ -217,11 +285,12 @@ class FolderPairingIntegrationTests(unittest.TestCase):
             root = Path(directory)
             first = FolderPairingService(root / "instance-a", executable=_SYNCTHING, local_only=True)
             second = FolderPairingService(root / "instance-b", executable=_SYNCTHING, local_only=True)
-            share_a, share_b = root / "share-a", root / "share-b"
+            share_a, receive_parent = root / "share-a", root / "receive"
             share_a.mkdir()
-            share_b.mkdir()
+            receive_parent.mkdir()
+            (receive_parent / "Example").mkdir()
+            (receive_parent / "private.txt").write_text("outside this share")
             (share_a / "from-a.txt").write_text("first peer", encoding="utf-8")
-            (share_b / "from-b.txt").write_text("second peer", encoding="utf-8")
             try:
                 state_a, state_b = first.start(), second.start()
                 self.assertEqual(state_a["folders"], [])
@@ -243,7 +312,10 @@ class FolderPairingIntegrationTests(unittest.TestCase):
                 second.add_device(id_a, address=f"tcp://127.0.0.1:{first.listen_port}")
                 self.wait_for(lambda: any(row["folder_id"] == "project-files" and row["device_id"] == id_a
                                           for row in second.status()["pending"]), "pending folder offer")
-                second.accept_folder(id_a, "project-files", share_b)
+                share_b = preview_receive_folder(receive_parent, "project-files", "Example")
+                self.assertEqual(share_b, receive_parent / "Example (2)")
+                second.accept_folder(id_a, "project-files", share_b, create=True)
+                (share_b / "from-b.txt").write_text("second peer", encoding="utf-8")
                 self.wait_for(lambda: (share_a / "from-b.txt").is_file() and (share_b / "from-a.txt").is_file(),
                               "initial transfer in both directions")
                 self.assertEqual((share_a / "from-b.txt").read_text(encoding="utf-8"), "second peer")
@@ -251,6 +323,8 @@ class FolderPairingIntegrationTests(unittest.TestCase):
                 self.assertTrue(any(row["connected"] for row in first.status()["devices"]))
                 self.wait_for(lambda: all(service.status()["folders"][0]["state"] == "up-to-date"
                                           for service in (first, second)), "both peers report completion")
+                self.assertFalse((share_a / "private.txt").exists())
+                self.assertEqual(list((receive_parent / "Example").iterdir()), [])
 
                 with self.assertRaisesRegex(ValueError, "另一个目录"):
                     first.pair(id_b, share_b, "project-files")

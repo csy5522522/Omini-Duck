@@ -39,7 +39,7 @@ from assistant_data import (
     AssistantState, OperationHistory, backup_credentials, history_cutoff, history_line, local_members,
     settings_fingerprint,
 )
-from api_members import (API_PROTOCOLS, api_member_rows, models_text, parse_models,
+from api_members import (API_PROTOCOLS, api_member_rows, api_providers, models_text, parse_models,
                          probe_api_member, validate_api_member, validate_api_members)
 from antigravity_panel import AntigravityContextStatus, AntigravityPluginControls
 from antigravity_plugin import (
@@ -566,6 +566,9 @@ class AiAssistantsPage(QWidget):
         self.stopping = False
         self.ready = False
         self.active_pool = None
+        self.api_routes_confirmed = False
+        self.pending_api_removals = {}
+        self.unconfirmed_accounts = set()
         self._available_engine = None
         self._running_engine_version = ""
         self.runtime = None
@@ -2047,19 +2050,33 @@ class AiAssistantsPage(QWidget):
             return
         try:
             client = self.client()
+            force_providers = bool(self.pending_api_removals)
+            self.api_routes_confirmed = False
+            self.set_accounts(self.accounts, persist=False)
             def action(worker):
                 value = remember_member_rules(pool, client.accounts())
-                rows = client.apply_scheduling(value, cancelled=worker.isInterruptionRequested)
+                rows = client.apply_scheduling(value, cancelled=worker.isInterruptionRequested,
+                                              force_providers=force_providers)
                 return value, rows
             def success(result):
+                if not self.ready or not self.is_running:
+                    return
                 value, rows = result
                 self.active_pool = copy.deepcopy(value)
+                self.api_routes_confirmed = True
+                self.pending_api_removals.clear()
+                self.unconfirmed_accounts.clear()
                 data = copy.deepcopy(self.store.data); data["pool"] = value; self.store.save(data)
                 self.set_accounts(rows)
-                self.report("已保存调度策略「" + SCHEDULING[value["strategy"]][0] + "」。引擎会自动加载，新请求随后使用新策略。")
-            self.run_action(action, success)
+                self.report("引擎已确认成员配置，调度策略为「" + SCHEDULING[value["strategy"]][0] + "」。")
+            self.run_action(action, success, self.schedule_failed)
         except ValueError as error:
-            self.report(str(error))
+            self.schedule_failed(str(error))
+
+    def schedule_failed(self, message):
+        self.api_routes_confirmed = False
+        self.set_accounts(self.accounts, persist=False)
+        self.report(f"成员配置待确认，可点击「保存并应用调度」重试。{message}", "member.apply.error")
 
     def edit_member_rule(self):
         row = self.selected_account()
@@ -2218,6 +2235,7 @@ class AiAssistantsPage(QWidget):
                 self.active_pool = copy.deepcopy(value)
                 data = copy.deepcopy(self.store.data); data["pool"] = value; self.store.save(data)
                 self.ready = True
+                self.api_routes_confirmed = True
                 self.start_timer.stop()
                 self.set_accounts(rows)
                 self.report("本地账号池已就绪，可逐个添加成员。")
@@ -2237,18 +2255,48 @@ class AiAssistantsPage(QWidget):
             return
         try:
             client = self.client()
+            check_providers = (client.pool.get("api_members") or self.store.data["pool"]["api_members"]
+                               or self.pending_api_removals)
+            def action(worker):
+                rows = client.accounts()
+                if check_providers:
+                    client.confirm_api_providers(api_providers(client.pool), worker.isInterruptionRequested)
+                return rows
             def success(rows):
+                if not self.ready or not self.is_running:
+                    return
+                self.api_routes_confirmed = True
+                self.unconfirmed_accounts.clear()
                 self.set_accounts(rows)
                 self.report(f"已刷新 {len(rows)} 个成员。", "member.refresh")
-            self.run_action(lambda _: client.accounts(), success)
+            def failed(message):
+                self.unconfirmed_accounts.update(row["name"] for row in self.accounts if not row.get("api_member"))
+                self.schedule_failed(message)
+            self.run_action(action, success, failed)
         except ValueError as error:
             self.report(str(error))
+
+    def api_member_status(self, row, current):
+        pending = "待移出" if row.get("pending_removal") else "待停用" if row.get("disabled") else "待应用"
+        if not self.is_running:
+            return pending + " · 服务未启动", "服务未启动", True
+        if not self.ready or not self.api_routes_confirmed:
+            return pending, "待确认", True
+        previous = self.active_pool["api_members"].get(row["name"])
+        if previous is None:
+            return pending, "未参与", True
+        participation = "已停用" if previous.get("disabled") else "已启用"
+        if current != previous:
+            return pending, participation, True
+        return ("已停用" if previous.get("disabled") else "已应用"), participation, False
 
     def set_accounts(self, rows, *, persist=True):
         selected = self.selected_account()
         selected_name = selected.get("name") if selected else None
         rows = [row for row in rows if not row.get("api_member")]
         rows += api_member_rows(self.store.data["pool"])
+        for row in api_member_rows({"api_members": self.pending_api_removals}):
+            rows.append({**row, "pending_removal": True})
         self.accounts = rows
         # Keep the user's preference even when non-priority modes neutralize engine priorities.
         data = copy.deepcopy(self.store.data)
@@ -2260,14 +2308,22 @@ class AiAssistantsPage(QWidget):
         self.table.blockSignals(True)
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            status = row.get("status", "")
-            if row.get("api_member"):
-                current = self.store.data["pool"]["api_members"][row["name"]]
-                applied = self.ready and self.active_pool and self.active_pool.get("api_members", {}).get(row["name"]) == current
-                status = "已停用" if row.get("disabled") else "已应用" if applied else "已保存 · 待应用" if self.is_running else "本地已保存 · 服务未启动"
-            status = {"ready": "就绪", "active": "可用", "error": "需检查", "disabled": "已停用"}.get(status, status)
-            if row.get("unavailable"):
+            current = self.store.data["pool"]["api_members"].get(row["name"])
+            disabled = row.get("disabled", False)
+            participation = "已停用" if disabled else "已启用"
+            status = {"ready": "就绪", "active": "可用", "error": "需检查", "disabled": "已停用"}.get(
+                row.get("status"), row.get("status", ""))
+            if row.get("unavailable") and not disabled:
                 status = "等待恢复 / 额度冷却"
+            if row.get("api_member"):
+                status, participation, row["pending_apply"] = self.api_member_status(row, current)
+            elif not self.ready or row.get("offline"):
+                participation = "服务未启动" if not self.is_running else "待确认"
+                status = f"待停用 · {participation}" if disabled else participation
+            elif row["name"] in self.unconfirmed_accounts:
+                status = participation = "待确认"
+            elif disabled:
+                status = "已停用"
             rule = member_rule(self.store.data["pool"], row)
             snapshot = self.quotas.get(row.get("name"))
             five, five_tip = quota_cell(snapshot, "five_hour")
@@ -2276,10 +2332,10 @@ class AiAssistantsPage(QWidget):
                 five = weekly = "—"
                 five_tip = weekly_tip = "API Key 线路的用量请在上游控制台查看。"
             check = self.api_checks.get(row["name"], {}) if row.get("api_member") else {}
-            if check and check.get("fingerprint") != settings_fingerprint(self.store.data["pool"]["api_members"][row["name"]]):
+            if check and (row.get("pending_removal") or check.get("fingerprint") != settings_fingerprint(current)):
                 check = {}
             values = (row.get("email") or row.get("label") or row.get("id", "—"), status, five, weekly,
-                      rule["priority"], rule["weight"], "已停用" if row.get("disabled") else "已启用",
+                      rule["priority"], rule["weight"], participation,
                       API_PROTOCOLS[row["protocol"]][0] if row.get("api_member") else "Codex OAuth",
                       ", ".join(m["alias"] for m in row.get("models", [])) if row.get("api_member") else "自动读取",
                       (("通过" if check.get("ok") else "需检查") + f" · {check.get('latency_ms', 0)} ms") if check else "未检查" if row.get("api_member") else "—")
@@ -2451,6 +2507,9 @@ class AiAssistantsPage(QWidget):
         row = self.selected_account()
         if row:
             if row.get("api_member"):
+                if self.ready and row.get("pending_apply"):
+                    self.apply_schedule()
+                    return
                 value = copy.deepcopy(self.store.data["pool"]["api_members"][row["name"]])
                 value["disabled"] = not value.get("disabled", False)
                 self.save_api_member(row["name"], value)
@@ -2458,12 +2517,19 @@ class AiAssistantsPage(QWidget):
             client = self.client()
             def action(_):
                 backup_credentials(self.root)
-                client.set_disabled(row["name"], not row.get("disabled", False))
-                return client.accounts()
+                return client.set_disabled(row["name"], not row.get("disabled", False))
             def success(rows):
+                if not self.ready or not self.is_running:
+                    return
+                self.unconfirmed_accounts.discard(row["name"])
                 self.set_accounts(rows)
                 self.report(("已启用成员：" if row.get("disabled") else "已停用成员：") + str(row.get("email") or row["name"]) + "。", "member.toggle")
-            self.run_action(action, success)
+            self.run_action(action, success, lambda message: self.member_change_failed(row["name"], message))
+
+    def member_change_failed(self, name, message):
+        self.unconfirmed_accounts.add(name)
+        self.set_accounts(self.accounts, persist=False)
+        self.report(message, "member.change.error")
 
     def remove_account(self):
         row = self.selected_account()
@@ -2478,12 +2544,14 @@ class AiAssistantsPage(QWidget):
         client = self.client()
         def action(_):
             backup_credentials(self.root)
-            client.remove(row["name"])
-            return client.accounts()
+            return client.remove(row["name"])
         def success(rows):
+            if not self.ready or not self.is_running:
+                return
+            self.unconfirmed_accounts.discard(row["name"])
             self.set_accounts(rows)
             self.report("已移出成员：" + str(row.get("email") or row["name"]) + "；移出前已保存加密备份。", "member.remove")
-        self.run_action(action, success)
+        self.run_action(action, success, lambda message: self.member_change_failed(row["name"], message))
 
     def edit_api_member(self, editing=False):
         row = self.selected_account() if editing else None
@@ -2511,13 +2579,18 @@ class AiAssistantsPage(QWidget):
 
     def remove_api_member(self, name):
         try:
+            if name in self.pending_api_removals:
+                self.apply_schedule()
+                return
             data = copy.deepcopy(self.store.data)
             member = data["pool"]["api_members"].pop(name)
             data["pool"].get("member_rules", {}).pop(name, None)
             self.store.save(data)
+            if self.ready:
+                self.pending_api_removals[name] = member
             self.api_checks.pop(name, None)
             self.set_accounts(self.accounts)
-            self.report("已移出 API 线路：" + member["label"] + "。", "member.api.remove")
+            self.report(("等待引擎确认移出：" if self.ready else "已移出本地 API 线路：") + member["label"] + "。", "member.api.remove")
             if self.ready: self.apply_schedule()
         except (KeyError, ValueError, OSError, RuntimeError) as error:
             self.report(str(error))
@@ -2542,8 +2615,10 @@ class AiAssistantsPage(QWidget):
         busy = self.worker is not None
         self.update_codex_api_controls()
         running = self.is_running
-        selected = self.selected_account() is not None
-        api_selected = selected and self.selected_account().get("api_member", False)
+        row = self.selected_account() or {}
+        selected = bool(row)
+        api_selected = bool(row.get("api_member"))
+        editable = selected and not row.get("pending_removal")
         for field in (self.port, self.pool_proxy):
             field.setEnabled(not running and not busy and not self.stopping)
         self.strategy.setEnabled(not busy and not self.stopping and (not running or self.ready))
@@ -2562,16 +2637,18 @@ class AiAssistantsPage(QWidget):
         self.login_button.setEnabled(self.ready and not busy and not login_active and not self.stopping)
         self.cancel_button.setEnabled(login_active and not busy and not self.stopping)
         self.reopen_login.setEnabled(login_active and not self.stopping)
-        self.toggle_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
-        self.remove_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
+        member_actions = not busy and not self.stopping and (self.ready or api_selected and not running)
+        self.toggle_button.setEnabled(member_actions and editable)
+        self.toggle_button.setText("重试应用" if self.ready and api_selected and row.get("pending_apply") else "启用 / 停用")
+        self.remove_button.setEnabled(member_actions and selected)
         self.quota_button.setEnabled(self.ready and selected and not api_selected and not busy and not self.stopping)
         self.all_quotas_button.setEnabled(self.ready and any(not row.get("api_member") for row in self.accounts) and not busy and not self.stopping)
         self.add_api_button.setEnabled(not busy and not self.stopping and (not running or self.ready))
         for button in (self.edit_api_button, self.check_api_button, self.verify_api_button):
-            button.setEnabled(api_selected and not busy and not self.stopping and (not running or self.ready))
-        self.member_rule_button.setEnabled(selected and not busy and not self.stopping)
-        self.prefer_button.setEnabled(selected and not busy and not self.stopping
-                                     and not self.selected_account().get("disabled", False))
+            button.setEnabled(api_selected and editable and member_actions)
+        self.member_rule_button.setEnabled(editable and not busy and not self.stopping and (not running or self.ready))
+        self.prefer_button.setEnabled(self.member_rule_button.isEnabled() and not row.get("disabled")
+                                     and not (running and (row.get("pending_apply") or row.get("name") in self.unconfirmed_accounts)))
         ag_profile = self.profiles["antigravity"]
         for button in (
             self.antigravity_plugin_controls.install_button,
@@ -2646,6 +2723,9 @@ class AiAssistantsPage(QWidget):
             self.lock.unlock()
             self.lock = None
         self.active_pool = None
+        self.api_routes_confirmed = False
+        self.pending_api_removals.clear()
+        self.unconfirmed_accounts.clear()
 
     def stop_pool(self, *, remember=True):
         self._stop_requested = True

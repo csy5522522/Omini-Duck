@@ -123,15 +123,29 @@ class DevicePageTests(unittest.TestCase):
         self.assertTrue(page.pending_box.isVisible())
         self.assertEqual(page.pending.count(), 1)
         page.pending.setCurrentRow(0)
+        with (patch.object(QFileDialog, "getExistingDirectory", return_value=""),
+              patch.object(QMessageBox, "question") as confirm):
+            page.accept_button.click()
+            confirm.assert_not_called()
+        original = self.root / "接收示例"
+        original.mkdir()
+        marker = original / "already-here.txt"
+        marker.write_text("private")
+        target = self.root / "接收示例 (2)"
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.root)):
-            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm:
                 page.accept_button.click()
+                self.assertIn(str(target), confirm.call_args.args[2])
+                self.assertIn("双向同步", confirm.call_args.args[2])
+            self.assertFalse(target.exists())
             service.accept_folder.assert_not_called()
             with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
                 page.accept_button.click()
         self.wait_ready(page)
         service.add_device.assert_not_called()
-        service.accept_folder.assert_called_once_with("PEER", "receive", self.root, label="接收示例")
+        service.accept_folder.assert_called_once_with("PEER", "receive", target, label="接收示例", create=True)
+        self.assertIn(str(target), page.status.text())
+        self.assertEqual(marker.read_text(), "private")
 
         page.folders.setCurrentRow(0)
         self.assertTrue(page.folder_action_row.isVisible())
@@ -151,6 +165,45 @@ class DevicePageTests(unittest.TestCase):
             page.remove_button.click()
         self.wait_ready(page)
         service.remove_folder.assert_called_once_with("work")
+
+    def test_receiving_into_existing_directory_requires_explicit_menu_choice_and_confirmation(self):
+        service = Mock()
+        service.status.return_value = self.sync_snapshot(
+            devices=[{"id": "PEER", "name": "同事的电脑"}],
+            pending=[{"device_id": "PEER", "folder_id": "offered", "label": "项目"}],
+        )
+        page = self.show_page(SyncthingPage, "FolderPairingService", service)
+        page._apply_snapshot(service.status.return_value)
+        page.pending.setCurrentRow(0)
+        self.assertEqual(page.accept_button.text(), "接收到新文件夹")
+        action, = page.accept_button.menu().actions()
+        self.assertEqual(action.text(), "使用已有目录…")
+        marker = self.root / "已有文件.txt"
+        marker.write_text("keep", encoding="utf-8")
+        answers = iter((QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes))
+        prompts = []
+
+        def respond(dialog):
+            self.assertEqual(dialog.standardButton(dialog.defaultButton()), QMessageBox.StandardButton.Cancel)
+            self.assertEqual(dialog.textFormat(), Qt.TextFormat.PlainText)
+            prompts.append(dialog.text())
+            return next(answers)
+
+        with patch.object(QMessageBox, "exec", respond), patch.object(
+            QFileDialog, "getExistingDirectory", side_effect=["", str(self.root), str(self.root)]
+        ):
+            action.trigger()
+            self.assertEqual(prompts, [])
+            action.trigger()
+            self.assertEqual(len(prompts), 1)
+            for detail in ("同事的电脑", "PEER", str(self.root.resolve()), "已有的文件可能会发送", "删除也会同步"):
+                self.assertIn(detail, prompts[0])
+            service.accept_folder.assert_not_called()
+            self.assertEqual(list(self.root.iterdir()), [marker])
+            action.trigger()
+        self.wait_ready(page)
+        service.accept_folder.assert_called_once_with("PEER", "offered", self.root.resolve(), label="项目", create=False)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def test_receiver_uses_one_code_and_explicitly_approves_the_device(self):
         service = Mock()
@@ -443,10 +496,22 @@ class DevicePageTests(unittest.TestCase):
             with patch.object(page.host, "is_active", return_value=True):
                 page.disconnect_button.click()
                 self.assertIsNotNone(page.host._close_requested_at)
+            page.host.close_stalled.emit()
+            self.assertTrue(page.session.isVisible() and page.handoff_button.isVisible())
+            with patch.object(page.host, "handoff") as handoff, patch.object(
+                QMessageBox, "question", side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+            ):
+                page.handoff_button.click()
+                handoff.assert_not_called()
+                page.handoff_button.click()
+                handoff.assert_called_once()
             page.host._close_requested_at = None
             page.host.session_changed.emit(False)
+            page.host.session_result.emit("远程会话已断开。")
             self.assertTrue(page.home.isVisible())
             self.wait_until(lambda: invites.issue.call_count == 2 and page._worker is None)
+            self.assertTrue(page.session_result.isVisible())
+            self.assertEqual(page.session_result.text(), "远程会话已断开。")
         backend.open_client.assert_not_called()
 
     def test_ominidesk_confirms_changes_to_existing_receiver_settings(self):

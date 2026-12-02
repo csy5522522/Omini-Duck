@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
-from dataclasses import dataclass
 import os
 import sys
+from ctypes import wintypes
+from dataclasses import dataclass
 from time import monotonic
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
 from remote_desktop import RemoteDesktop, RemoteDesktopRequest
-
 
 _REMOTE_SUFFIX = " - Remote Desktop - RustDesk"
 _GWL_STYLE = -16
@@ -60,6 +59,12 @@ class _AttachedWindow:
     bounds: tuple[int, int, int, int]
 
 
+class _AttachRollbackError(OSError):
+    def __init__(self, attached: _AttachedWindow):
+        super().__init__("远程窗口的原有样式尚未恢复。")
+        self.attached = attached
+
+
 def _bind(dll, name, result, *arguments):
     function = getattr(dll, name)
     function.restype = result
@@ -101,6 +106,7 @@ class _Win32:
         self.get_image = _bind(kernel, "QueryFullProcessImageNameW", boolean, wintypes.HANDLE, dword,
                                wintypes.LPWSTR, point)
         self.close_handle = _bind(kernel, "CloseHandle", boolean, wintypes.HANDLE)
+        self.wait_process = _bind(kernel, "WaitForSingleObject", dword, wintypes.HANDLE, dword)
 
     def _process_image(self, pid: int) -> str:
         process = self.open_process(0x1000, False, pid)
@@ -113,33 +119,53 @@ class _Win32:
         finally:
             self.close_handle(process)
 
-    def visible_remote_windows(self, request: RemoteDesktopRequest) -> list[_NativeWindow]:
+    def title(self, handle: int) -> str:
+        value = ctypes.create_unicode_buffer(2048)
+        self.get_title(handle, value, len(value))
+        return value.value
+
+    def remote_windows(self, request: RemoteDesktopRequest) -> list[_NativeWindow]:
         allowed = {_image_key(path) for path in request.images}
         images = {}
         windows = []
 
         @self.enum_callback
         def visit(handle, _):
-            if not self.is_visible(handle):
-                return True
-            title = ctypes.create_unicode_buffer(2048)
-            self.get_title(handle, title, len(title))
-            if not title.value.endswith(_REMOTE_SUFFIX):
+            title = self.title(handle)
+            if not title.endswith(_REMOTE_SUFFIX):
                 return True
             pid = wintypes.DWORD()
             thread = self.get_thread(handle, ctypes.byref(pid))
             if pid.value not in images:
                 images[pid.value] = self._process_image(pid.value)
             if images[pid.value] in allowed:
-                windows.append(_NativeWindow(handle, pid.value, thread, title.value))
+                windows.append(_NativeWindow(handle, pid.value, thread, title))
             return True
 
-        self.enum_windows(visit, 0)
+        if not self.enum_windows(visit, 0):
+            raise OSError("未能检查远程引擎窗口。")
         return windows
 
     def owns(self, window: _NativeWindow) -> bool:
         pid = wintypes.DWORD()
         return self.get_thread(window.handle, ctypes.byref(pid)) == window.thread and pid.value == window.pid
+
+    def watch_owner(self, window: _NativeWindow):
+        # Keep a real process handle: the URI launcher can hand off to an
+        # existing GUI, and both its numeric PID and HWND can be recycled.
+        handle = self.open_process(0x00100000, False, window.pid)  # SYNCHRONIZE only
+        if handle and not self.owns(window):
+            self.close_handle(handle)
+            return None
+        return handle
+
+    def owner_exited(self, handle) -> bool:
+        return self.wait_process(handle, 0) == 0  # WAIT_OBJECT_0
+
+    def is_target(self, window: _NativeWindow, request: RemoteDesktopRequest, parent: int) -> bool:
+        current = _NativeWindow(window.handle, window.pid, window.thread, self.title(window.handle))
+        return (self.owns(window) and current.matches(request)
+                and (self.get_parent(window.handle) or 0) == parent)
 
     def is_visible(self, handle: int) -> bool:
         # WS_VISIBLE tracks RustDesk hiding its own window, even when a stacked
@@ -172,7 +198,10 @@ class _Win32:
             self._parent(handle, parent)
             self.resize(attached, _SWP_FRAMECHANGED)
         except OSError:
-            self.detach(attached)
+            try:
+                self.detach(attached, rollback=True)
+            except OSError:
+                raise _AttachRollbackError(attached) from None
             raise
         return attached
 
@@ -199,17 +228,21 @@ class _Win32:
         flags = _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS | extra_flags
         self.position(handle, None, -margin_x, -margin_y, width, height, flags)
 
-    def detach(self, attached: _AttachedWindow) -> None:
+    def detach(self, attached: _AttachedWindow, *, rollback: bool = False) -> None:
         window = attached.window
         if not self.owns(window):
             return
         handle = window.handle
-        if self.get_parent(handle) == attached.parent:
-            self._parent(handle, 0)
+        in_host = self.get_parent(handle) == attached.parent
+        if not in_host and not rollback:
+            # RustDesk moved its window. It owns the new parent's styling.
+            return
         # Preserve whether RustDesk intentionally hid the session on close.
         current_visibility = self.get_style(handle, _GWL_STYLE) & _WS_VISIBLE
         self._style(handle, _GWL_STYLE, (attached.style & ~_WS_VISIBLE) | current_visibility)
         self._style(handle, _GWL_EXSTYLE, attached.ex_style)
+        if in_host:
+            self._parent(handle, 0)
         flags = _SWP_FRAMECHANGED | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS
         self.position(handle, None, *attached.bounds, flags)
 
@@ -237,6 +270,7 @@ class EmbeddedRemoteDesktop(QWidget):
     status_changed = Signal(str)
     session_changed = Signal(bool)
     close_stalled = Signal()
+    session_result = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -245,9 +279,15 @@ class EmbeddedRemoteDesktop(QWidget):
         self.setObjectName("embeddedRustDesk")
         self._native = _Win32() if sys.platform == "win32" else None
         self._request: RemoteDesktopRequest | None = None
+        self._existing_windows: set[tuple[int, int, int]] = set()
+        self._window: _NativeWindow | None = None
+        self._owner_handle = None
+        self._window_changed = False
         self._attached: _AttachedWindow | None = None
         self._launched_at = 0.0
         self._close_requested_at: float | None = None
+        self._close_attempted = False
+        self._problem = ""
         self._timer = QTimer(self)
         self._timer.setInterval(125)
         self._timer.timeout.connect(self._poll)
@@ -263,80 +303,178 @@ class EmbeddedRemoteDesktop(QWidget):
         if self.is_active():
             raise ValueError("请先结束当前远程会话。")
         request = remote.session_request(peer_id)
-        if self._native.visible_remote_windows(request):
+        existing = self._native.remote_windows(request)
+        if any(self._native.is_visible(window.handle) for window in existing):
             raise ValueError("远程引擎已有独立会话，请先结束原有会话。")
         remote.start_session(request)
+        self._existing_windows = {window.key for window in existing}
         self._request = request
         self._launched_at = monotonic()
-        self._timer.start()
+        self._timer.start(125)
         self.session_changed.emit(True)
         self.status_changed.emit("正在打开远程会话，请等待对方确认请求。")
 
     def close_session(self) -> None:
-        if not self.is_active() or self._close_requested_at is not None:
+        if not self.is_active() or (self._close_requested_at is not None and not self._problem):
             return
-        if self._attached and not self._native.close(self._attached.window):
-            self._finish("远程会话已关闭。")
-            return
+        self._problem = ""
+        self._close_attempted = False
         self._close_requested_at = monotonic()
-        self.status_changed.emit("正在结束远程会话。")
+        self.status_changed.emit("正在断开，等待远程引擎确认。")
+        if self._window is not None:
+            self._post_close()
+
+    def _post_close(self) -> None:
+        self._close_attempted = True
+        parent = self._attached.parent if self._attached else 0
+        if self._owner_handle and not self._native.is_target(self._window, self._request, parent):
+            self._window_changed = True
+        if self._window_changed or not self._owner_handle or not self._native.is_visible(self._window.handle):
+            self._stall("当前会话窗口已变化。请在 RustDesk 中查看并结束对应会话。")
+        elif not self._native.close(self._window):
+            self._stall("断开请求未送达。请重试，或在 RustDesk 中结束对应会话。")
+        else:
+            self._problem = ""
+            self._close_requested_at = monotonic()
+            self.status_changed.emit("断开请求已送达，等待远程引擎确认。")
+
+    def _stall(self, message: str) -> None:
+        if self._problem != message:
+            self._problem = message
+            self.status_changed.emit(message)
+            self.close_stalled.emit()
+        self._timer.setInterval(500)
+
+    def _release(self) -> None:
+        self._timer.stop()
+        if self._owner_handle:
+            self._native.close_handle(self._owner_handle)
+        self._owner_handle = None
+        self._window_changed = False
+        self._window = None
+        self._attached = None
+        self._request = None
+        self._existing_windows.clear()
+        self._close_requested_at = None
+        self._close_attempted = False
+        self._problem = ""
 
     def _finish(self, message: str) -> None:
-        self._timer.stop()
-        if self._attached is not None:
+        self._release()
+        self.status_changed.emit(message)
+        self.session_changed.emit(False)
+        self.session_result.emit(message)
+
+    def handoff(self) -> None:
+        if not self.is_active():
+            return
+        if self._owner_handle and self._native.owner_exited(self._owner_handle):
+            self._finish("远程会话已断开。")
+            return
+        if self._attached:
             try:
                 self._native.detach(self._attached)
             except OSError:
-                if self._native.owns(self._attached.window):
-                    message = "已结束远程会话。远程引擎正在恢复自己的窗口。"
-        self._attached = None
-        self._request = None
-        self._close_requested_at = None
-        self.status_changed.emit(message)
-        self.session_changed.emit(False)
+                self._stall("窗口还在工具箱内。请在会话画面内断开，再重试。")
+                return
+        # A deliberate handoff is distinct from confirmation, including when
+        # the engine may still be opening a delayed window.
+        self.close_stalled.emit()
+        self._finish("工具箱已停止跟踪。连接状态请在 RustDesk 中确认。")
 
     def _poll(self) -> None:
-        if self._attached is not None:
-            window = self._attached.window
-            if not self._native.owns(window) or not self._native.is_visible(window.handle):
-                self._finish("远程会话已结束。")
-            elif self._close_requested_at is not None and monotonic() - self._close_requested_at >= _CLOSE_TIMEOUT:
-                self._close_requested_at = None
-                self.status_changed.emit("远程引擎仍在结束会话，请查看画面内的提示。")
-                self.close_stalled.emit()
-            else:
-                self._native.resize(self._attached)
+        if self._request is None:
             return
-
-        candidates = [window for window in self._native.visible_remote_windows(self._request)
-                      if window.matches(self._request)]
-        if len(candidates) == 1:
-            window = candidates[0]
+        if self._owner_handle and self._native.owner_exited(self._owner_handle):
+            self._finish("远程会话已断开。")
+            return
+        if self._attached and not self._native.is_target(self._window, self._request, self._attached.parent):
+            # A Flutter window can switch tabs or be reparented. Once it has
+            # belonged to another view, closing it could close other tabs.
+            self._window_changed = True
+        if (self._attached and not self._native.is_visible(self._window.handle)
+                and self._native.is_target(self._window, self._request, self._attached.parent)):
+            # Restore a hidden Flutter subwindow so RustDesk can tear down its
+            # own window hierarchy. Keep the owner handle and keep waiting.
+            try:
+                self._native.detach(self._attached)
+            except OSError:
+                self._stall("远程窗口正在恢复。请查看 RustDesk 中的会话。")
+            else:
+                self._attached = None
+                if self._close_requested_at is None:
+                    self._stall("会话画面已隐藏。工具箱正在等待引擎确认断开。")
+        if self._window is None:
+            try:
+                candidates = [window for window in self._native.remote_windows(self._request)
+                              if window.key not in self._existing_windows and window.matches(self._request)
+                              and self._native.is_visible(window.handle)]
+            except OSError:
+                self._stall("暂时未能查看远程引擎窗口。工具箱将继续检查。")
+                return
+            if len(candidates) > 1:
+                self._existing_windows.update(window.key for window in candidates)
+                self._stall("发现多个对应的窗口。请在 RustDesk 中选择并结束此次会话。")
+                return
+            if not candidates:
+                if ((self._close_requested_at is not None and monotonic() - self._close_requested_at >= _CLOSE_TIMEOUT)
+                        or monotonic() - self._launched_at >= _WINDOW_TIMEOUT):
+                    self._stall("尚未确认对应的会话窗口。工具箱将继续等待，请同时查看 RustDesk。")
+                return
+            window = self._window = candidates[0]
+            self._owner_handle = self._native.watch_owner(window)
+            if not self._owner_handle:
+                self._stall("未能跟踪远程引擎。请在 RustDesk 中查看并结束此次会话。")
+                return
             if self._close_requested_at is not None:
-                self._native.close(window)
-                self._finish("已取消打开远程会话。")
+                self._post_close()
+                return
+            if not self._native.is_target(window, self._request, 0):
+                self._stall("会话窗口已移动。请在 RustDesk 中查看并结束对应会话。")
                 return
             try:
                 self._attached = self._native.attach(window, int(self.winId()))
-            except OSError:
-                self._native.close(window)
-                self._finish("远程会话窗口未能嵌入，请结束会话后重试。")
+            except OSError as error:
+                if isinstance(error, _AttachRollbackError):
+                    self._attached = error.attached
+                self.close_session()
+                if not self._problem:
+                    self.status_changed.emit("画面未能嵌入，正在等待远程引擎确认断开。")
                 return
+            self._problem = ""
             self.status_changed.emit("OminiDesk 会话画面已打开。连接状态和批准请求显示在画面中。")
-        elif monotonic() - self._launched_at >= _WINDOW_TIMEOUT:
-            self._finish("未找到对应的远程会话窗口，请重试。")
+        elif self._close_requested_at is not None:
+            if not self._close_attempted:
+                self._post_close()
+            elif not self._problem and monotonic() - self._close_requested_at >= _CLOSE_TIMEOUT:
+                self._stall("尚未确认断开。请查看会话内的提示，或在 RustDesk 中结束对应会话后重试。")
+        elif self._attached:
+            if not self._window_changed and self._native.is_visible(self._window.handle):
+                self._native.resize(self._attached)
+            else:
+                self._stall("会话画面已隐藏或移动。工具箱正在等待引擎确认断开。")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._attached is not None and self._native.owns(self._attached.window):
+        if (self._attached and not self._window_changed
+                and self._native.is_target(self._window, self._request, self._attached.parent)):
             self._native.resize(self._attached)
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
-        if self._attached is not None:
+        if (self._attached and not self._window_changed
+                and self._native.is_target(self._window, self._request, self._attached.parent)):
             self._native.focus(self._attached.window)
 
     def _shutdown(self) -> None:
         if self.is_active():
             self.close_session()
-            self._finish("远程会话已结束。")
+            self.close_stalled.emit()
+            # aboutToQuit also runs during externally forced Qt shutdown. A
+            # timer cannot confirm anything once the event loop has stopped.
+            if self._attached:
+                try:
+                    self._native.detach(self._attached)
+                except OSError:
+                    pass
+            self._release()

@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -151,19 +152,44 @@ class ApiMemberTests(unittest.TestCase):
 
     def test_provider_failure_rolls_back_configuration_and_routing(self):
         pool = core.default_settings()["pool"]
+        previous = api_providers(pool)
         pool["api_members"]["api-one"] = member()
         calls = []
-        previous = {"openai-compatibility": []}
         client = core.PoolClient(pool)
         def request(method, path, **kwargs):
             calls.append((method, path, kwargs.get("json")))
             if method == "GET":
-                return {"files": []} if path == "/credentials" else {"api-keys": previous} if path == "/config" else {"strategy": "round-robin"}
+                if path == "/config/api-keys": return previous
+                if path == "/credentials": return {"files": []}
+                if path == "/config" and kwargs.get("runtime_config"):
+                    return {key if key == "openai-compatibility" else key + "-api-key": [] for key in previous}
+                return {"strategy": "round-robin"}
             if method == "PATCH" and path == "/config/routing": raise ValueError("fixture failure")
             return {}
-        with patch.object(client, "request", side_effect=request), self.assertRaises(ValueError):
+        with patch.object(client, "request", side_effect=request), self.assertRaisesRegex(ValueError, "^fixture failure$"):
             client.apply_scheduling(pool)
-        self.assertEqual(calls[-1], ("PUT", "/config/api-keys", previous))
+        self.assertIn(("PUT", "/config/api-keys", previous), calls)
+        self.assertEqual(calls[-1], ("GET", "/config", None))
+
+    def test_disk_confirmation_alone_does_not_confirm_a_disabled_route(self):
+        pool = core.default_settings()["pool"]
+        pool["api_members"]["api-one"] = {**member(), "disabled": True}
+        client = core.PoolClient(pool)
+        desired = api_providers(pool)
+        live = {key if key == "openai-compatibility" else key + "-api-key": [] for key in desired}
+        live["openai-compatibility"] = [{"name": "api-one", "api-key-entries": [{"api-key": "fixture"}]}]
+        with patch.object(client, "request", side_effect=[desired, live]), \
+                patch("ai_assistants.time.monotonic", side_effect=[0, 5]), self.assertRaisesRegex(ValueError, "尚未确认"):
+            client.confirm_api_providers(desired)
+
+    def test_oauth_acknowledgement_requires_matching_live_member_or_confirmed_absence(self):
+        client = core.PoolClient(core.default_settings()["pool"])
+        stale = {"files": [{"name": "one.json", "provider": "codex", "disabled": False}]}
+        for operation, reply in ((lambda: client.set_disabled("one.json", True), stale),
+                                 (lambda: client.remove("one.json"), stale),
+                                 (lambda: client.remove("one.json"), {})):
+            with patch.object(client, "request", side_effect=[{}, reply]), self.assertRaises(ValueError):
+                operation()
 
 
 @unittest.skipUnless(sys.platform == "win32" and gateway.ENGINE, "Pinned Windows gateway")
@@ -212,6 +238,15 @@ class LiveApiMemberTests(unittest.TestCase):
             self.assertTrue(all(row[2]["model"] == "upstream-model" for row in fixture.seen))
             counts = Counter(row[1]["Authorization"] for row in fixture.seen)
             self.assertEqual(counts, {"Bearer fixture-key-1": 2, "Bearer fixture-key-2": 6})
+            # Both routes publish the same alias. Confirm removal by checking
+            # which key the gateway actually forwards to this loopback upstream.
+            self.pool["api_members"]["api-2"]["disabled"] = True
+            self.client.apply_scheduling(self.pool)
+            fixture.seen.clear()
+            for _ in range(4):
+                self.client.request("POST", "/responses", management=False, json={
+                    "model": "fixture-openai", "input": [{"role": "user", "content": "test"}]})
+            self.assertEqual({row[1]["Authorization"] for row in fixture.seen}, {"Bearer fixture-key-1"})
 
 
 class ApiMemberPageTests(unittest.TestCase):
@@ -232,6 +267,8 @@ class ApiMemberPageTests(unittest.TestCase):
                 self.assertFalse(page.quota_button.isEnabled())
                 page.toggle_account()
                 self.assertTrue(page.store.data["pool"]["api_members"]["api-one"]["disabled"])
+                self.assertIn("待停用", page.table.item(0, 1).text())
+                self.assertEqual(page.table.item(0, 6).text(), "服务未启动")
                 dialog = ApiMemberDialog(page, member("responses"))
                 self.assertEqual(dialog.member_value()["models"][0]["alias"], "fixture-responses")
                 dialog.deleteLater()
@@ -240,9 +277,59 @@ class ApiMemberPageTests(unittest.TestCase):
                 try:
                     self.assertEqual(len(reloaded.accounts), 1)
                     self.assertTrue(reloaded.accounts[0]["api_member"])
+                    self.assertIn("待停用", reloaded.table.item(0, 1).text())
                     reloaded.remove_api_member("api-one")
                     self.assertEqual(reloaded.accounts, [])
                 finally:
                     reloaded.stop(); reloaded.deleteLater()
+            finally:
+                page.stop(); page.deleteLater(); self.qt.processEvents()
+
+    @unittest.skipUnless(sys.platform == "win32" and gateway.ENGINE, "Pinned Windows gateway")
+    def test_live_disable_and_remove_remain_pending_after_failure_until_retry(self):
+        import socket
+        from PySide6.QtTest import QTest
+        from ai_assistants_page import AiAssistantsPage
+        with tempfile.TemporaryDirectory() as directory:
+            page = AiAssistantsPage(Path(directory))
+            def wait_ready():
+                deadline = time.monotonic() + 12
+                while (not page.ready or page.worker is not None) and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                self.assertTrue(page.ready, page.status.text())
+                self.assertIsNone(page.worker)
+            try:
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    page.port.setValue(listener.getsockname()[1])
+                page.pool_proxy.clear()
+                page.save_api_member("api-one", member())
+                page.start_pool()
+                wait_ready()
+                page.table.selectRow(0)
+                self.assertEqual(page.table.item(0, 6).text(), "已启用")
+                with patch.object(core.PoolClient, "confirm_api_providers", side_effect=ValueError("fixture failure")):
+                    page.toggle_account()
+                    self.assertIn("待停用", page.table.item(0, 1).text())
+                    wait_ready()
+                self.assertEqual(page.table.item(0, 6).text(), "待确认")
+                self.assertEqual(page.toggle_button.text(), "重试应用")
+                self.assertFalse(page.prefer_button.isEnabled())
+                page.toggle_button.click()
+                wait_ready()
+                self.assertEqual(page.table.item(0, 1).text(), "已停用")
+                self.assertEqual(page.table.item(0, 6).text(), "已停用")
+                page.toggle_button.click()
+                wait_ready()
+                self.assertEqual(page.table.item(0, 6).text(), "已启用")
+                with patch.object(core.PoolClient, "confirm_api_providers", side_effect=ValueError("fixture failure")):
+                    page.remove_api_member("api-one")
+                    wait_ready()
+                self.assertEqual(page.table.item(0, 1).text(), "待移出")
+                self.assertFalse(page.edit_api_button.isEnabled())
+                self.assertTrue(page.remove_button.isEnabled())
+                page.apply_schedule()
+                wait_ready()
+                self.assertEqual(page.table.rowCount(), 0)
             finally:
                 page.stop(); page.deleteLater(); self.qt.processEvents()
