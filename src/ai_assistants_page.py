@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget, QSizePolicy,
 )
-from ui_layout import FlowLayout
+from ui_layout import FlowLayout, wheel_to_scroll_area
 
 from ai_assistants import (
     DESKTOP_ASSISTANTS, DESKTOP_DOWNLOAD_URLS, SCHEDULING,
@@ -87,13 +87,7 @@ def _form_scroll(content):
 
 
 def _scroll_form(widget, event):
-    parent = widget.parentWidget()
-    while parent is not None:
-        if isinstance(parent, QScrollArea):
-            parent.wheelEvent(event)
-            return
-        parent = parent.parentWidget()
-    event.ignore()
+    wheel_to_scroll_area(widget, event)
 
 
 class FormComboBox(QComboBox):

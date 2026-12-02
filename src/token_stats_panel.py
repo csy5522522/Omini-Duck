@@ -19,7 +19,7 @@ from token_stats import (
     PERIOD_OPTIONS, export_usage_csv, export_usage_json, format_currency,
     format_tokens, scan_antigravity_usage, scan_codex_usage,
 )
-from ui_layout import FlowLayout
+from ui_layout import FlowLayout, wheel_to_scroll_area
 
 
 _CLIENT_EXPORT_NAMES = {
@@ -32,13 +32,7 @@ _IMPORTED_USAGE_CLIENTS = {"claude_desktop", "deepseek"}
 
 
 def _wheel_to_scroll(widget: QWidget, event) -> None:
-    parent = widget.parentWidget()
-    while parent is not None:
-        if isinstance(parent, QScrollArea):
-            parent.wheelEvent(event)
-            return
-        parent = parent.parentWidget()
-    event.ignore()
+    wheel_to_scroll_area(widget, event)
 
 
 class _StatsComboBox(QComboBox):

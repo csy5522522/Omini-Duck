@@ -1,6 +1,17 @@
 """Compact wrapping controls for native desktop pages."""
 from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtWidgets import QLayout, QSizePolicy
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QLayout, QScrollArea, QSizePolicy, QWidget
+
+
+def wheel_to_scroll_area(widget: QWidget, event: QWheelEvent) -> None:
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QScrollArea):
+            parent.wheelEvent(event)
+            return
+        parent = parent.parentWidget()
+    event.ignore()
 
 
 class FlowLayout(QLayout):
