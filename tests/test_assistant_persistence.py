@@ -8,7 +8,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -140,11 +141,49 @@ class RestartPageTests(unittest.TestCase):
                 page.codex_tabs.setCurrentWidget(page.pool_scroll)
                 page.show()
                 QTest.qWait(100)
+                self.assertTrue(page.pool_settings.isHidden())
+                self.assertTrue(page.pool_member_tools.isHidden())
+                self.assertTrue(page.pool_login_controls.isHidden())
+                self.assertTrue(all(button.isVisible() for button in (
+                    page.start_button, page.install_button, page.login_button,
+                    page.add_api_button, page.refresh_button, page.quota_button, page.all_quotas_button,
+                )))
+                self.assertTrue(page.stop_button.isHidden())
+                page.service_wanted = True
+                page.update_controls()
+                self.assertTrue(page.stop_button.isVisible() and page.stop_button.isEnabled())
+                page.stop_button.click()
+                self.assertFalse(page.service_wanted)
+                self.assertTrue(page.stop_button.isHidden())
+                self.assertEqual([i for i in range(page.table.columnCount()) if not page.table.isColumnHidden(i)],
+                                 [0, 1, 2, 3])
+                page.pool_settings_toggle.click()
+                self.assertTrue(page.port.isVisible())
+                self.assertTrue(page.pool_proxy.isVisible())
+                page.pool_settings_toggle.click()
+
+                page.login_state = "fixture-pending"
+                page.login_url.setText("https://auth.openai.com/fixture")
+                page.update_controls()
+                self.assertTrue(page.pool_login_controls.isVisible())
+                self.assertTrue(page.reopen_login.isVisible() and page.reopen_login.isEnabled())
+                self.assertTrue(page.cancel_button.isVisible() and page.cancel_button.isEnabled())
+                self.assertTrue(page.pool_member_tools.isHidden())
+                page.clear_login()
+                self.assertTrue(page.pool_login_controls.isHidden())
+
+                page.pool_member_tools_toggle.click()
+                QTest.qWait(50)
+                self.assertTrue(page.verify_api_button.isVisible())
+                self.assertTrue(all(not page.table.isColumnHidden(i) for i in range(page.table.columnCount())))
                 wide_y = page.verify_api_button.y()
                 page.resize(480, 850); QTest.qWait(100)
                 self.assertGreater(page.verify_api_button.y(), wide_y)
                 self.assertEqual(page.pool_scroll.horizontalScrollBar().maximum(), 0)
                 page.resize(1120, 850); QTest.qWait(50)
+                page.table.setColumnWidth(5, 123)
+                page.pool_member_tools_toggle.click()
+                self.assertTrue(page.table.isColumnHidden(5))
                 self.assertTrue(page.save_session())
             finally:
                 page.hide(); self.close_page(page)
@@ -153,8 +192,58 @@ class RestartPageTests(unittest.TestCase):
                 restored.resize(1120, 850); restored.show(); QTest.qWait(100)
                 self.assertIs(restored.tabs.currentWidget(), restored.codex_tabs)
                 self.assertIs(restored.codex_tabs.currentWidget(), restored.pool_scroll)
+                self.assertTrue(restored.table.isColumnHidden(5))
+                restored.pool_member_tools_toggle.click()
+                self.assertEqual(restored.table.columnWidth(5), 123)
             finally:
                 restored.hide(); self.close_page(restored)
+
+    def test_running_pool_checks_then_stages_engine_without_restarting(self):
+        release = SimpleNamespace(version="9.0.1")
+        with tempfile.TemporaryDirectory() as directory, patch.object(AiAssistantsPage, "resume_pool"):
+            root = Path(directory)
+            page = AiAssistantsPage(root)
+            try:
+                with patch.object(AiAssistantsPage, "is_running", new_callable=PropertyMock, return_value=True), \
+                        patch("ai_assistants_page.engine_path", return_value=root / "bin" / "cli-proxy-api.exe"), \
+                        patch("ai_assistants_page.engine_version", return_value="9.0.0") as version, \
+                        patch("ai_assistants_page.check_engine_update", return_value=release) as check, \
+                        patch("ai_assistants_page.install_engine_update") as install, \
+                        patch.object(page, "stop_pool") as stop:
+                    page.ready = True
+                    page._running_engine_version = "9.0.0"
+                    page.update_controls()
+
+                    def click_and_wait():
+                        self.assertTrue(page.install_button.isEnabled())
+                        page.install_button.click()
+                        deadline = time.monotonic() + 5
+                        while page.worker is not None and time.monotonic() < deadline:
+                            QTest.qWait(10)
+                        self.assertIsNone(page.worker)
+
+                    click_and_wait()
+                    check.assert_called_once()
+                    install.assert_not_called()
+                    self.assertIn("9.0.1", page.install_button.text())
+                    install.side_effect = ValueError("校验失败")
+                    click_and_wait()
+                    self.assertIn("校验失败", page.status.text())
+                    self.assertIn("9.0.1", page.install_button.text())
+
+                    def stage(*_args):
+                        version.return_value = release.version
+                        return root / "updated.exe"
+
+                    install.side_effect = stage
+                    click_and_wait()
+                    self.assertEqual(page.install_button.text(), "检查引擎更新")
+                    self.assertIn("运行中", page.engine_status.text())
+                    self.assertIn("v9.0.0", page.engine_status.text())
+                    self.assertIn("下次启动使用 v9.0.1", page.engine_status.text())
+                    stop.assert_not_called()
+            finally:
+                self.close_page(page)
 
     def test_legacy_tabs_restore_into_the_current_layout(self):
         with tempfile.TemporaryDirectory() as directory:

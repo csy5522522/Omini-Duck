@@ -89,7 +89,7 @@ def run_desktop_test(app_module):
                     assert page.codex_tabs.tabText(0) == "程序启动"
                     assert page.codex_tabs.tabText(1) == "API 配置"
                     assert page.codex_tabs.tabText(2) == "Token 统计"
-                    assert page.codex_tabs.tabText(3) == "高级设置"
+                    assert page.codex_tabs.tabText(3) == "账号池"
                     for name, tabs in page.extra_stats_tabs.items():
                         assert tabs.tabText(1) == "Token 统计"
                         assert tabs.widget(1) is page.token_stats[name]

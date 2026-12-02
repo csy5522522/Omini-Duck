@@ -58,6 +58,8 @@ class DesktopFormScrollingTests(unittest.TestCase):
                         self.assertLess(button_bottom, scroll.viewport().height())
 
                         page.codex_tabs.setCurrentWidget(page.pool_scroll)
+                        page.pool_settings_toggle.setChecked(True)
+                        page.pool_member_tools_toggle.setChecked(True)
                         QTest.qWait(40)
                         port = page.port.value()
                         page.port.setFocus()

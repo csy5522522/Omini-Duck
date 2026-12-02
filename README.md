@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.0.10-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.0.11-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -33,7 +33,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 | 程序启动 | 设置程序路径、代理和工作目录，选择官方登录、API 登录或本地账号池及所用档案，也可以收藏常用配置。 |
 | API 配置 | 点击「添加配置」，选择 API 登录或官方登录并输入名称。选择已添加的配置，即可编辑对应的登录设置或模型。 |
 | Token 统计 | 汇总官方 `~/.codex` 与 Omini 隔离环境的 Token 消耗、缓存命中率、推理 Token、20 周活跃热力图、按模型/会话/日期/工作区明细与 CSV/JSON 导出。 |
-| 高级设置 | 填写本地账号池的端口、代理和模型，管理成员、API 线路、额度和调度。启动账号池后再选择相应的启动环境。 |
+| 账号池 | 启动或停止服务，添加成员或 API 线路，查看额度。展开设置可调整连接与调度；「检查引擎更新」会查询 CLIProxyAPI 的 GitHub 正式版。 |
 
 ## Antigravity 反重力
 
@@ -88,14 +88,14 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-安装依赖后也可双击 `Start-Omini-Desktop.cmd`。本地账号池使用固定版本的 CLIProxyAPI。可从高级设置安装引擎，也可在构建时由脚本下载并验证。引擎来源与许可证位于 [tools](tools/)。
+安装依赖后也可双击 `Start-Omini-Desktop.cmd`。安装包自带经过校验的 CLIProxyAPI v8.1.11。运行中修改调度时，引擎会在后台加载新策略。在「Codex 桌面版 → 账号池」点击「检查引擎更新」，有新版时再次点击版本按钮下载。下载会校验官方 SHA-256；账号池运行期间更新，下次启动服务时使用新版。引擎来源与许可证位于 [tools](tools/)。
 
 ### 构建与验证
 
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.10
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.0.11
 ```
 
 该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。

@@ -464,7 +464,7 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         page = self.page
         self.assertEqual(
             [page.codex_tabs.tabText(i) for i in range(page.codex_tabs.count())],
-            ["程序启动", "API 配置", "Token 统计", "高级设置"],
+            ["程序启动", "API 配置", "Token 统计", "账号池"],
         )
         self.assertEqual(
             [page.antigravity_tabs.tabText(i) for i in range(page.antigravity_tabs.count())],

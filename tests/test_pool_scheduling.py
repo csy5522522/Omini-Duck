@@ -44,49 +44,97 @@ class LiveSchedulingTests(gateway.LiveGatewayTests):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import json
         import threading
+        import time
         import requests
-        seen=[]
+
+        seen = []
+
         class Upstream(BaseHTTPRequestHandler):
             def do_POST(self):
-                self.rfile.read(int(self.headers['Content-Length']))
-                seen.append(self.headers.get('Authorization'))
-                body=json.dumps({'id':'chatcmpl-test','object':'chat.completion','created':1700000000,
-                    'model':'fixture-model','choices':[{'index':0,'message':{'role':'assistant','content':'fixture reply'},'finish_reason':'stop'}],
-                    'usage':{'prompt_tokens':1,'completion_tokens':1,'total_tokens':2}}).encode()
-                self.send_response(200); self.send_header('Content-Type','application/json')
-                self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
-            def log_message(self,*_): pass
-        server=ThreadingHTTPServer(('127.0.0.1',0),Upstream)
-        thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
-        provider={'name':'local-fixture','base-url':f'http://127.0.0.1:{server.server_port}/v1',
-                  'keys':[{'api-key':'member-A','weight':1},{'api-key':'member-B','weight':3}],
-                  'models':[{'name':'fixture-model','alias':'fixture-model'}]}
-        self.config['api-keys']={'openai-compatibility':[provider]}
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(self.headers.get("Authorization"))
+                body = json.dumps({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "fixture-model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "fixture reply"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        provider = {
+            "name": "local-fixture",
+            "base-url": f"http://127.0.0.1:{server.server_port}/v1",
+            "keys": [{"api-key": "member-A", "weight": 1}, {"api-key": "member-B", "weight": 3}],
+            "models": [{"name": "fixture-model", "alias": "fixture-model"}],
+        }
+        self.config["api-keys"] = {"openai-compatibility": [provider]}
         try:
             self.start()
             with requests.Session() as session:
-                session.trust_env=False
-                def send(count):
+                session.trust_env = False
+                headers = {"Authorization": "Bearer " + self.pool["api_key"], "X-Session-ID": "same-conversation"}
+                payload = {"model": "fixture-model", "input": [{"role": "user", "content": "test"}]}
+
+                def send(count, *, deadline=None):
                     seen.clear()
                     for _ in range(count):
-                        response=session.post(self.client.base+'/v1/responses',headers={
-                            'Authorization':'Bearer '+self.pool['api_key'],'X-Session-ID':'same-conversation'},
-                            json={'model':'fixture-model','input':[{'role':'user','content':'test'}]},timeout=10)
-                        self.assertEqual(response.status_code,200,response.text)
+                        timeout = 2
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            timeout = min(timeout, remaining)
+                        response = session.post(self.client.base + "/v1/responses", headers=headers,
+                                                json=payload, timeout=timeout)
+                        self.assertEqual(response.status_code, 200, response.text)
                     return Counter(seen)
-                pool=copy.deepcopy(self.pool); pool['strategy']='balanced'
+
+                def assert_applied(strategy, expected):
+                    # Config acknowledgements only confirm persistence. Observe the
+                    # active selector via the loopback upstream before measuring it.
+                    deadline = time.monotonic() + 5
+                    observed = send(8, deadline=deadline)
+                    while observed != expected and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        observed = send(8, deadline=deadline)
+                    self.assertEqual(observed, expected, f"{strategy} did not take effect")
+                    self.assertEqual(send(8), expected)
+                    self.assertEqual(send(32), {key: count * 4 for key, count in expected.items()})
+
+                pool = {**self.pool, "strategy": "balanced"}
                 self.client.apply_scheduling(pool)
-                counts=send(8); self.assertEqual(sorted(counts.values()),[4,4])
-                pool['strategy']='weighted-round-robin'; pool['session_affinity']=False
+                assert_applied("balanced", {"Bearer member-A": 4, "Bearer member-B": 4})
+
+                pool.update(strategy="weighted-round-robin", session_affinity=False)
                 self.client.apply_scheduling(pool)
-                counts=send(8); self.assertEqual(counts['Bearer member-A'],2); self.assertEqual(counts['Bearer member-B'],6)
-                first=copy.deepcopy(provider); first.update(name='local-first',keys=[{'api-key':'member-A'}])
-                preferred=copy.deepcopy(provider); preferred.update(name='local-preferred',keys=[{'api-key':'member-B'}],priority=100)
-                self.client.request('PUT','/config/api-keys/openai-compatibility',json=[first,preferred])
-                pool['strategy']='fill-first'; self.client.apply_scheduling(pool)
-                counts=send(3); self.assertEqual(counts,{'Bearer member-B':3})
+                assert_applied("weighted-round-robin", {"Bearer member-A": 2, "Bearer member-B": 6})
+
+                first = {**provider, "name": "local-first", "keys": [{"api-key": "member-A"}]}
+                preferred = {**provider, "name": "local-preferred", "keys": [{"api-key": "member-B"}], "priority": 100}
+                self.client.request("PUT", "/config/api-keys/openai-compatibility", json=[first, preferred])
+                pool["strategy"] = "fill-first"
+                self.client.apply_scheduling(pool)
+                assert_applied("fill-first", {"Bearer member-B": 8})
         finally:
-            server.shutdown(); server.server_close(); thread.join(2)
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
 
     def test_priority_weight_and_balanced_live_updates_preserve_credentials(self):
         self.start()

@@ -93,7 +93,7 @@ def run_ai_assistants_test(app_module) -> int:
                 assert page.codex_tabs.tabText(0) == "程序启动"
                 assert page.codex_tabs.tabText(1) == "API 配置"
                 assert page.codex_tabs.tabText(2) == "Token 统计"
-                assert page.codex_tabs.tabText(3) == "高级设置"
+                assert page.codex_tabs.tabText(3) == "账号池"
                 assert not hasattr(page.profiles["codex"], "kind")
                 assert not hasattr(page, "model")
                 assert not page.is_running
@@ -145,6 +145,10 @@ def run_ai_assistants_test(app_module) -> int:
                 page.tabs.setCurrentIndex(0)
                 page.codex_tabs.setCurrentWidget(page.pool_scroll)
                 assert page.codex_tabs.currentWidget() is page.pool_scroll
+                assert page.pool_settings.isHidden() and page.pool_member_tools.isHidden()
+                assert page.pool_login_controls.isHidden()
+                assert page.start_button.isVisible() and page.login_button.isVisible() and page.quota_button.isVisible()
+                assert page.stop_button.isHidden()
                 assert not hasattr(page, "log")
                 assert page.save_session()
                 page.pool_proxy.clear()
@@ -157,6 +161,7 @@ def run_ai_assistants_test(app_module) -> int:
                     QTest.qWait(30)
                 assert page.ready, page.status.text() + page.history_view.toPlainText()
                 assert page.worker is None, "Gateway startup worker has not finished."
+                assert page.start_button.isHidden() and page.stop_button.isVisible()
                 with patch.object(page.process, "readAllStandardOutput",
                                   return_value=QByteArray(b"fixture gateway diagnostics\n")):
                     page.read_output()

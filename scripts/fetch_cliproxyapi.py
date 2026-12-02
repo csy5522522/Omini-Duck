@@ -10,7 +10,7 @@ from ai_assistants import ENGINE_VERSION, install_engine
 
 # Hash of cli-proxy-api.exe from the pinned official Windows amd64 archive.
 _WINDOWS_AMD64_BINARY = {
-    "8.0.35": "e142a8bd7c425e3c28026ffd0bf4e9774668bd60ea4a4d52c5057bd4a884738d",
+    "8.1.11": "c0d16c0a67b675dfd7640161b943d6c6eed52605a3087b4ea73bc25348811764",
 }
 
 

@@ -367,7 +367,7 @@ class PageTests(unittest.TestCase):
         self.assertIs(self.page.tabs.currentWidget(), self.page.codex_tabs)
         self.assertEqual(self.page.codex_tabs.currentIndex(), 0)
         self.assertEqual([self.page.codex_tabs.tabText(i) for i in range(self.page.codex_tabs.count())],
-                         ["程序启动", "API 配置", "Token 统计", "高级设置"])
+                         ["程序启动", "API 配置", "Token 统计", "账号池"])
         self.assertFalse(self.page.is_running)
         self.assertFalse(self.page.login_button.isEnabled())
         codex, claude = self.page.profiles["codex"], self.page.profiles["claude_desktop"]

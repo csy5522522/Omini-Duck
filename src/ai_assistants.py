@@ -1,4 +1,4 @@
-"""Per-process proxy profiles and the pinned, local CLIProxyAPI integration."""
+"""Per-process proxy profiles and local CLIProxyAPI integration."""
 from __future__ import annotations
 from project_paths import RESOURCE_ROOT
 
@@ -26,15 +26,19 @@ import requests
 
 from assistant_data import atomic_bytes, read_protected, write_protected
 from api_members import api_providers, validate_api_members
+from cli_proxy_engine import (
+    ENGINE_REPOSITORY, EngineInstallation, EngineRelease, fetch_latest_engine, find_engine,
+    install_verified_engine, version_key,
+)
 from codex_quota import USAGE_URL, parse_codex_quota
 
 
-ENGINE_VERSION = "8.0.35"
+ENGINE_VERSION = "8.1.11"
 ENGINE_SHA256 = {
-    "amd64": "175a79c47705408c4ee95ff78cafb50a0542a010d3fac333162f10f0b9dbea88",
-    "aarch64": "75dce0ae34fe1325b7461bdd6843cac7e2e72c639dac226119f14207ca2ca625",
+    "amd64": "2b6d3d4e1cd219911cb55710a89d51c9b217e695e31726e9b224403640af1e7d",
+    "aarch64": "eded1d670364b2e0d29d57018714c5f0aebbc3972f20659f2d7932b99254f5ac",
 }
-ENGINE_REPO = "https://github.com/router-for-me/CLIProxyAPI"
+ENGINE_REPO = ENGINE_REPOSITORY
 ASSISTANTS = {
     "codex": ("Codex", "https://api.openai.com/v1/models"),
     "gemini": ("Gemini CLI", "https://generativelanguage.googleapis.com/"),
@@ -590,19 +594,37 @@ def test_connection(name: str, profile: dict, timeout=10) -> dict:
             raise ValueError("连接测试失败：" + redact(str(error), [profile.get("proxy", "")])) from None
 
 
-def engine_path(root: Path) -> Path | None:
+def _installed_engine(root: Path) -> EngineInstallation | None:
     roots = [Path(root) / "bin"]
     for ancestor in Path(root).parents:
-        if ancestor.name == "account-workspaces": roots.append(ancestor.parent / "ai-assistants/bin")
+        if ancestor.name == "account-workspaces":
+            roots.append(ancestor.parent / "ai-assistants/bin")
     roots.append(RESOURCE_ROOT / "tools")
     if getattr(sys, "frozen", False):
         roots.append(Path(sys.executable).parent / "tools")
-    for directory in roots:
-        for name in ("cli-proxy-api.exe", "CLIProxyAPI.exe", "cliproxyapi.exe"):
-            path = directory / name
-            if path.is_file():
-                return path
-    return None
+    return find_engine(roots)
+
+
+def engine_path(root: Path) -> Path | None:
+    installed = _installed_engine(root)
+    return installed.path if installed is not None else None
+
+
+def engine_version(root: Path) -> str:
+    installed = _installed_engine(root)
+    return installed.version if installed is not None else ""
+
+
+def check_engine_update(root: Path, proxy="", *, cancelled=None) -> EngineRelease | None:
+    release = fetch_latest_engine(validate_proxy(proxy, allow_empty=True), cancelled=cancelled)
+    return release if version_key(release.version) > version_key(engine_version(root)) else None
+
+
+def install_engine_update(root: Path, release: EngineRelease, proxy="", progress=None, cancelled=None) -> Path:
+    return install_verified_engine(
+        Path(root) / "bin", release, validate_proxy(proxy, allow_empty=True), lambda: _installed_engine(root),
+        progress=progress, cancelled=cancelled,
+    )
 
 
 def install_engine(destination: Path, proxy="", progress=None, cancelled=None) -> Path:

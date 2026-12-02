@@ -130,7 +130,7 @@ class DesktopShellTests(unittest.TestCase):
         self.assertIs(window.content_stack.currentWidget(), window.welcome_page)
         self.assertEqual(
             [page.codex_tabs.tabText(index) for index in range(page.codex_tabs.count())],
-            ["程序启动", "API 配置", "Token 统计", "高级设置"],
+            ["程序启动", "API 配置", "Token 统计", "账号池"],
         )
         prompts = window.nav.visualItemRect(window.nav_items["prompt_library"])
         QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=prompts.center())

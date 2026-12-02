@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
 from ui_layout import FlowLayout
 
 from ai_assistants import (
-    DESKTOP_ASSISTANTS, DESKTOP_DOWNLOAD_URLS, ENGINE_VERSION, SCHEDULING,
-    AssistantStore, PoolClient, atomic_json, available_port, detect_program, engine_path, install_engine,
+    DESKTOP_ASSISTANTS, DESKTOP_DOWNLOAD_URLS, SCHEDULING,
+    AssistantStore, PoolClient, atomic_json, available_port, check_engine_update, detect_program,
+    engine_path, engine_version, install_engine_update,
     is_shell_program, launch_assistant,
     pool_config, powershell_environment, proxy_environment, redact, test_connection,
     member_rule, remember_member_rules, valid_desktop_program, validate_profile, validate_proxy,
@@ -571,6 +572,8 @@ class AiAssistantsPage(QWidget):
         self.stopping = False
         self.ready = False
         self.active_pool = None
+        self._available_engine = None
+        self._running_engine_version = ""
         self.runtime = None
         self.lock = None
         self.login_state = ""
@@ -688,7 +691,7 @@ class AiAssistantsPage(QWidget):
         )
         self.token_stats["codex"] = self.codex_token_stats
         self.codex_tabs.addTab(self.codex_token_stats, "Token 统计")
-        self.codex_tabs.addTab(self.build_pool(), "高级设置")
+        self.codex_tabs.addTab(self.build_pool(), "账号池")
 
         self.antigravity_token_stats = TokenStatsPanel(
             "antigravity",
@@ -746,7 +749,7 @@ class AiAssistantsPage(QWidget):
             subtitle = {
                 self.codex_api_scroll: "管理 Codex 的官方登录和 API 登录配置。",
                 self.codex_token_stats: "统计 Codex 本机与隔离环境的 Token 消耗、热力图与参考费用。",
-                self.pool_scroll: "管理本地账号池和成员 API 线路。",
+                self.pool_scroll: "启动本地服务、添加成员和查询账号额度。",
             }.get(self.codex_tabs.currentWidget(), subtitle)
         elif section == "antigravity":
             subtitle = (
@@ -862,8 +865,29 @@ class AiAssistantsPage(QWidget):
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         layout.setSpacing(16)
         layout.setContentsMargins(12, 6, 12, 12)
-        box = QGroupBox("本地账号池服务")
-        form = _settings_form(box)
+        box = QGroupBox("本地服务")
+        service = _settings_form(box)
+        self.engine_status = QLabel()
+        self.engine_status.setObjectName("muted")
+        self.engine_status.setWordWrap(True)
+        service.addRow(self.engine_status)
+        controls = FlowLayout(spacing=8)
+        self.start_button = _action_button("启动账号池", self.start_pool)
+        self.start_button.setObjectName("primary")
+        self.stop_button = _action_button("停止账号池", lambda: self.stop_pool())
+        self.install_button = _action_button("安装代理引擎", self.install)
+        self.pool_settings_toggle = QPushButton("连接与调度设置")
+        self.pool_settings_toggle.setCheckable(True)
+        for button in (self.start_button, self.stop_button, self.install_button, self.pool_settings_toggle):
+            controls.addWidget(button)
+        service.addRow(controls)
+
+        self.pool_settings = QWidget()
+        self.pool_settings.hide()
+        form = _settings_form(self.pool_settings)
+        service.addRow(self.pool_settings)
+        self.pool_settings_toggle.toggled.connect(self._toggle_pool_settings)
+
         pool = copy.deepcopy(self.store.data["pool"])
         pool.update(self.saved_draft.get("pool", {}))
         self.port = FormSpinBox()
@@ -912,58 +936,73 @@ class AiAssistantsPage(QWidget):
         runtime_options.addWidget(self.background)
         runtime_options.addWidget(self.resume)
         form.addRow(runtime_options)
-        controls = FlowLayout(spacing=8)
-        self.install_button = _action_button("安装代理引擎", self.install)
-        self.start_button = _action_button("保存并启动服务", self.start_pool)
-        self.start_button.setObjectName("primary")
-        self.stop_button = _action_button("停止服务", lambda: self.stop_pool())
         self.save_pool_button = _action_button("保存并应用调度", self.apply_schedule)
-        for button in (self.install_button, self.start_button, self.stop_button, self.save_pool_button):
-            controls.addWidget(button)
-        form.addRow(controls)
-        self.engine_status = QLabel()
-        self.engine_status.setObjectName("muted")
-        self.engine_status.setWordWrap(True)
-        form.addRow(self.engine_status)
+        settings_actions = FlowLayout(spacing=8)
+        settings_actions.addWidget(self.save_pool_button)
+        form.addRow(settings_actions)
         layout.addWidget(box)
+
         members_box = QGroupBox("成员与 API 线路")
         members_layout = QVBoxLayout(members_box)
         members_layout.setSpacing(10)
         members = FlowLayout(spacing=8)
-        self.login_button = _action_button("登录并添加成员", self.begin_login)
-        self.import_button = _action_button("导入账号 JSON", self.import_accounts)
-        self.refresh_button = _action_button("刷新账号", self.refresh_accounts)
-        self.toggle_button = _action_button("启用 / 停用", self.toggle_account)
-        self.remove_button = _action_button("移出账号池", self.remove_account)
-        for button in (self.login_button, self.import_button, self.refresh_button, self.toggle_button, self.remove_button):
+        self.login_button = _action_button("登录添加账号", self.begin_login)
+        self.add_api_button = _action_button("添加 API 线路", lambda: self.edit_api_member(False))
+        self.refresh_button = _action_button("刷新成员", self.refresh_accounts)
+        self.quota_button = _action_button("查询所选额度", lambda: self.query_quotas(False))
+        self.all_quotas_button = _action_button("查询全部额度", lambda: self.query_quotas(True))
+        self.pool_member_tools_toggle = QPushButton("更多成员操作")
+        self.pool_member_tools_toggle.setCheckable(True)
+        for button in (self.login_button, self.add_api_button, self.refresh_button, self.quota_button,
+                       self.all_quotas_button, self.pool_member_tools_toggle):
             members.addWidget(button)
         members_layout.addLayout(members)
-        api_tools = FlowLayout(spacing=8)
-        self.add_api_button = _action_button("添加 API / Key", lambda: self.edit_api_member(False))
+
+        self.pool_login_controls = QWidget()
+        self.pool_login_controls.hide()
+        login_layout = QVBoxLayout(self.pool_login_controls)
+        login_layout.setContentsMargins(0, 0, 0, 0)
+        login_layout.setSpacing(6)
+        login_hint = QLabel("请在浏览器登录，完成后将自动刷新成员。")
+        login_hint.setObjectName("muted")
+        login_hint.setWordWrap(True)
+        login_layout.addWidget(login_hint)
+        self.login_url = QLineEdit()
+        self.login_url.setReadOnly(True)
+        self.login_url.setAccessibleName("当前账号的登录地址")
+        login_layout.addWidget(self.login_url)
+        login_actions = FlowLayout(spacing=8)
+        self.reopen_login = _action_button("打开登录页", self.open_login_url)
+        self.cancel_button = _action_button("取消登录", self.cancel_login)
+        login_actions.addWidget(self.reopen_login)
+        login_actions.addWidget(self.cancel_button)
+        login_layout.addLayout(login_actions)
+        members_layout.addWidget(self.pool_login_controls)
+
+        self.pool_member_tools = QWidget()
+        self.pool_member_tools.hide()
+        more_layout = QVBoxLayout(self.pool_member_tools)
+        more_layout.setContentsMargins(0, 0, 0, 0)
+        more_layout.setSpacing(8)
+        more_actions = FlowLayout(spacing=8)
+        self.import_button = _action_button("导入账号 JSON", self.import_accounts)
+        self.toggle_button = _action_button("启用 / 停用", self.toggle_account)
+        self.remove_button = _action_button("移出账号池", self.remove_account)
         self.edit_api_button = _action_button("编辑 API 线路", lambda: self.edit_api_member(True))
         self.check_api_button = _action_button("检查所选线路", lambda: self.check_api_member(False))
         self.verify_api_button = _action_button("验证模型（少量用量）", lambda: self.check_api_member(True))
-        for button in (self.add_api_button, self.edit_api_button, self.check_api_button, self.verify_api_button):
-            api_tools.addWidget(button)
-        members_layout.addLayout(api_tools)
-        login_row = QHBoxLayout()
-        self.login_url = QLineEdit()
-        self.login_url.setReadOnly(True)
-        self.login_url.setPlaceholderText("添加成员时，在浏览器登录；每个成员分别登录一次")
-        login_row.addWidget(self.login_url, 1)
-        self.reopen_login = _action_button("打开登录页", self.open_login_url)
-        login_row.addWidget(self.reopen_login)
-        self.cancel_button = _action_button("取消登录", self.cancel_login)
-        login_row.addWidget(self.cancel_button)
-        members_layout.addLayout(login_row)
-        quota_tools = FlowLayout(spacing=8)
-        self.quota_button = _action_button("查询所选额度", lambda: self.query_quotas(False))
-        self.all_quotas_button = _action_button("查询全部额度", lambda: self.query_quotas(True))
         self.member_rule_button = _action_button("成员优先级 / 权重", self.edit_member_rule)
         self.prefer_button = _action_button("设为优先账号", self.prefer_account)
-        for button in (self.quota_button, self.all_quotas_button, self.member_rule_button, self.prefer_button):
-            quota_tools.addWidget(button)
-        members_layout.addLayout(quota_tools)
+        for button in (self.import_button, self.toggle_button, self.remove_button, self.edit_api_button,
+                       self.check_api_button, self.verify_api_button, self.member_rule_button, self.prefer_button):
+            more_actions.addWidget(button)
+        more_layout.addLayout(more_actions)
+        self.pool_note = QLabel("相同对外模型 ID 的成员可参与同一调度。线路检查读取模型列表，验证模型会消耗少量用量。")
+        self.pool_note.setWordWrap(True)
+        self.pool_note.setObjectName("muted")
+        more_layout.addWidget(self.pool_note)
+        members_layout.addWidget(self.pool_member_tools)
+
         self.table = QTableWidget(0, 10)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
@@ -973,10 +1012,11 @@ class AiAssistantsPage(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 250)
+        self.table.setColumnWidth(0, 226)
         header.setStretchLastSection(True)
-        for column, width in ((1, 120), (2, 160), (3, 160), (4, 65), (5, 60), (6, 75)):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive); self.table.setColumnWidth(column, width)
+        for column, width in ((1, 104), (2, 132), (3, 132), (4, 65), (5, 60), (6, 75)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(column, width)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.verticalHeader().hide()
         self.table.setMinimumHeight(152)
@@ -984,21 +1024,35 @@ class AiAssistantsPage(QWidget):
         self.table.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.table.itemSelectionChanged.connect(self.update_controls)
         members_layout.addWidget(self.table, 1)
-        self.quota_note = QLabel("额度为查询时的剩余百分比与重置时间；未返回的周期显示「未返回」。选中账号后可单独查询。")
+        self.quota_note = QLabel("额度显示上次查询的结果和重置时间。")
         self.quota_note.setWordWrap(True)
         self.quota_note.setObjectName("muted")
         members_layout.addWidget(self.quota_note)
-        self.pool_note = QLabel("登录成员与 API 线路可混合使用。相同对外模型 ID 的可用成员参与调度；API 线路保存后点击「保存并应用调度」生效。线路检查读取模型；验证模型消耗少量用量。")
-        self.pool_note.setWordWrap(True)
-        self.pool_note.setObjectName("muted")
-        members_layout.addWidget(self.pool_note)
         layout.addWidget(members_box, 1)
         for field in (self.port, self.pool_proxy, self.strategy, self.endpoint, self.login_url):
             field.setMinimumWidth(0)
         self.pool_scroll = _form_scroll(widget)
+        self._pool_column_widths = [self.table.columnWidth(column) for column in range(self.table.columnCount())]
+        self.pool_member_tools_toggle.toggled.connect(self._toggle_pool_member_tools)
+        self._toggle_pool_member_tools(False)
         self.strategy.currentIndexChanged.connect(self.schedule_changed)
         self.schedule_changed()
         return self.pool_scroll
+
+    def _toggle_pool_settings(self, expanded: bool):
+        self.pool_settings.setVisible(expanded)
+        self.pool_settings_toggle.setText("收起连接与调度设置" if expanded else "连接与调度设置")
+
+    def _toggle_pool_member_tools(self, expanded: bool):
+        self.pool_member_tools.setVisible(expanded)
+        self.pool_member_tools_toggle.setText("收起成员操作" if expanded else "更多成员操作")
+        for column in range(4, self.table.columnCount()):
+            if expanded:
+                self.table.showColumn(column)
+                self.table.setColumnWidth(column, self._pool_column_widths[column])
+            elif not self.table.isColumnHidden(column):
+                self._pool_column_widths[column] = self.table.columnWidth(column)
+                self.table.hideColumn(column)
 
     def build_history(self):
         widget = QWidget()
@@ -1058,7 +1112,10 @@ class AiAssistantsPage(QWidget):
         self.antigravity_tabs.setCurrentIndex(_ANTIGRAVITY_SECTIONS.index(ag_section))
         for column, width in enumerate(ui.get("columns", [])[:self.table.columnCount()]):
             if isinstance(width, int) and 40 <= width <= 1200:
-                self.table.setColumnWidth(column, width)
+                if self.table.isColumnHidden(column):
+                    self._pool_column_widths[column] = width
+                else:
+                    self.table.setColumnWidth(column, width)
         position = ui.get("pool_scroll", 0)
         if isinstance(position, int):
             QTimer.singleShot(0, lambda: self.pool_scroll.verticalScrollBar().setValue(position))
@@ -1144,7 +1201,8 @@ class AiAssistantsPage(QWidget):
                         "antigravity_section": _ANTIGRAVITY_SECTIONS[self.antigravity_tabs.currentIndex()],
                         "member": selected.get("name", "") if selected else "",
                         "pool_scroll": self.pool_scroll.verticalScrollBar().value(),
-                        "columns": [self.table.columnWidth(i) for i in range(self.table.columnCount())]},
+                        "columns": [self._pool_column_widths[i] if self.table.isColumnHidden(i) else self.table.columnWidth(i)
+                                    for i in range(self.table.columnCount())]},
                     draft={"profiles": draft_profiles,
                            "pool": {"port": self.port.value(), "proxy": self.pool_proxy.text(),
                                     "strategy": self.strategy.currentData(), "session_affinity": self.affinity.isChecked(),
@@ -1955,10 +2013,10 @@ class AiAssistantsPage(QWidget):
                         raise ValueError("请先在「API 配置」填写并保存 API 配置。")
                 if mode == "pool":
                     if not (self.ready and self.is_running and self.active_pool):
-                        raise ValueError("请先在「高级设置」启动本地账号池。")
+                        raise ValueError("请先在「账号池」页启动本地账号池。")
                     model = self.codex_store.data["pool_model"] if saved_only else self.codex_pool_model.text().strip()
                     if not model:
-                        raise ValueError("请先在「高级设置」填写本地账号池的 Model ID。")
+                        raise ValueError("请先在「账号池」页的「连接与调度设置」填写 Model ID。")
                     if not saved_only:
                         self.save_codex_pool_model()
                     pool = {"port": self.active_pool["port"], "model": model, "api_key": self.active_pool["api_key"]}
@@ -2035,7 +2093,7 @@ class AiAssistantsPage(QWidget):
                 self.active_pool = copy.deepcopy(value)
                 data = copy.deepcopy(self.store.data); data["pool"] = value; self.store.save(data)
                 self.set_accounts(rows)
-                self.report("调度已生效：" + SCHEDULING[value["strategy"]][0] + "。已建立的会话绑定按引擎规则继续处理。")
+                self.report("已保存调度策略「" + SCHEDULING[value["strategy"]][0] + "」。引擎会自动加载，新请求随后使用新策略。")
             self.run_action(action, success)
         except ValueError as error:
             self.report(str(error))
@@ -2051,7 +2109,7 @@ class AiAssistantsPage(QWidget):
         priority = QSpinBox(); priority.setRange(-1000000, 1000000); priority.setValue(rule["priority"])
         weight = QSpinBox(); weight.setRange(1, 1000000); weight.setValue(rule["weight"])
         layout.addRow("优先级（数值大先用）", priority); layout.addRow("权重（比例）", weight)
-        note = QLabel("优先级用于优先账号模式；权重用于加权轮询。保存后立即应用到运行中的账号池。")
+        note = QLabel("优先级用于优先账号模式；权重用于加权轮询。保存后，运行中的账号池会自动加载设置。")
         note.setWordWrap(True); layout.addRow(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); layout.addRow(buttons)
@@ -2092,17 +2150,42 @@ class AiAssistantsPage(QWidget):
             self.report("已复制本地 API Key。")
 
     def install(self):
-        if self.is_running:
+        if self.worker is not None or self.stopping:
             return
         try:
             proxy = validate_proxy(self.pool_proxy.text(), allow_empty=True)
         except ValueError as error:
             self.report(str(error))
             return
-        self.report(f"正在从 GitHub 下载 CLIProxyAPI v{ENGINE_VERSION} 并校验…")
-        self.run_action(lambda worker: str(install_engine(self.root / "bin", proxy,
-                        worker.progress.emit, worker.isInterruptionRequested)),
-                        lambda _: self.report("代理引擎已安装并通过 SHA-256 校验。"))
+        release = self._available_engine
+        if release is None:
+            self.report("正在检查 GitHub 上的 CLIProxyAPI 正式版…", "engine.check")
+            self.run_action(
+                lambda worker: check_engine_update(self.root, proxy, cancelled=worker.isInterruptionRequested),
+                self._engine_checked,
+            )
+            return
+        self.report(f"正在下载并校验 CLIProxyAPI v{release.version}…", "engine.update")
+        self.run_action(
+            lambda worker: install_engine_update(self.root, release, proxy, worker.progress.emit,
+                                                 worker.isInterruptionRequested),
+            lambda _: self._engine_updated(release.version),
+        )
+
+    def _engine_checked(self, release):
+        self._available_engine = release
+        message = (f"发现 CLIProxyAPI v{release.version}，点击更新按钮即可安装。"
+                   if release else "当前 CLIProxyAPI 引擎无需更新。")
+        self.report(message, "engine.check")
+        self.update_controls()
+
+    def _engine_updated(self, version):
+        self._available_engine = None
+        message = f"CLIProxyAPI v{version} 已安装并通过 SHA-256 校验。"
+        if self.is_running:
+            message += "下次启动账号池时使用新版。"
+        self.report(message, "engine.update")
+        self.update_controls()
 
     def start_pool(self):
         if self.is_running or self.worker is not None:
@@ -2112,7 +2195,7 @@ class AiAssistantsPage(QWidget):
             return
         executable = engine_path(self.root)
         if executable is None:
-            self.report("请先点击「安装代理引擎」，完成后再启动服务。")
+            self.report("请先检查并安装账号池引擎，再启动服务。")
             return
         try:
             self.root.mkdir(parents=True, exist_ok=True)
@@ -2133,6 +2216,7 @@ class AiAssistantsPage(QWidget):
             for key, value in environment.items():
                 env.insert(key, value)
             self.process.setProcessEnvironment(env)
+            self._running_engine_version = engine_version(self.root)
             self.process.setProgram(str(executable))
             self.process.setArguments(["--config", str(config), "--local-model"])
             self.process.setWorkingDirectory(self.runtime.name)
@@ -2502,15 +2586,19 @@ class AiAssistantsPage(QWidget):
         self.strategy.setEnabled(not busy and not self.stopping and (not running or self.ready))
         self.affinity.setEnabled(self.strategy.currentData() != "balanced" and not busy and not self.stopping
                                  and (not running or self.ready))
-        self.install_button.setEnabled(not running and not busy and not self.stopping)
+        self.install_button.setEnabled(not busy and not self.stopping)
+        self.start_button.setVisible(not running)
         self.start_button.setEnabled(not running and not busy and not self.stopping)
         self.save_pool_button.setEnabled(not busy and not self.stopping)
+        self.stop_button.setVisible(running or self.service_wanted)
         self.stop_button.setEnabled((running or self.service_wanted) and not busy and not self.stopping)
         self.import_button.setEnabled(self.ready and not busy and not self.stopping)
         self.refresh_button.setEnabled(not busy and not self.stopping)
-        self.login_button.setEnabled(self.ready and not busy and not self.login_state and not self.stopping)
-        self.cancel_button.setEnabled(bool(self.login_state) and not busy)
-        self.reopen_login.setEnabled(bool(self.login_state))
+        login_active = bool(self.login_state)
+        self.pool_login_controls.setVisible(login_active)
+        self.login_button.setEnabled(self.ready and not busy and not login_active and not self.stopping)
+        self.cancel_button.setEnabled(login_active and not busy and not self.stopping)
+        self.reopen_login.setEnabled(login_active and not self.stopping)
         self.toggle_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
         self.remove_button.setEnabled((self.ready or api_selected) and selected and not busy and not self.stopping)
         self.quota_button.setEnabled(self.ready and selected and not api_selected and not busy and not self.stopping)
@@ -2534,10 +2622,19 @@ class AiAssistantsPage(QWidget):
         ag_profile.test_button.setEnabled(
             not busy and not self.stopping and not is_shell_program("antigravity", ag_profile.program.text().strip())
         )
-        path = engine_path(self.root)
-        self.install_button.setText("重新安装引擎" if path else "安装代理引擎")
-        self.engine_status.setText((f"CLIProxyAPI v{ENGINE_VERSION} · " + ("运行中" if self.ready else "正在启动" if running else "服务未启动 · 本地成员已保留"))
-                                   if path else f"尚未安装 · CLIProxyAPI v{ENGINE_VERSION} · 官方 GitHub，SHA-256 校验")
+        installed = engine_path(self.root)
+        version = engine_version(self.root) if installed else ""
+        release = self._available_engine
+        if release:
+            self.install_button.setText(("更新到" if installed else "安装") + f" v{release.version}")
+        else:
+            self.install_button.setText("检查引擎更新" if installed else "查找可安装引擎")
+        status = "运行中" if self.ready else "正在启动" if running else "已停止"
+        label_version = self._running_engine_version if running else version
+        label = "CLIProxyAPI" + (f" v{label_version}" if label_version else "")
+        if running and version and version != self._running_engine_version:
+            label += f"（下次启动使用 v{version}）"
+        self.engine_status.setText(f"{status} · {label}" if installed or running else "尚未安装 CLIProxyAPI")
 
     def read_output(self, *, final=False):
         output = self._engine_output + bytes(self.process.readAllStandardOutput())
