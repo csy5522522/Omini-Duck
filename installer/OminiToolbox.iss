@@ -47,7 +47,7 @@ Name: "chinesesimp"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："
 
 [Files]
-Source: "{#ReleaseDir}\*"; DestDir: "{app}"; Excludes: "README.md,文件夹同步使用说明.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\*"; DestDir: "{app}"; Excludes: "README.md,安装版使用说明.txt,文件夹同步使用说明.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "安装版使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -90,13 +90,16 @@ Type: filesandordirs; Name: "{app}\_internal\PySide6\qml"
 Type: filesandordirs; Name: "{app}\_internal\PySide6\plugins\qmltooling"
 
 [Icons]
-Name: "{group}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"
+Name: "{group}\Omini工具箱"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"
 Name: "{group}\使用说明"; Filename: "{app}\安装版使用说明.txt"
 Name: "{group}\卸载 Omini工具箱"; Filename: "{uninstallexe}"; IconFilename: "{#InstalledIcon}"
-Name: "{autodesktop}\Omini工具箱"; Filename: "{app}\Omini工具箱.exe"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"; Tasks: desktopicon
+Name: "{autodesktop}\Omini工具箱"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Omini工具箱.exe"; Description: "运行 Omini工具箱"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\OminiUpdate.exe"; Parameters: "--uninstall-delta"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "UninstallDeltaFiles"
 
 [Code]
 const
@@ -113,6 +116,33 @@ begin
     Result := VerificationAppId
   else
     Result := NormalAppId;
+end;
+
+function IncrementalUpdatePending: Boolean;
+var
+  Directory: String;
+  Owner: AnsiString;
+begin
+  Directory := ExpandConstant('{app}\.omini-update\');
+  Result := FileExists(Directory + 'transaction.json') and
+            LoadStringFromFile(Directory + '.owner', Owner) and
+            (Owner = 'Omini Duck update state v1');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  if IncrementalUpdatePending then
+    Result := '工具箱还有一次更新正在处理。请从开始菜单打开工具箱，完成更新或恢复后再试。'
+  else
+    Result := '';
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := not IncrementalUpdatePending;
+  if not Result then
+    SuppressibleMsgBox('请先从开始菜单打开工具箱，完成正在进行的更新或恢复后再卸载。',
+                       mbInformation, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

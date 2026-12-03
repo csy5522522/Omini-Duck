@@ -7,6 +7,11 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from delta_apply import acknowledge_startup, installed_update_root, launch_delta, recover_interrupted_update
+
+if __name__ == "__main__" and getattr(sys, "frozen", False) and recover_interrupted_update():
+    sys.exit(0)
+
 from project_paths import PROJECT_ROOT, RESOURCE_ROOT
 from app_version import APP_VERSION
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
@@ -16,7 +21,7 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QStackedWidget, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )
 
-from updater import launch_installer
+from updater import Delta, launch_installer
 
 # Keep the original data directory and installer identity for in-place upgrades.
 APP_NAME = "Omini工具箱"
@@ -103,7 +108,9 @@ class MainWindow(QMainWindow):
         self.folder_page.sync_feedback.connect(self.settings_page.show_sync_feedback)
         self.folder_page.sync_schedule_error_changed.connect(self.settings_page.show_sync_schedule_error)
         self.folder_page.load_sync_preferences()
-        self.update_controller = DesktopUpdateController(APP_VERSION, APP_DIR / "updates", self)
+        self.update_controller = DesktopUpdateController(
+            APP_VERSION, APP_DIR / "updates", self, delta_root=installed_update_root()
+        )
         self.update_controller.install_requested.connect(self.install_update)
         self._build_ui()
         self.update_controller.status_changed.connect(self.set_version_status)
@@ -365,6 +372,10 @@ class MainWindow(QMainWindow):
 
     def install_update(self, artifact) -> None:
         self.pending_update = artifact
+        if isinstance(artifact, Delta) and self.remote_page.host.is_active():
+            self.nav.setCurrentItem(self.nav_items["remote_control"])
+            self.remote_page.status.setText("更新已准备好。本次远控结束后，工具箱会自动重启。")
+            return
         self.quitting = True
         self.close()
 
@@ -458,6 +469,13 @@ class MainWindow(QMainWindow):
         if self._exit_after_remote and not active:
             self._exit_after_remote = False
             QTimer.singleShot(0, self.close)
+        elif not active and isinstance(self.pending_update, Delta):
+            # Recheck the session when the event loop resumes before requesting exit.
+            QTimer.singleShot(0, self._resume_pending_delta)
+
+    def _resume_pending_delta(self):
+        if isinstance(self.pending_update, Delta):
+            self.install_update(self.pending_update)
 
     def _remote_close_stalled(self):
         if self._exit_after_remote:
@@ -475,13 +493,23 @@ def main() -> None:
     window = MainWindow()
     if "--startup" not in sys.argv or not window.tray.isVisible() or not startup_minimized(APP_DIR):
         window.show()
+    QTimer.singleShot(0, lambda: acknowledge_startup(APP_VERSION))
+    if os.environ.pop("OMINI_UPDATE_NOTICE", ""):
+        QTimer.singleShot(0, lambda: QMessageBox.information(
+            window, "更新已回退", "已恢复到更新前的版本。再次检查更新时，可以使用完整安装包。"
+        ))
     QTimer.singleShot(250, window.update_controller.check_status)
     exit_code = app.exec()
     if window.pending_update:
         try:
-            launch_installer(window.pending_update)
-        except (ValueError, OSError):
-            QMessageBox.warning(None, "安装未启动", "安装包读取或启动失败。请重新打开工具箱，点击左上角版本号再试。")
+            artifact = window.pending_update
+            if isinstance(artifact, Delta):
+                launch_delta(artifact.path, artifact.sha256, artifact.from_version, artifact.version)
+            else:
+                launch_installer(artifact)
+        except (ValueError, OSError) as error:
+            detail = str(error) if isinstance(error, ValueError) else "更新文件读取或启动失败。"
+            QMessageBox.warning(None, "更新未启动", detail + "\n请重新打开工具箱，点击左上角版本号再试。")
             exit_code = 1
     sys.exit(exit_code)
 

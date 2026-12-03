@@ -74,6 +74,24 @@ class DesktopShellTests(unittest.TestCase):
         self.assertIsNone(window.pending_update)
         self.assertIs(window.content_stack.currentWidget(), window.remote_page)
 
+    def test_delta_waits_for_remote_user_to_disconnect_before_restart(self):
+        window = self.create_window()
+        host = window.remote_page.host
+        update = app.Delta(self.root / "update.zip", "0" * 64, "2.1.5", "2.1.4")
+        with patch.object(host, "is_active", return_value=True) as active, \
+                patch.object(host, "close_session") as disconnect, patch.object(window, "close") as close:
+            window.install_update(update)
+            close.assert_not_called()
+            disconnect.assert_not_called()
+            self.assertIs(window.content_stack.currentWidget(), window.remote_page)
+            self.assertFalse(window.quitting)
+            active.return_value = False
+            host.session_changed.emit(False)
+            self.qt.processEvents()
+            close.assert_called_once()
+            self.assertTrue(window.quitting)
+        window.pending_update = None
+
     def test_deferred_layout_save_uses_the_windows_own_data_directory(self):
         window = self.create_window()
         other_root = self.root / "other-instance"

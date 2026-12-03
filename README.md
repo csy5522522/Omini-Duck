@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.3-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.4-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 登录有仓库访问权限的 GitHub 账号，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。已安装旧版本的用户可以直接覆盖升级。
+1. 首次安装时，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。v2.1.3 及更早版本也可使用完整安装包直接升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
@@ -91,7 +91,8 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 ## 更新与设置
 
 - **左上角版本号**可打开安装中心。公开仓库的正式发布支持在线检查。绿色表示已是最新版本，黄色表示有更新，灰色表示正在检查或还未确认。
-- **从当前私有仓库更新**时，请登录 GitHub 下载安装包和同名的 `.sha256` 文件，将两者放在同一目录。在安装中心选择本地安装包。确认目标版本后，工具箱会校验并退出，然后启动安装程序。支持重装当前版本或升级到更高正式版。
+- **增量更新**从 v2.1.4 安装版开始支持。在安装中心手动检查更新，有匹配的增量包时，工具箱下载并校验变化的文件，保存内容并自动重启。远控会话进行中时会等到会话结束。启动时的后台检查仅提示新版本。
+- 若发布者未提供适用补丁或本机程序文件与基线不符，工具箱会下载完整安装包并在安装前询问。增量更新后新版启动失败会回退，已校验的本地安装包也可用于重装或升级。
 - **设置**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
 - **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
 - **运行日志**打开时定位到最新一条。停在底部时会跟随新日志，向上滚动时可以继续查看当前内容。应用在本机加密保留最近 24 小时的记录，也可将这段时间的日志导出为 TXT。
@@ -117,10 +118,12 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.3 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.4 -DeviceServicesFile $deviceServicesFile
 ```
 
-该命令会运行测试、构建并核验包内版本，执行真实的隔离升级，生成英文命名的发布附件和清单。结果保存在 `artifacts/windows-release/` 的版本目录。各阶段也可以单独执行。
+该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、`Omini-Toolbox-<旧版本>-to-<新版本>-Delta.zip` 和两份同名的 `.sha256` 文件一起上传至 GitHub 正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。
+
+首次发布 v2.1.4 或需要更换安装路径、快捷方式等安装规则时，添加 `-FullInstallerOnly`，发布完整安装包和它的校验文件。已有 v2.1.4 的用户从下一次有匹配增量包的正式发布开始使用一键更新。
 
 ```powershell
 .\build.ps1

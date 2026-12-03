@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,8 @@ def main():
     parser.add_argument("--report-dir", type=Path, help="Write verification reports without replacing earlier ones")
     parser.add_argument("--previous-installer", type=Path,
                         help="Install this older official Setup first and verify an in-place upgrade")
+    parser.add_argument("--delta-output", type=Path,
+                        help="Build a delta from the measured previous installation to this verified release")
     parser.add_argument("--isolated-registration", action="store_true", required=True,
                         help="Use the installer's separate verification AppId, preserving existing installations")
     args = parser.parse_args()
@@ -103,6 +106,9 @@ def main():
     setup = args.installer.resolve()
     version = installer_version(setup)
     previous = args.previous_installer.resolve() if args.previous_installer else None
+    delta_output = args.delta_output.resolve() if args.delta_output else None
+    if delta_output and not previous:
+        parser.error("--delta-output requires --previous-installer")
     if previous:
         from updater import local_installer, version_tuple
 
@@ -111,6 +117,8 @@ def main():
             parser.error("--previous-installer must be older than the candidate")
         local_installer(previous, previous_version)
         local_installer(setup, version)
+        if delta_output and delta_output.name != f"Omini-Toolbox-{previous_version}-to-{version}-Delta.zip":
+            parser.error("--delta-output must use the release asset filename for this version pair")
     source = (args.release_dir or root / f"artifacts/releases/{version}/Omini工具箱").resolve()
     reports = (args.report_dir or root / "artifacts/verification").resolve()
     reports.mkdir(parents=True, exist_ok=True)
@@ -151,9 +159,17 @@ def main():
                 assert entry and Path(entry["InstallLocation"]).resolve() == target.resolve()
                 assert entry["DisplayVersion"] == previous_version, entry
                 assert (target / "Omini工具箱.exe").is_file()
+                if delta_output:
+                    from delta_package import build_from_inventory, release_inventory, verify_tree
+                    previous_inventory = release_inventory(target)
             seed_desktop_feature_data(user_data, temp_root)
             installed = True
             run(command, environment)
+            if delta_output:
+                delta_candidate = temp_root / delta_output.name
+                manifest = build_from_inventory(previous_inventory, source, previous_version, version, delta_candidate)
+                verify_tree(target, manifest, "after")
+                report["delta_matches_installed_release"] = True
             if previous:
                 report["previous_version_upgraded_in_place"] = True
             verify_desktop_feature_data(user_data, report, "upgrade")
@@ -299,6 +315,11 @@ def main():
             if installed and (target / "unins000.exe").exists():
                 assert (target / "unins000.exe").resolve().parent == target.resolve()
                 run([str(target / "unins000.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], environment)
+        if delta_output:
+            assert uninstall_entry() == original_installation
+            delta_output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(delta_candidate, delta_output)
+            shutil.copyfile(delta_candidate.with_suffix(".zip.sha256"), delta_output.with_suffix(".zip.sha256"))
     report["existing_installation_preserved"] = uninstall_entry() == original_installation
     assert report["existing_installation_preserved"]
     (reports / "installer-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

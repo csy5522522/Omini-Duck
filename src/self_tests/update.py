@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -11,12 +12,44 @@ import time
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
-from updater import GitHubUpdater, verify_installer
+from delta_package import build_delta
+from updater import Delta, GitHubUpdater, verify_installer
 import updater
 import updater_page
 
 
+def _run_installed_delta_fixture(app_module, port):
+    """Exercise the actual frozen app exit/restart path in an Inno verification installation."""
+    import winreg
+    from PySide6.QtCore import QTimer
+    from delta_apply import installed_update_root
+
+    installed = installed_update_root()
+    if (not installed or installed.parent.parent != Path(tempfile.gettempdir()).resolve()
+            or not installed.parent.name.startswith("omini-delta-install-") or not 0 < port < 65536):
+        raise ValueError("增量验证仅支持隔离的测试安装目录。")
+    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as entry:
+        if Path(winreg.QueryValueEx(entry, "InstallLocation")[0]).resolve() != installed:
+            raise ValueError("当前程序不是隔离的验证安装。")
+    updater_page.GitHubUpdater = lambda version, token: GitHubUpdater(version, token, f"http://127.0.0.1:{port}")
+
+    class TestWindow(app_module.MainWindow):
+        def __init__(self):
+            super().__init__()
+            QTimer.singleShot(0, self.start_update)
+
+        def start_update(self):
+            self.version_button.click()
+            self.update_controller.center.github_button.click()
+
+    app_module.MainWindow = TestWindow
+    return app_module.main()
+
+
 def run_update_test(app_module):
+    if "--delta-test-port" in sys.argv:
+        return _run_installed_delta_fixture(app_module, int(sys.argv[sys.argv.index("--delta-test-port") + 1]))
     qt = QApplication.instance() or QApplication([])
     qt.setQuitOnLastWindowClosed(False)
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
@@ -33,6 +66,8 @@ def run_update_test(app_module):
     asset_requested = threading.Event()
     resume_asset = threading.Event()
     release_version = version
+    delta_assets = []
+    delta_bodies = {}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -45,13 +80,16 @@ def run_update_test(app_module):
                 body = json.dumps({
                     "tag_name": "v" + release_version,
                     "assets": [{"id": 1, "name": name, "state": "uploaded",
-                                "size": len(payload), "digest": "sha256:" + digest}],
+                                "size": len(payload), "digest": "sha256:" + digest}, *delta_assets],
                 }).encode()
                 kind = "application/json"
             elif self.path.endswith("/assets/1"):
                 asset_requested.set()
                 resume_asset.wait(10)
                 body = payload
+                kind = "application/octet-stream"
+            elif self.path.rsplit("/", 1)[-1] in delta_bodies:
+                body = delta_bodies[self.path.rsplit("/", 1)[-1]]
                 kind = "application/octet-stream"
             else:
                 self.send_error(404)
@@ -140,6 +178,37 @@ def run_update_test(app_module):
                 )
                 controller.message.button(QMessageBox.StandardButton.No).click()
                 report["deferred_install_keeps_window_open"] = window.isVisible() and window.pending_update is None
+
+                # Keep both the test program files and restart handoff isolated from the real installation.
+                old, new = root / "baseline", root / "target"
+                for folder, content in ((old, b"old"), (new, b"updated")):
+                    folder.mkdir()
+                    (folder / "Omini工具箱.exe").write_bytes(content)
+                archive = root / f"Omini-Toolbox-{version}-to-{next_version}-Delta.zip"
+                build_delta(old, new, version, next_version, archive)
+                delta_bodies.update({"3": archive.read_bytes(), "4": archive.with_suffix(".zip.sha256").read_bytes()})
+                delta_assets.extend([{"id": 3, "name": archive.name, "state": "uploaded", "size": len(delta_bodies["3"]),
+                                      "digest": "sha256:" + hashlib.sha256(delta_bodies["3"]).hexdigest()},
+                                     {"id": 4, "name": archive.name + ".sha256", "state": "uploaded", "size": len(delta_bodies["4"])}])
+                original_delta_root = controller.delta_root
+                controller.delta_root = old
+                patches = []
+                capture_patch = patches.append
+                controller.install_requested.disconnect(window.install_update)
+                controller.install_requested.connect(capture_patch)
+                try:
+                    button.click()
+                    controller.center.github_button.click()
+                    wait_for(lambda: controller.worker is None)
+                    report["delta_handoff_without_installer_prompt"] = (
+                        len(patches) == 1 and isinstance(patches[0], Delta) and
+                        patches[0].from_version == version and patches[0].version == next_version
+                        and controller.message is None)
+                finally:
+                    delta_assets.clear()
+                    controller.delta_root = original_delta_root
+                    controller.install_requested.disconnect(capture_patch)
+                    controller.install_requested.connect(window.install_update)
 
                 fixture.parent.mkdir()
                 fixture.write_bytes(payload)

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from urllib.parse import urljoin, urlsplit
 
@@ -50,6 +51,8 @@ class Release:
     size: int
     digest: str
     checksum_id: int | None
+    from_version: str = ""
+    full: Release | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,14 @@ class Installer:
     path: Path
     sha256: str
     version: str
+
+
+@dataclass(frozen=True)
+class Delta:
+    path: Path
+    sha256: str
+    version: str
+    from_version: str
 
 
 def _local_installer_names(version):
@@ -168,7 +179,7 @@ def local_installer(path, current_version):
     return artifact
 
 
-def select_release(data):
+def select_release(data, current_version=None):
     if data.get("draft") or data.get("prerelease"):
         raise UpdateError("更新源未提供正式发布版本。")
     tag = data.get("tag_name", "")
@@ -179,13 +190,27 @@ def select_release(data):
     installers = [item for item in assets if str(item.get("name", "")).lower() in accepted]
     if len(installers) != 1:
         raise UpdateError("此版本尚未提供对应的 Windows 安装包，请在发布页检查附件。")
-    asset = installers[0]
+    notes = str(data.get("body") or "此版本未填写更新说明。")[:20000]
+    full = _release_asset(installers[0], assets, version, tag, notes)
+    if current_version is None or version_tuple(version) <= version_tuple(current_version):
+        return full
+    name = f"Omini-Toolbox-{current_version}-to-{version}-Delta.zip"
+    patches = [item for item in assets if item.get("name") == name]
+    if len(patches) == 1:
+        return _release_asset(patches[0], assets, version, tag, notes, current_version, full)
+    return full
+
+
+def _release_asset(asset, assets, version, tag, notes, from_version="", full=None):
     size = asset.get("size", 0)
-    if not isinstance(size, int) or not 0 < size < 2 * 1024 ** 3:
+    if type(size) is not int or not 0 < size < 2 * 1024 ** 3:
         raise UpdateError("安装包大小信息有误。")
     digest = asset.get("digest") or ""
     digest = digest[7:] if re.fullmatch(r"sha256:[a-fA-F0-9]{64}", digest) else ""
-    checksum = next((item for item in assets if item["name"] == asset["name"] + ".sha256"), None)
+    checksums = [item for item in assets if item.get("name") == asset["name"] + ".sha256"]
+    checksum = checksums[0] if len(checksums) == 1 else None
+    if from_version and (not digest or not checksum):
+        return full
     if not digest and not checksum:
         raise UpdateError("发布版本缺少 SHA-256 校验信息，暂未启用下载安装。")
     try:
@@ -195,8 +220,8 @@ def select_release(data):
             raise ValueError()
     except (KeyError, TypeError, ValueError) as error:
         raise UpdateError("安装包附件信息有误。") from error
-    return Release(version, tag, str(data.get("body") or "此版本未填写更新说明。")[:20000],
-                   asset_id, asset["name"], size, digest.lower(), checksum_id)
+    return Release(version, tag, notes, asset_id, asset["name"], size, digest.lower(), checksum_id,
+                   from_version, full)
 
 
 class TokenStore:
@@ -303,7 +328,7 @@ class GitHubUpdater:
         response = self._open("releases/latest", "application/vnd.github+json")
         try:
             data = json.loads(self._body(response, 2 * 1024 * 1024))
-            release = select_release(data)
+            release = select_release(data, self.current_version)
         except (json.JSONDecodeError, TypeError, AttributeError) as error:
             raise UpdateError("GitHub 返回的版本信息格式有误。") from error
         return release if version_tuple(release.version) > version_tuple(self.current_version) else None
@@ -335,24 +360,33 @@ class GitHubUpdater:
         digest = self._expected_hash(release)
         folder = Path(directory).resolve() / release.version
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"Omini-Toolbox-{release.version}-Setup.exe"
-        artifact = Installer(target, digest, release.version)
+        if release.from_version:
+            if release.from_version != self.current_version:
+                raise UpdateError("增量包与当前版本不匹配。")
+            target = folder / f"Omini-Toolbox-{self.current_version}-to-{release.version}-Delta.zip"
+            artifact = Delta(target, digest, release.version, self.current_version)
+            magic = b"PK\x03\x04"
+        else:
+            target = folder / f"Omini-Toolbox-{release.version}-Setup.exe"
+            artifact = Installer(target, digest, release.version)
+            magic = b"MZ"
         if target.exists():
             try:
-                verify_installer(artifact)
+                _verify_download(artifact, magic)
                 if target.stat().st_size == release.size:
                     if progress:
                         progress(release.size, release.size)
                     return artifact
             except UpdateError:
                 pass
-        temp = target.with_suffix(".exe.part")
+        temp = None
         response = None
         try:
             response = self._open(f"releases/assets/{release.asset_id}", "application/octet-stream")
             downloaded = 0
             hasher = hashlib.sha256()
-            with temp.open("wb") as stream:
+            with tempfile.NamedTemporaryFile(dir=folder, prefix=target.name + ".", suffix=".part", delete=False) as stream:
+                temp = Path(stream.name)
                 for chunk in response.iter_content(256 * 1024):
                     if cancel.is_set():
                         raise UpdateCancelled("更新下载已取消。")
@@ -372,8 +406,8 @@ class GitHubUpdater:
             if downloaded != release.size or hasher.hexdigest() != digest:
                 raise UpdateError("安装包大小或 SHA-256 校验未通过，请重新下载。")
             with temp.open("rb") as stream:
-                if stream.read(2) != b"MZ":
-                    raise UpdateError("下载的文件不是有效的 Windows 安装程序。")
+                if stream.read(len(magic)) != magic:
+                    raise UpdateError("下载的更新文件格式有误，请重新下载。")
             os.replace(temp, target)
             return artifact
         except requests.RequestException as error:
@@ -383,13 +417,20 @@ class GitHubUpdater:
         finally:
             if response is not None:
                 response.close()
-            temp.unlink(missing_ok=True)
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
 
 def verify_installer(artifact):
+    if not isinstance(artifact, Installer):
+        raise UpdateError("请选择 Windows 安装包。")
+    _verify_download(artifact, b"MZ")
+
+
+def _verify_download(artifact, magic):
     try:
         with artifact.path.open("rb") as stream:
-            if stream.read(2) != b"MZ":
+            if stream.read(len(magic)) != magic:
                 raise UpdateError("更新安装包格式有误，请重新下载。")
             stream.seek(0)
             if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:

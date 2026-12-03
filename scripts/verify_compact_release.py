@@ -29,6 +29,7 @@ def main():
         parser.error('--expected-version needs the packaged desktop self-test')
     release = args.release.resolve()
     executable = release / 'Omini工具箱.exe'
+    assert (release / 'OminiUpdate.exe').is_file(), 'Missing independent Windows updater'
     report = {'ok': False, 'release': str(release)}
     with tempfile.TemporaryDirectory(prefix='omini compact verification ') as temporary:
         root = Path(temporary)
@@ -52,7 +53,7 @@ def main():
                     'web_server', 'server_common', 'account_panel', 'account_sync', 'campus_network',
                     'component_installer', 'campus_page', 'timetable_page', 'text_notes_page', 'notes_self_test',
                     'timetable_self_test', 'download_self_test'} & modules.keys()
-        checks = {'standalone_desktop_package': True, 'no_embedded_browser_or_media_engines': True,
+        checks = {'standalone_desktop_package': True, 'standalone_delta_helper': True, 'no_embedded_browser_or_media_engines': True,
                   'retired_modules_removed': True}
         for name in (() if args.skip_ui else ('desktop', 'ai-assistants', 'update')):
             target = root / f'{name}.json'

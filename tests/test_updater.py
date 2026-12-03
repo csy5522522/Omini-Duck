@@ -14,13 +14,15 @@ from unittest.mock import patch
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
-from updater import (GitHubUpdater, Installer, TokenStore, UpdateCancelled, UpdateError, find_local_installer,
+from delta_package import build_delta
+from updater import (Delta, GitHubUpdater, Installer, TokenStore, UpdateCancelled, UpdateError, find_local_installer,
                      launch_installer, local_installer, select_release, verify_installer, version_tuple)
 from updater_page import DesktopUpdateController
 
 PAYLOAD = b"MZ" + b"verified-installer-fixture" * 12000
 HASH = hashlib.sha256(PAYLOAD).hexdigest()
 NAME = "Omini-Toolbox-1.1.2-Setup.exe"
+DELTA_NAME = "Omini-Toolbox-1.1.1-to-1.1.2-Delta.zip"
 
 
 def release_data():
@@ -51,6 +53,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.send_header("Location", self.server.redirect)
             self.end_headers()
             return
+        elif self.path in self.server.extra:
+            body = self.server.extra[self.path]
+            content_type = "application/octet-stream"
         else:
             body = self.server.payload
             content_type = "application/octet-stream"
@@ -86,6 +91,7 @@ class UpdaterTest(unittest.TestCase):
         server.payload = PAYLOAD
         server.hash = HASH
         server.redirect = None
+        server.extra = {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
@@ -101,6 +107,104 @@ class UpdaterTest(unittest.TestCase):
         while page.worker and time.monotonic() < deadline:
             QTest.qWait(10)
         self.assertIsNone(page.worker)
+
+    def publish_delta(self, archive):
+        content = archive.read_bytes()
+        checksum = hashlib.sha256(content).hexdigest()
+        assets = self.server.release["assets"]
+        assets.extend([{"id": 3, "name": DELTA_NAME, "state": "uploaded", "size": len(content),
+                        "digest": "sha256:" + checksum},
+                       {"id": 4, "name": DELTA_NAME + ".sha256", "state": "uploaded", "size": 100}])
+        prefix = "/repos/csy5522522/Omini-Duck/releases/assets/"
+        self.server.extra[prefix + "3"] = content
+        self.server.extra[prefix + "4"] = (checksum + "  " + DELTA_NAME + "\n").encode()
+        return checksum
+
+    def test_only_exact_delta_with_both_checksums_is_selected(self):
+        archive = self.root / "fixture.zip"
+        archive.write_bytes(b"PK\x03\x04fixture")
+        expected = self.publish_delta(archive)
+        info = self.server.release
+        self.assertEqual(select_release(info, "1.0.0").asset_name, NAME)
+        self.assertEqual(select_release(info, "1.1.2").asset_name, NAME)
+        release = self.client.check()
+        self.assertEqual(release.full.asset_name, NAME)
+        self.assertEqual(release.from_version, "1.1.1")
+        path = self.root / "downloads"
+        delta = self.client.download(release, path)
+        self.assertEqual(delta, Delta(path / "1.1.2" / DELTA_NAME, expected, "1.1.2", "1.1.1"))
+        self.assertFalse(any(p.endswith("/assets/1") for p, _ in self.server.seen))
+        self.server.extra[next(p for p in self.server.extra if p.endswith("/4"))] = b"0" * 64
+        with self.assertRaisesRegex(UpdateError, "不一致"):
+            self.client.download(release, path)
+        info["assets"][-2]["digest"] = ""
+        self.assertEqual(select_release(info, "1.1.1").asset_name, NAME)
+        info["assets"][-2]["digest"] = "sha256:" + expected
+        info["assets"].pop()
+        self.assertEqual(select_release(info, "1.1.1").asset_name, NAME)
+
+    def test_delta_ui_checks_baseline_and_hands_off_without_installer_prompt(self):
+        old, new = self.root / "installed", self.root / "new"
+        for folder, content in ((old, b"before"), (new, b"after")):
+            folder.mkdir()
+            (folder / "Omini工具箱.exe").write_bytes(content)
+        archive = self.root / DELTA_NAME
+        build_delta(old, new, "1.1.1", "1.1.2", archive)
+        digest = self.publish_delta(archive)
+        window = QWidget()
+        controller = DesktopUpdateController("1.1.1", self.root / "ui", window, delta_root=old)
+        requested = []
+        controller.install_requested.connect(requested.append)
+        try:
+            with patch("updater_page.GitHubUpdater",
+                       side_effect=lambda version, token: GitHubUpdater(version, token, self.url)):
+                controller.open_install_center()
+                controller.center.github_button.click()
+                self.wait_panel(controller)
+                self.assertIsNone(controller.message)
+                self.assertEqual(len(requested), 1)
+                self.assertIsInstance(requested[0], Delta)
+                self.assertEqual(requested[0].sha256, digest)
+                self.assertFalse(any(p.endswith("/assets/1") for p, _ in self.server.seen))
+                self.server.seen.clear()
+                (old / "Omini工具箱.exe").write_bytes(b"other build")
+                controller.start()
+                self.wait_panel(controller)
+                self.assertIn("本机程序文件与增量版本不匹配", controller.message.text())
+                self.assertEqual(len(requested), 1)
+                self.assertTrue(any(p.endswith("/assets/1") for p, _ in self.server.seen))
+                controller.message.button(QMessageBox.StandardButton.No).click()
+                with patch("delta_apply.prefer_full_update", return_value=True):
+                    self.server.seen.clear()
+                    controller.start()
+                    self.wait_panel(controller)
+                self.assertIn("上次增量更新", controller.message.text())
+                self.assertFalse(any(p.endswith(("/assets/3", "/assets/4")) for p, _ in self.server.seen))
+        finally:
+            controller.stop()
+            if controller.worker:
+                controller.worker.wait(30000)
+            window.deleteLater()
+
+    def test_corrupt_delta_never_requests_install_or_uses_full_installer(self):
+        archive = self.root / DELTA_NAME
+        archive.write_bytes(b"PK\x03\x04invalid archive")
+        self.publish_delta(archive)
+        controller = DesktopUpdateController("1.1.1", self.root / "ui", delta_root=self.root)
+        requested = []
+        controller.install_requested.connect(requested.append)
+        try:
+            with patch("updater_page.GitHubUpdater",
+                       side_effect=lambda version, token: GitHubUpdater(version, token, self.url)):
+                controller.start()
+                self.wait_panel(controller)
+            self.assertEqual(controller.message.windowTitle(), "更新失败")
+            self.assertFalse(requested)
+            self.assertFalse(any(p.endswith("/assets/1") for p, _ in self.server.seen))
+        finally:
+            controller.stop()
+            if controller.worker:
+                controller.worker.wait(30000)
 
     def test_semantic_versions_stable_only_and_no_downgrade(self):
         self.assertGreater(version_tuple("v1.1.10"), version_tuple("1.1.9"))

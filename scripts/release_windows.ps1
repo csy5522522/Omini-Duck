@@ -5,7 +5,8 @@ param(
     [string]$Python = '',
     [string]$ExpectedTag = '',
     [string]$OutputDirectory = '',
-    [string]$DeviceServicesFile = ''
+    [string]$DeviceServicesFile = '',
+    [switch]$FullInstallerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +95,8 @@ try {
     $installers = Join-Path $staging 'installers'
     $reports = Join-Path $staging 'verification'
     $assets = Join-Path $staging 'assets'
+    $deltaName = "Omini-Toolbox-$previousVersion-to-$version-Delta.zip"
+    $delta = Join-Path $reports $deltaName
     $appName = 'Omini' + [char]0x5DE5 + [char]0x5177 + [char]0x7BB1
     $release = Join-Path $dist $appName
     $setup = Join-Path $installers "$appName-$version-Setup.exe"
@@ -113,9 +116,11 @@ try {
     $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
     Invoke-ReleasePython @('-B', 'scripts/verify_compact_release.py', $release, '--expected-version', $version,
                           '--report', (Join-Path $reports 'compact-release.json'))
-    Invoke-ReleasePython @('-B', 'scripts/verify_installer.py', $setup, '--release-dir', $release,
-                          '--previous-installer', $previous, '--isolated-registration',
-                          '--report-dir', (Join-Path $reports 'installer'))
+    $verifyArgs = @('-B', 'scripts/verify_installer.py', $setup, '--release-dir', $release,
+                    '--previous-installer', $previous, '--isolated-registration',
+                    '--report-dir', (Join-Path $reports 'installer'))
+    if (-not $FullInstallerOnly) { $verifyArgs += @('--delta-output', $delta) }
+    Invoke-ReleasePython $verifyArgs
 
     if ((Get-CleanCommit -TrackedOnly) -ne $commit) { throw 'The source commit changed during the release build.' }
     if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne $previousHash) {
@@ -130,7 +135,7 @@ try {
         throw 'The staged release asset differs from the installer that was verified.'
     }
     "$sha  $assetName" | Set-Content -LiteralPath "$assetPath.sha256" -Encoding ascii
-    [ordered]@{
+    $manifest = [ordered]@{
         version = $version
         expected_tag = $tag
         tag_at_head = $tagAtHead
@@ -141,7 +146,14 @@ try {
         engine_sha256 = (Get-FileHash -LiteralPath (Join-Path $release 'tools/cli-proxy-api.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
         asset = $assetName
         asset_sha256 = $sha
-    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $staging 'release-manifest.json') -Encoding utf8
+    }
+    if (-not $FullInstallerOnly) {
+        Copy-Item -LiteralPath $delta -Destination $assets
+        Copy-Item -LiteralPath "$delta.sha256" -Destination $assets
+        $manifest['delta_asset'] = $deltaName
+        $manifest['delta_sha256'] = (Get-FileHash -LiteralPath $delta -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $staging 'release-manifest.json') -Encoding utf8
     Write-Output "Release assets: $assets"
 } finally {
     Pop-Location

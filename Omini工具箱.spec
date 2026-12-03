@@ -45,10 +45,25 @@ exe = EXE(
     entitlements_file=None,
     icon=['assets/omini_icon.ico'],
 )
+# A separate one-file executable can recover the desktop even while its Qt or
+# Python runtime is being replaced. It only imports the updater's standard library.
+update_analysis = Analysis(['src/delta_apply.py'], pathex=[str(Path(SPECPATH) / 'src')])
+update_helper = EXE(
+    PYZ(update_analysis.pure),
+    update_analysis.scripts,
+    update_analysis.binaries,
+    update_analysis.datas,
+    [],
+    name='OminiUpdate',
+    console=False,
+    upx=False,
+    icon=['assets/omini_icon.ico'],
+)
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    [('OminiUpdate.exe', update_helper.name, 'EXECUTABLE')],
     strip=False,
     upx=True,
     upx_exclude=[],

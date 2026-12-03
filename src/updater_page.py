@@ -8,7 +8,8 @@ from PySide6.QtWidgets import (
     QProgressDialog, QPushButton, QVBoxLayout,
 )
 
-from updater import GitHubUpdater, UpdateCancelled, UpdateError, find_local_installer, local_installer, version_tuple
+from delta_package import BaselineMismatch, DeltaError, read_delta, verify_tree
+from updater import Delta, GitHubUpdater, UpdateCancelled, UpdateError, find_local_installer, local_installer, version_tuple
 
 
 class InstallCenter(QDialog):
@@ -47,11 +48,11 @@ class InstallCenter(QDialog):
 
         online = QGroupBox("GitHub 更新")
         online_layout = QVBoxLayout(online)
-        description = QLabel("发现更新的正式版后，自动下载并校验安装包。")
+        description = QLabel("有增量更新时，下载完成后会自动重启工具箱。完整安装包会在安装前询问。")
         description.setObjectName("muted")
         description.setWordWrap(True)
         online_layout.addWidget(description)
-        self.github_button = QPushButton("检查 GitHub 更新")
+        self.github_button = QPushButton("检查更新并重启")
         online_layout.addWidget(self.github_button, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(online)
 
@@ -62,19 +63,22 @@ class InstallCenter(QDialog):
 
 class UpdateWorker(QThread):
     release_found = Signal(str)
+    phase_changed = Signal(str)
     progress = Signal(int, int)
 
-    def __init__(self, version, directory, parent=None, *, local_path=None, check_only=False):
+    def __init__(self, version, directory, parent=None, *, local_path=None, check_only=False, delta_root=None):
         super().__init__(parent)
         self.version = version
         self.directory = directory
         self.local_path = local_path
+        self.delta_root = delta_root
         self.check_only = check_only
         self.checked = False
         self.available_version = ""
         self.cancel = threading.Event()
         self.result = None
         self.error = ""
+        self.fallback_reason = ""
 
     def run(self):
         client = None
@@ -88,10 +92,10 @@ class UpdateWorker(QThread):
             self.available_version = release.version if release else ""
             if release and not self.check_only and not self.cancel.is_set():
                 self.release_found.emit(release.version)
-                self.result = client.download(release, self.directory, self.cancel, self.progress.emit)
+                self.result = self.download_release(client, release)
         except UpdateCancelled:
             self.cancel.set()
-        except UpdateError as error:
+        except (UpdateError, DeltaError) as error:
             self.error = str(error)
         except Exception:
             self.error = ("读取本地安装包失败，请检查文件后重试。" if self.local_path is not None
@@ -100,15 +104,35 @@ class UpdateWorker(QThread):
             if client:
                 client.close()
 
+    def download_release(self, client, release):
+        if release.from_version and self.delta_root is not None:
+            from delta_apply import prefer_full_update
+            if prefer_full_update(self.delta_root, release.from_version, release.version):
+                self.fallback_reason = "上次增量更新未能完成，已选用完整安装包。"
+            else:
+                self.phase_changed.emit(f"正在下载增量更新 v{release.version}…")
+                patch = client.download(release, self.directory, self.cancel, self.progress.emit)
+                self.phase_changed.emit("正在核对更新内容和已安装的文件…")
+                manifest = read_delta(patch.path, patch.from_version, patch.version, verify_payload=True)
+                try:
+                    verify_tree(self.delta_root, manifest, "before")
+                    return patch
+                except BaselineMismatch:
+                    self.fallback_reason = "本机程序文件与增量版本不匹配，已选用完整安装包。"
+        release = release.full or release
+        self.phase_changed.emit(self.fallback_reason + f"正在下载完整安装包 v{release.version}…")
+        return client.download(release, self.directory, self.cancel, self.progress.emit)
+
 
 class DesktopUpdateController(QObject):
     install_requested = Signal(object)
     status_changed = Signal(str, str)
 
-    def __init__(self, version, directory, parent=None):
+    def __init__(self, version, directory, parent=None, *, delta_root=None):
         super().__init__(parent)
         self.version = version
         self.directory = Path(directory)
+        self.delta_root = delta_root
         self.worker = None
         self.status_worker = None
         self.progress = None
@@ -183,12 +207,13 @@ class DesktopUpdateController(QObject):
             self.center.reject()
         if self.status_worker:
             self.status_worker.cancel.set()
-        worker = UpdateWorker(self.version, self.directory / "downloads", self)
+        worker = UpdateWorker(self.version, self.directory / "downloads", self, delta_root=self.delta_root)
         self.start_worker(worker, "正在检查 GitHub 正式发布…")
 
     def start_worker(self, worker, label):
         self.worker = worker
         worker.release_found.connect(self.show_download)
+        worker.phase_changed.connect(self.show_phase)
         worker.progress.connect(self.show_progress)
         worker.finished.connect(self.finished)
 
@@ -208,7 +233,12 @@ class DesktopUpdateController(QObject):
     def show_download(self, version):
         if self.progress and self.worker and not self.worker.cancel.is_set():
             self.status_changed.emit("available", version)
-            self.progress.setLabelText(f"正在下载并校验更新 v{version}…")
+
+    @Slot(str)
+    def show_phase(self, label):
+        if self.progress and self.worker and not self.worker.cancel.is_set():
+            self.progress.setRange(0, 0)
+            self.progress.setLabelText(label)
 
     @Slot(int, int)
     def show_progress(self, done, total):
@@ -240,9 +270,11 @@ class DesktopUpdateController(QObject):
         elif worker.result is None:
             self.show_message(QMessageBox.Icon.Information, "暂无更新",
                               f"当前版本 v{self.version}，GitHub 暂无更新的正式版本。")
+        elif isinstance(worker.result, Delta):
+            self.install_requested.emit(worker.result)
         else:
             self.show_message(QMessageBox.Icon.Information, "更新已准备好",
-                              f"已下载并校验 v{worker.result.version}。现在退出工具箱并运行安装程序？",
+                              worker.fallback_reason + f"已下载并校验 v{worker.result.version}。现在退出工具箱并运行安装程序？",
                               worker.result)
 
     def show_message(self, icon, title, text, artifact=None):

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$DistDir = '',
     [string]$WorkDir = '',
     [string]$Python = '',
@@ -8,8 +8,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$originalEpoch = $env:SOURCE_DATE_EPOCH
+$originalSeed = $env:PYTHONHASHSEED
 Push-Location $root
 try {
+    # Stable archive ordering and PE timestamps keep unchanged binaries out of small patches.
+    if (-not $env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH = '1577836800' }
+    $env:PYTHONHASHSEED = '0'
     if (-not $Python) {
         $localPython = Join-Path $root '.venv/Scripts/python.exe'
         if (Test-Path -LiteralPath $localPython -PathType Leaf) { $Python = $localPython }
@@ -49,7 +54,11 @@ try {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $release 'tools/cli-proxy-api.exe'))
     }
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $release 'README.md') -Force
+    $guide = Get-Item -LiteralPath (Join-Path $root 'installer/安装版使用说明.txt')
+    Copy-Item -LiteralPath $guide.FullName -Destination (Join-Path $release $guide.Name) -Force
     Write-Output ('Built: ' + (Join-Path $release ($appName + '.exe')))
 } finally {
+    $env:SOURCE_DATE_EPOCH = $originalEpoch
+    $env:PYTHONHASHSEED = $originalSeed
     Pop-Location
 }
