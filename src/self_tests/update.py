@@ -10,11 +10,10 @@ import threading
 import time
 
 from PySide6.QtGui import QFontDatabase
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from delta_package import build_delta
 from updater import Delta, GitHubUpdater, verify_installer
-import updater
 import updater_page
 
 
@@ -41,7 +40,14 @@ def _run_installed_delta_fixture(app_module, port):
 
         def start_update(self):
             self.version_button.click()
-            self.update_controller.center.github_button.click()
+            controller = self.update_controller
+            controller.center.check_button.click()
+            controller.worker.finished.connect(self.accept_offer)
+
+        def accept_offer(self):
+            center = self.update_controller.center
+            if center and center.release:
+                center.install_button.click()
 
     app_module.MainWindow = TestWindow
     return app_module.main()
@@ -107,8 +113,6 @@ def run_update_test(app_module):
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     original_client = updater_page.GitHubUpdater
-    original_find = updater_page.find_local_installer
-    original_metadata = updater._windows_installer_metadata
     updater_page.GitHubUpdater = lambda version, token: GitHubUpdater(
         version, token, f"http://127.0.0.1:{server.server_port}")
     original_dir, original_settings = app_module.APP_DIR, app_module.SETTINGS_FILE
@@ -126,9 +130,6 @@ def run_update_test(app_module):
     try:
         with tempfile.TemporaryDirectory(prefix="omini-updater-release-") as directory:
             root = Path(directory)
-            fixture = root / "本地安装包" / f"Omini工具箱-{version}-Setup.exe"
-            updater_page.find_local_installer = lambda _version: fixture if fixture.is_file() else None
-            updater._windows_installer_metadata = lambda _path: ("Omini工具箱", version)
             app_module.APP_DIR = root
             app_module.SETTINGS_FILE = root / "settings.json"
             window = None
@@ -140,44 +141,44 @@ def run_update_test(app_module):
                 controller = window.update_controller
                 report["version_button"] = button.isEnabled() and f"v{version}" in button.text()
 
+                def check():
+                    button.click()
+                    controller.center.check_button.click()
+                    wait_for(lambda: controller.worker is None)
+
                 button.click()
-                report["install_center_opens_without_network"] = (
-                    controller.center is not None and controller.center.windowTitle() == "安装与更新"
-                    and controller.worker is None and not requests
-                )
-                controller.center.github_button.click()
-                wait_for(lambda: controller.message is not None)
-                report["no_update"] = controller.message.windowTitle() == "暂无更新" and len(requests) == 1
+                center = controller.center
+                report["manual_check_only"] = (center.windowTitle() == "软件更新" and not requests
+                    and [b.text() for b in center.findChildren(QPushButton) if b.isVisible()] == ["检查更新"])
+                center.check_button.click()
+                wait_for(lambda: controller.worker is None)
+                report["no_update"] = (center.status.text() == "已是最新版本" and len(requests) == 1
+                                       and not center.install_button.isVisible())
                 report["current_version_badge"] = button.property("updateStatus") == "current"
-                controller.message.button(QMessageBox.StandardButton.Ok).click()
+                center.reject()
 
                 release_version = next_version
-                button.click()
-                controller.center.github_button.click()
+                check()
+                report["available_version_badge"] = (button.property("updateStatus") == "available"
+                                                     and f"v{next_version}" in button.toolTip())
+                report["offer_before_download"] = (controller.center.status.text() == f"新版本 v{next_version}"
+                    and not asset_requested.is_set() and all(path.endswith("/latest") for path in requests))
+                controller.center.dismiss_button.click()
+                report["later_keeps_window_open"] = window.isVisible() and window.pending_update is None
+
+                check()
+                controller.center.install_button.click()
                 wait_for(asset_requested.is_set)
-                wait_for(lambda: button.property("updateStatus") == "available")
-                report["available_version_badge"] = f"v{next_version}" in button.toolTip()
                 first_worker = controller.worker
-                controller.start()
+                controller.install()
                 report["duplicate_click_ignored"] = controller.worker is first_worker
-                cancel = controller.progress.findChild(QPushButton)
-                cancel.click()
+                controller.center.dismiss_button.click()
                 resume_asset.set()
                 wait_for(lambda: controller.worker is None)
                 report["cancel_cleans_download"] = (
-                    controller.message is None and window.pending_update is None
+                    controller.center is None and window.pending_update is None
                     and not list(root.rglob("*.part")) and not list(root.rglob("*.exe"))
                 )
-
-                button.click()
-                controller.center.github_button.click()
-                wait_for(lambda: controller.message is not None)
-                report["automatic_download_and_hash_check"] = (
-                    controller.message.windowTitle() == "更新已准备好" and f"v{next_version}" in controller.message.text()
-                    and window.isVisible() and window.pending_update is None
-                )
-                controller.message.button(QMessageBox.StandardButton.No).click()
-                report["deferred_install_keeps_window_open"] = window.isVisible() and window.pending_update is None
 
                 # Keep both the test program files and restart handoff isolated from the real installation.
                 old, new = root / "baseline", root / "target"
@@ -197,64 +198,20 @@ def run_update_test(app_module):
                 controller.install_requested.disconnect(window.install_update)
                 controller.install_requested.connect(capture_patch)
                 try:
-                    button.click()
-                    controller.center.github_button.click()
+                    check()
+                    report["delta_offer_before_download"] = (not patches and
+                        not any(path.endswith(("/assets/3", "/assets/4")) for path in requests))
+                    controller.center.install_button.click()
                     wait_for(lambda: controller.worker is None)
-                    report["delta_handoff_without_installer_prompt"] = (
-                        len(patches) == 1 and isinstance(patches[0], Delta) and
-                        patches[0].from_version == version and patches[0].version == next_version
-                        and controller.message is None)
+                    report["approved_delta_handoff"] = (
+                        len(patches) == 1 and isinstance(patches[0], Delta)
+                        and patches[0].from_version == version and patches[0].version == next_version
+                        and controller.center is None)
                 finally:
                     delta_assets.clear()
                     controller.delta_root = original_delta_root
                     controller.install_requested.disconnect(capture_patch)
                     controller.install_requested.connect(window.install_update)
-
-                fixture.parent.mkdir()
-                fixture.write_bytes(payload)
-                checksum_path = fixture.with_suffix(".exe.sha256")
-                checksum_path.write_text(f"{'0' * 64}  {fixture.name}\n", encoding="utf-8-sig")
-                calls_before_local = len(requests)
-                button.click()
-                controller.center.local_button.click()
-                wait_for(lambda: controller.message is not None)
-                report["invalid_local_package_rejected"] = (
-                    controller.message.windowTitle() == "本地安装包校验失败" and window.pending_update is None
-                )
-                controller.message.button(QMessageBox.StandardButton.Ok).click()
-
-                checksum_path.write_text(f"{digest}  {fixture.name}\n", encoding="utf-8-sig")
-                button.click()
-                controller.center.local_button.click()
-                wait_for(lambda: controller.message is not None)
-                report["offline_local_verification"] = (
-                    controller.message.windowTitle() == "本地安装包已准备好" and len(requests) == calls_before_local
-                    and window.pending_update is None
-                )
-                received = []
-                capture = received.append
-                controller.install_requested.disconnect(window.install_update)
-                controller.install_requested.connect(capture)
-                controller.message.button(QMessageBox.StandardButton.Yes).click()
-                controller.install_requested.disconnect(capture)
-                controller.install_requested.connect(window.install_update)
-                report["confirmed_local_handoff"] = len(received) == 1 and received[0].path == fixture
-                verify_installer(received[0])
-
-                upgrade = fixture.with_name(f"Omini工具箱-{next_version}-Setup.exe")
-                upgrade.write_bytes(payload)
-                upgrade.with_suffix(".exe.sha256").write_text(
-                    f"{digest}  {upgrade.name}\n", encoding="utf-8-sig"
-                )
-                updater._windows_installer_metadata = lambda _path: ("Omini工具箱", next_version)
-                controller.verify_local(upgrade)
-                wait_for(lambda: controller.message is not None)
-                report["offline_local_upgrade_confirmation"] = (
-                    controller.message.windowTitle() == "本地安装包已准备好"
-                    and f"升级到 v{next_version}" in controller.message.text()
-                    and len(requests) == calls_before_local and window.pending_update is None
-                )
-                controller.message.button(QMessageBox.StandardButton.No).click()
 
                 image_path = os.environ.get("OMINI_SELF_TEST_IMAGE")
                 if image_path:
@@ -271,14 +228,11 @@ def run_update_test(app_module):
                     qt.processEvents()
                     report["minimum_screenshot"] = window.grab().save(str(path.with_name(path.stem + "-minimum.png")))
 
-                button.click()
-                controller.center.github_button.click()
-                wait_for(lambda: controller.message is not None)
-                controller.message.button(QMessageBox.StandardButton.Yes).click()
+                check()
+                controller.center.install_button.click()
                 wait_for(lambda: window.pending_update is not None and not window.isVisible())
                 verify_installer(window.pending_update)
-                report["verified_install_handoff"] = window.pending_update.sha256 == digest
-                report["retry_uses_verified_cache"] = sum(path.endswith("/assets/1") for path in requests) == 2
+                report["verified_installer_handoff"] = window.pending_update.sha256 == digest
             finally:
                 if window:
                     window.pending_update = None
@@ -294,8 +248,6 @@ def run_update_test(app_module):
         report["error"] = str(error)
     finally:
         updater_page.GitHubUpdater = original_client
-        updater_page.find_local_installer = original_find
-        updater._windows_installer_metadata = original_metadata
         app_module.APP_DIR, app_module.SETTINGS_FILE = original_dir, original_settings
         server.shutdown()
         server.server_close()

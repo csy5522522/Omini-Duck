@@ -13,12 +13,14 @@ import subprocess
 import sys
 import tempfile
 import threading
-from urllib.parse import urljoin, urlsplit
+import time
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
 from desktop_credentials import protect_password, unprotect_password
 from project_paths import PROJECT_ROOT
+from public_update_feed import FEED_NAME, VERSION_PATTERN, inventory
 
 REPOSITORY = "csy5522522/Omini-Duck"
 API_ROOT = "https://api.github.com"
@@ -34,6 +36,16 @@ class UpdateCancelled(UpdateError):
     pass
 
 
+class _RateLimited(UpdateError):
+    pass
+
+
+def _anonymous(request):
+    # requests may otherwise load credentials from the user's .netrc on redirects.
+    request.headers.pop("Authorization", None)
+    return request
+
+
 def version_tuple(value):
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", value.strip())
     if not match:
@@ -46,7 +58,7 @@ class Release:
     version: str
     tag: str
     notes: str
-    asset_id: int
+    asset_id: int | None
     asset_name: str
     size: int
     digest: str
@@ -250,6 +262,8 @@ class TokenStore:
 
 
 class GitHubUpdater:
+    _anonymous_api_retry = 0.0
+
     def __init__(self, current_version, token="", api_root=API_ROOT):
         version_tuple(current_version)
         self.current_version = current_version
@@ -258,6 +272,7 @@ class GitHubUpdater:
             raise UpdateError("GitHub Token 中含有空格或换行，请重新填写。")
         self.api_root = api_root.rstrip("/")
         self.api_origin = urlsplit(self.api_root)
+        self._api_retry = 0.0
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "Omini-Toolbox-Updater/" + current_version,
                                      "X-GitHub-Api-Version": "2022-11-28"})
@@ -276,17 +291,34 @@ class GitHubUpdater:
 
     def _open(self, endpoint, accept):
         url = self.api_root + f"/repos/{REPOSITORY}/" + endpoint
+        return self._open_url(url, accept)
+
+    def _open_url(self, url, accept, *, public_file="", public_tag=""):
+        observed_tag = ""
         for _ in range(6):
             if not self._valid_url(url):
                 raise UpdateError("下载地址不属于 GitHub 官方分发域名，已停止下载。")
             parsed = urlsplit(url)
             own_origin = (parsed.scheme, parsed.netloc) == (self.api_origin.scheme, self.api_origin.netloc)
+            if public_file:
+                if parsed.hostname not in DOWNLOAD_HOSTS:
+                    raise UpdateError("下载地址不属于 GitHub 官方分发域名。")
+                if parsed.hostname == "github.com":
+                    prefix = f"/{REPOSITORY}/releases/"
+                    match = re.fullmatch(re.escape(prefix) + rf"download/(v?{VERSION_PATTERN})/" +
+                                         re.escape(quote(public_file, safe="")), parsed.path)
+                    if match and (not public_tag or match[1] == public_tag):
+                        observed_tag = match[1]
+                    elif public_tag or parsed.path != prefix + "latest/download/" + FEED_NAME:
+                        raise UpdateError("更新附件跳转到了其他仓库或版本。")
             headers = {"Accept": accept}
             # Release assets redirect to signed storage URLs; never forward the token.
-            if self.token and own_origin:
+            api_request = own_origin and not public_file
+            if self.token and api_request:
                 headers["Authorization"] = "Bearer " + self.token
             try:
                 response = self.session.get(url, headers=headers, stream=True,
+                                            auth=None if api_request else _anonymous,
                                             allow_redirects=False, timeout=(10, 20))
             except requests.RequestException as error:
                 raise UpdateError("连接 GitHub 失败，请检查网络或代理后重试。") from error
@@ -299,14 +331,50 @@ class GitHubUpdater:
                 continue
             if not response.ok:
                 status = response.status_code
+                if api_request and self.api_root == API_ROOT and self._rate_limited(response):
+                    self._remember_limit(response)
+                    response.close()
+                    raise _RateLimited("更新服务暂时限流。")
                 response.close()
                 errors = {401: "GitHub Token 已失效或填写有误，请更新凭据。",
                           403: "GitHub 拒绝访问，请检查 Token 的仓库读取权限或 API 调用限额。",
                           404: "未找到 GitHub 正式发布版本，请在发布页查看。",
                           429: "GitHub 请求过于频繁，请稍后重试。"}
                 raise UpdateError(errors.get(status, f"GitHub 返回 HTTP {status}，请稍后重试。"))
+            if observed_tag:
+                response.omini_release_tag = observed_tag
             return response
         raise UpdateError("GitHub 下载跳转次数过多。")
+
+    @staticmethod
+    def _rate_limited(response):
+        if response.status_code == 429:
+            return True
+        if response.status_code != 403:
+            return False
+        if response.headers.get("X-RateLimit-Remaining") == "0" or response.headers.get("Retry-After"):
+            return True
+        try:
+            message = next(response.iter_content(4096), b"").lower()
+        except requests.RequestException:
+            return False
+        return b"api rate limit exceeded" in message or b"secondary rate limit" in message
+
+    def _remember_limit(self, response):
+        delay = 60
+        retry = response.headers.get("Retry-After", "")
+        reset = response.headers.get("X-RateLimit-Reset", "")
+        if re.fullmatch(r"[0-9]{1,12}", retry):
+            delay = int(retry)
+        elif re.fullmatch(r"[0-9]{1,12}", reset):
+            delay = int(reset) - time.time()
+        self._api_retry = time.monotonic() + min(max(delay, 1), 3600)
+        if not self.token:
+            GitHubUpdater._anonymous_api_retry = self._api_retry
+
+    def _use_public(self):
+        until = self._api_retry if self.token else GitHubUpdater._anonymous_api_retry
+        return self.api_root == API_ROOT and time.monotonic() < until
 
     @staticmethod
     def _body(response, limit):
@@ -325,18 +393,66 @@ class GitHubUpdater:
             response.close()
 
     def check(self):
-        response = self._open("releases/latest", "application/vnd.github+json")
         try:
-            data = json.loads(self._body(response, 2 * 1024 * 1024))
-            release = select_release(data, self.current_version)
+            release = None
+            if not self._use_public():
+                try:
+                    response = self._open("releases/latest", "application/vnd.github+json")
+                    data = json.loads(self._body(response, 2 * 1024 * 1024))
+                    release = select_release(data, self.current_version)
+                except _RateLimited:
+                    pass
+            if release is None:
+                release = self._public_latest()
         except (json.JSONDecodeError, TypeError, AttributeError) as error:
             raise UpdateError("GitHub 返回的版本信息格式有误。") from error
         return release if version_tuple(release.version) > version_tuple(self.current_version) else None
 
+    def _public_latest(self):
+        url = f"https://github.com/{REPOSITORY}/releases/latest/download/{FEED_NAME}"
+        response = self._open_url(url, "application/octet-stream", public_file=FEED_NAME)
+        try:
+            feed = json.loads(self._body(response, 128 * 1024))
+            files = inventory(feed)
+        except (ValueError, TypeError, UnicodeError) as error:
+            raise UpdateError("公开更新清单校验失败。") from error
+        version = feed["version"]
+        tag = "v" + version
+        if getattr(response, "omini_release_tag", tag) != tag:
+            raise UpdateError("公开更新清单与发布版本不匹配。")
+        name = f"Omini-Toolbox-{version}-Setup.exe"
+        row = files[name]
+        full = Release(version, tag, "", None, name, row["size"], row["sha256"], None)
+        name = f"Omini-Toolbox-{self.current_version}-to-{version}-Delta.zip"
+        if name in files:
+            row = files[name]
+            return Release(version, tag, "", None, name, row["size"], row["sha256"], None, self.current_version, full)
+        return full
+
+    def _asset_response(self, release, *, checksum=False):
+        asset_id = release.checksum_id if checksum else release.asset_id
+        if asset_id is not None and not self._use_public():
+            try:
+                return self._open(f"releases/assets/{asset_id}", "application/octet-stream")
+            except _RateLimited:
+                pass
+        version, tag = release.version, release.tag
+        if not re.fullmatch(VERSION_PATTERN, version) or tag not in (version, "v" + version):
+            raise UpdateError("更新附件版本号无效。")
+        if release.from_version:
+            expected = {f"Omini-Toolbox-{self.current_version}-to-{version}-Delta.zip"}
+        else:
+            expected = {*_local_installer_names(version), f"Omini.-{version}-Setup.exe"}
+        if release.asset_name.casefold() not in {s.casefold() for s in expected}:
+            raise UpdateError("更新附件名称与版本不匹配。")
+        name = release.asset_name + (".sha256" if checksum else "")
+        url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{quote(name, safe='')}"
+        return self._open_url(url, "application/octet-stream", public_file=name, public_tag=tag)
+
     def _expected_hash(self, release):
         digest = release.digest
-        if release.checksum_id:
-            response = self._open(f"releases/assets/{release.checksum_id}", "application/octet-stream")
+        if release.checksum_id or release.asset_id is None:
+            response = self._asset_response(release, checksum=True)
             text = self._body(response, 65536).decode("utf-8-sig", "replace")
             checksum = ""
             for line in text.splitlines():
@@ -382,7 +498,7 @@ class GitHubUpdater:
         temp = None
         response = None
         try:
-            response = self._open(f"releases/assets/{release.asset_id}", "application/octet-stream")
+            response = self._asset_response(release)
             downloaded = 0
             hasher = hashlib.sha256()
             with tempfile.NamedTemporaryFile(dir=folder, prefix=target.name + ".", suffix=".part", delete=False) as stream:

@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.4-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.5-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -90,9 +90,9 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 
 ## 更新与设置
 
-- **左上角版本号**可打开安装中心。公开仓库的正式发布支持在线检查。绿色表示已是最新版本，黄色表示有更新，灰色表示正在检查或还未确认。
-- **增量更新**从 v2.1.4 安装版开始支持。在安装中心手动检查更新，有匹配的增量包时，工具箱下载并校验变化的文件，保存内容并自动重启。远控会话进行中时会等到会话结束。启动时的后台检查仅提示新版本。
-- 若发布者未提供适用补丁或本机程序文件与基线不符，工具箱会下载完整安装包并在安装前询问。增量更新后新版启动失败会回退，已校验的本地安装包也可用于重装或升级。
+- **软件更新**：点击左上角版本号，再点「检查更新」。找到新版后，窗口会显示两个版本号。选「立即更新」开始下载，选「稍后」继续使用当前版本。
+- **增量更新**从 v2.1.4 安装版开始支持。同意更新后，工具箱会优先下载变更文件，校验后保存内容并重启。远控会话进行中时会等到会话结束。新版启动失败会恢复旧版。
+- GitHub API 暂时限流时，工具箱会通过公开发布页继续检查和下载。缺少适用补丁或安装文件与基线不符时，将使用完整安装包。手动重装可直接运行正式发布的安装程序。
 - **设置**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
 - **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
 - **运行日志**打开时定位到最新一条。停在底部时会跟随新日志，向上滚动时可以继续查看当前内容。应用在本机加密保留最近 24 小时的记录，也可将这段时间的日志导出为 TXT。
@@ -118,10 +118,10 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.4 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.5 -DeviceServicesFile $deviceServicesFile
 ```
 
-该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、`Omini-Toolbox-<旧版本>-to-<新版本>-Delta.zip` 和两份同名的 `.sha256` 文件一起上传至 GitHub 正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。
+该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。
 
 首次发布 v2.1.4 或需要更换安装路径、快捷方式等安装规则时，添加 `-FullInstallerOnly`，发布完整安装包和它的校验文件。已有 v2.1.4 的用户从下一次有匹配增量包的正式发布开始使用一键更新。
 

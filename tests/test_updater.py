@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from delta_package import build_delta
 from updater import (Delta, GitHubUpdater, Installer, TokenStore, UpdateCancelled, UpdateError, find_local_installer,
@@ -143,6 +143,17 @@ class UpdaterTest(unittest.TestCase):
         info["assets"].pop()
         self.assertEqual(select_release(info, "1.1.1").asset_name, NAME)
 
+    def check_offer(self, controller):
+        calls_before = len(self.server.seen)
+        controller.open_install_center()
+        controller.center.check_button.click()
+        self.wait_panel(controller)
+        self.assertEqual(controller.center.status.text(), "新版本 v1.1.2")
+        self.assertTrue(controller.center.install_button.isVisible())
+        self.assertTrue(controller.center.dismiss_button.isVisible())
+        self.assertEqual(len(self.server.seen), calls_before + 1)
+        self.assertTrue(self.server.seen[-1][0].endswith("/releases/latest"))
+
     def test_delta_ui_checks_baseline_and_hands_off_without_installer_prompt(self):
         old, new = self.root / "installed", self.root / "new"
         for folder, content in ((old, b"before"), (new, b"after")):
@@ -158,27 +169,28 @@ class UpdaterTest(unittest.TestCase):
         try:
             with patch("updater_page.GitHubUpdater",
                        side_effect=lambda version, token: GitHubUpdater(version, token, self.url)):
-                controller.open_install_center()
-                controller.center.github_button.click()
+                self.check_offer(controller)
+                self.assertEqual(requested, [])
+                controller.center.install_button.click()
                 self.wait_panel(controller)
-                self.assertIsNone(controller.message)
+                self.assertIsNone(controller.center)
                 self.assertEqual(len(requested), 1)
                 self.assertIsInstance(requested[0], Delta)
                 self.assertEqual(requested[0].sha256, digest)
                 self.assertFalse(any(p.endswith("/assets/1") for p, _ in self.server.seen))
                 self.server.seen.clear()
                 (old / "Omini工具箱.exe").write_bytes(b"other build")
-                controller.start()
+                self.check_offer(controller)
+                controller.center.install_button.click()
                 self.wait_panel(controller)
-                self.assertIn("本机程序文件与增量版本不匹配", controller.message.text())
-                self.assertEqual(len(requested), 1)
+                self.assertIsInstance(requested[1], Installer)
                 self.assertTrue(any(p.endswith("/assets/1") for p, _ in self.server.seen))
-                controller.message.button(QMessageBox.StandardButton.No).click()
-                with patch("delta_apply.prefer_full_update", return_value=True):
+                with patch("updater_page.prefer_full_update", return_value=True):
                     self.server.seen.clear()
-                    controller.start()
+                    self.check_offer(controller)
+                    controller.center.install_button.click()
                     self.wait_panel(controller)
-                self.assertIn("上次增量更新", controller.message.text())
+                self.assertIsInstance(requested[2], Installer)
                 self.assertFalse(any(p.endswith(("/assets/3", "/assets/4")) for p, _ in self.server.seen))
         finally:
             controller.stop()
@@ -196,9 +208,12 @@ class UpdaterTest(unittest.TestCase):
         try:
             with patch("updater_page.GitHubUpdater",
                        side_effect=lambda version, token: GitHubUpdater(version, token, self.url)):
-                controller.start()
+                self.check_offer(controller)
+                controller.center.install_button.click()
                 self.wait_panel(controller)
-            self.assertEqual(controller.message.windowTitle(), "更新失败")
+            self.assertTrue(controller.center.status.text())
+            self.assertIsNone(controller.center.release)
+            self.assertFalse(controller.center.install_button.isVisible())
             self.assertFalse(requested)
             self.assertFalse(any(p.endswith("/assets/1") for p, _ in self.server.seen))
         finally:
@@ -348,70 +363,77 @@ class UpdaterTest(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "产品与版本"):
             local_installer(installer, "1.1.2")
 
-    def test_install_center_supports_manual_offline_selection_and_confirmation(self):
-        installer = self.root / NAME
-        installer.write_bytes(PAYLOAD)
-        installer.with_suffix(".exe.sha256").write_text(f"{HASH}  {NAME}\n", encoding="utf-8")
-        window = QWidget()
-        window.show()
-        controller = DesktopUpdateController("1.1.1", self.root / "ui", window)
+    def test_dialog_offers_only_check_initially_and_later_discards_consent(self):
+        controller = DesktopUpdateController("1.1.1", self.root / "ui")
         requested = []
         controller.install_requested.connect(requested.append)
-        try:
-            with patch("updater_page.find_local_installer", return_value=None), \
-                    patch("updater_page.QFileDialog.getOpenFileName", return_value=(str(installer), "")) as choose, \
-                    patch("updater._windows_installer_metadata", return_value=("Omini工具箱", "1.1.2")), \
-                    patch("updater_page.GitHubUpdater") as online:
-                controller.open_install_center()
-                controller.center.local_button.click()
-                choose.assert_called_once()
-                self.wait_panel(controller)
-                self.assertEqual(controller.message.windowTitle(), "本地安装包已准备好")
-                self.assertIn("升级到 v1.1.2", controller.message.text())
-                self.assertEqual(requested, [])
-                controller.message.button(QMessageBox.StandardButton.Yes).click()
-                self.assertEqual(requested, [Installer(installer, HASH, "1.1.2")])
-                online.assert_not_called()
-        finally:
-            controller.stop()
-            if controller.worker:
-                controller.worker.wait(30000)
-            window.close()
-            window.deleteLater()
+        with patch("updater_page.GitHubUpdater", side_effect=lambda v, t: GitHubUpdater(v, t, self.url)):
+            controller.open_install_center()
+            self.assertEqual(controller.center.windowTitle(), "软件更新")
+            visible_actions = [button.text() for button in controller.center.findChildren(QPushButton)
+                               if button.isVisible()]
+            self.assertEqual(visible_actions, ["检查更新"])
+            self.assertEqual(self.server.seen, [])
+            self.check_offer(controller)
+            controller.center.dismiss_button.click()
+            self.assertIsNone(controller.center)
+            self.assertFalse(requested)
+            controller.open_install_center()
+            self.assertIsNone(controller.center.release)
+            controller.install()
+            self.assertIsNone(controller.worker)
+            controller.center.close()
+            self.assertEqual(len(self.server.seen), 1)
 
-    def test_update_controller_downloads_and_confirms_install_handoff(self):
-        def local_client(version, token):
-            return GitHubUpdater(version, token, self.url)
-
+    def test_update_controller_downloads_only_the_approved_release(self):
         update_root = self.root / "ui"
         old_credentials = update_root / "credentials.json"
         TokenStore(old_credentials).save("private-token-fixture", True)
         original_credentials = old_credentials.read_bytes()
-        window = QWidget()
-        window.show()
-        controller = DesktopUpdateController("1.1.1", update_root, window)
+        controller = DesktopUpdateController("1.1.1", update_root)
+        requested = []
+        controller.install_requested.connect(requested.append)
+        with patch("updater_page.GitHubUpdater", side_effect=lambda v, t: GitHubUpdater(v, t, self.url)):
+            self.check_offer(controller)
+            self.assertFalse(requested)
+            self.server.release["tag_name"] = "v8.0.0"
+            controller.center.install_button.click()
+            controller.install()
+            self.wait_panel(controller)
+            self.assertEqual(len(requested), 1)
+            self.assertEqual(requested[0].version, "1.1.2")
+            verify_installer(requested[0])
+            self.assertTrue(self.server.seen and all(not auth for _, auth in self.server.seen))
+            self.assertEqual(sum(p.endswith("/releases/latest") for p, _ in self.server.seen), 1)
+            self.assertEqual(old_credentials.read_bytes(), original_credentials)
+            self.assertIsNone(controller.center)
+
+    def test_closing_dialog_while_checking_drops_the_result_even_after_reopen(self):
+        gate = threading.Event()
+        controller = DesktopUpdateController("1.1.1", self.root / "ui")
         requested = []
         controller.install_requested.connect(requested.append)
         try:
-            with patch("updater_page.GitHubUpdater", side_effect=local_client):
-                controller.start()
-                self.assertIsNotNone(controller.progress)
+            with patch("updater_page.GitHubUpdater") as create:
+                create.return_value.check.side_effect = lambda: (
+                    gate.wait(5), select_release(release_data(), "1.1.1"))[1]
+                controller.open_install_center()
+                controller.center.check_button.click()
+                original = controller.worker
+                controller.check()
+                self.assertIs(controller.worker, original)
+                controller.center.close()
+                controller.open_install_center()
+                self.assertFalse(controller.center.check_button.isEnabled())
+                gate.set()
                 self.wait_panel(controller)
-                self.assertIsNone(controller.progress)
-                self.assertIsNotNone(controller.message)
-                self.assertIn("1.1.2", controller.message.text())
+                self.assertTrue(controller.center.check_button.isEnabled())
+                self.assertIsNone(controller.center.release)
                 self.assertEqual(requested, [])
-                controller.message.button(QMessageBox.StandardButton.Yes).click()
-                self.assertEqual(len(requested), 1)
-                verify_installer(requested[0])
-                self.assertTrue(self.server.seen and all(not auth for _, auth in self.server.seen))
-                self.assertEqual(old_credentials.read_bytes(), original_credentials)
+                create.return_value.download.assert_not_called()
         finally:
+            gate.set()
             controller.stop()
-            if controller.worker:
-                controller.worker.wait(30000)
-            window.close()
-            window.deleteLater()
 
     def test_background_status_checks_only_metadata_and_never_claims_offline_is_current(self):
         window = QWidget()
@@ -432,7 +454,7 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual(states, [("available", "1.1.2"), ("current", ""), ("unknown", "")])
             self.assertEqual(len(self.server.seen), 3)
             self.assertTrue(all(path.endswith("/releases/latest") and not auth for path, auth in self.server.seen))
-            self.assertIsNone(controller.message)
+            self.assertIsNone(controller.center)
         finally:
             controller.stop()
             if controller.status_worker:

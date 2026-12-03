@@ -153,6 +153,7 @@ try {
         $manifest['delta_asset'] = $deltaName
         $manifest['delta_sha256'] = (Get-FileHash -LiteralPath $delta -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    Invoke-ReleasePython @('-B', 'scripts/build_update_feed.py', '--assets', $assets, '--version', $version)
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $staging 'release-manifest.json') -Encoding utf8
     Write-Output "Release assets: $assets"
 } finally {

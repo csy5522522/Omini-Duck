@@ -266,15 +266,15 @@ class MainWindow(QMainWindow):
 
     def set_version_status(self, status: str, latest: str) -> None:
         label = {
-            "pending": "正在检查 GitHub 更新",
+            "pending": "正在检查更新",
             "current": "当前已是最新版本",
             "available": f"可更新到 v{latest}",
             "unknown": "暂未确认更新状态",
         }[status]
         button = self.version_button
         button.setProperty("updateStatus", status)
-        button.setToolTip(label + " · 安装与更新")
-        button.setAccessibleName(f"v{APP_VERSION}，{label}，安装与更新")
+        button.setToolTip(label + " · 软件更新")
+        button.setAccessibleName(f"v{APP_VERSION}，{label}，软件更新")
         button.style().unpolish(button)
         button.style().polish(button)
         button.update()
