@@ -562,6 +562,32 @@ def recover_interrupted_update():
     return True
 
 
+def _live_process_identity(kernel, handle, expected):
+    from ctypes import wintypes as wt
+    status = kernel.WaitForSingleObject(handle, 0)
+    if status == 0:  # An exited process can still have outstanding handles.
+        return None
+    if status == 0xFFFFFFFF:  # WAIT_FAILED
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        name = ctypes.create_unicode_buffer(32768)
+        length = wt.DWORD(len(name))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if Path(name.value) != expected:
+            return None
+        timestamps = [wt.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in timestamps)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        creation = (timestamps[0].dwHighDateTime << 32) | timestamps[0].dwLowDateTime
+        return kernel, handle, creation
+    except OSError:
+        # The process may have exited after our first wait and before the query.
+        if kernel.WaitForSingleObject(handle, 0) == 0:
+            return None
+        raise
+
+
 @contextmanager
 def _observed_process(pid, expected, can_stop=False):
     from ctypes import wintypes as wt
@@ -581,18 +607,7 @@ def _observed_process(pid, expected, can_stop=False):
             return
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        name = ctypes.create_unicode_buffer(32768)
-        length = wt.DWORD(len(name))
-        if not kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(length)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if Path(name.value) != expected:
-            yield None
-            return
-        timestamps = [wt.FILETIME() for _ in range(4)]
-        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in timestamps)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        creation = (timestamps[0].dwHighDateTime << 32) | timestamps[0].dwLowDateTime
-        yield kernel, handle, creation
+        yield _live_process_identity(kernel, handle, expected)
     finally:
         kernel.CloseHandle(handle)
 

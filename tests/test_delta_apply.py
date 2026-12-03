@@ -1,14 +1,54 @@
+import ctypes
 import os
-from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import delta_apply as updater
-from delta_package import build_delta, DeltaError, verify_tree
+from delta_package import DeltaError, build_delta, verify_tree
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows process handles")
+class ObservedProcessTests(unittest.TestCase):
+    def test_exited_process_with_open_handle_is_already_gone(self):
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            self.assertEqual(child.wait(timeout=10), 0)
+            # Popen still holds the process object, as another Windows application can.
+            with updater._observed_process(child.pid, Path(sys.executable)) as observed:
+                self.assertIsNone(observed)
+
+    def test_query_error_is_ignored_only_if_process_exits_during_query(self):
+        for api in ("QueryFullProcessImageNameW", "GetProcessTimes"):
+            for exits in (False, True):
+                with self.subTest(api=api, exits=exits), subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                    stdin=subprocess.PIPE,
+                ) as child:
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+                    def fail_query(*_, exit_during_query=exits):
+                        if exit_during_query:
+                            child.stdin.close()
+                            child.wait(timeout=10)
+                        ctypes.set_last_error(31)
+                        return 0
+
+                    with patch.object(kernel, api, side_effect=fail_query) as query, \
+                            patch.object(ctypes, "WinDLL", return_value=kernel):
+                        if exits:
+                            with updater._observed_process(child.pid, Path(sys.executable)) as observed:
+                                self.assertIsNone(observed)
+                        else:
+                            with self.assertRaises(OSError) as caught, \
+                                    updater._observed_process(child.pid, Path(sys.executable)):
+                                self.fail("live process query failed without raising")
+                            self.assertEqual(caught.exception.winerror, 31)
+                        query.assert_called_once()
 
 
 class DeltaApplyTests(unittest.TestCase):
