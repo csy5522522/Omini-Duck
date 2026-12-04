@@ -1,6 +1,7 @@
 """Local launch environments for the installed Codex client."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -34,6 +35,7 @@ _CODEX_ENV_KEYS = frozenset({
     "OPENAI_API_BASE", "CHATGPT_BASE_URL", API_ENV_KEY, "OMINI_CODEX_POOL_KEY",
 })
 _MAX_CATALOG_BYTES = 2 * 1024 * 1024
+_MAX_PROBE_BYTES = 2 * 1024 * 1024
 _MAX_MODELS = 1000
 _LAUNCH_LOCK = threading.Lock()
 
@@ -296,28 +298,43 @@ def validate_codex_api(settings):
     return {"base_url": base_url, "model": model, "api_key": key}
 
 
-def _catalog_contents(response, key, deadline):
-    encoding = response.headers.get("Content-Encoding", "").strip().lower()
-    if encoding not in ("", "identity"):
-        return None, "模型目录返回了压缩内容，可手动填写模型 ID。"
+class _ResponseTooLarge(Exception):
+    pass
 
-    contents = bytearray()
+
+def _response_chunks(response, deadline, limit):
     read1 = getattr(response.raw, "read1", None)
     # Older urllib3 versions lack read1. Read a byte at a time there so an
     # incomplete chunk cannot hold a worker indefinitely.
     read_chunk = (lambda: read1(8192)) if read1 else (lambda: response.raw.read(1))
+    size = 0
     for chunk in iter(read_chunk, b""):
         if time.monotonic() > deadline:
             raise TimeoutError
-        if len(contents) + len(chunk) > _MAX_CATALOG_BYTES:
-            return None, "模型目录超过读取上限，可手动填写模型 ID。"
-        contents.extend(chunk)
+        size += len(chunk)
+        if size > limit:
+            raise _ResponseTooLarge
+        yield chunk
     if time.monotonic() > deadline:
         raise TimeoutError
+
+
+def _json_response(contents):
     try:
-        payload = json.loads(contents)
+        return json.loads(contents)
     except (ValueError, RecursionError):
-        payload = None
+        return None
+
+
+def _catalog_contents(response, key, deadline):
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if encoding not in ("", "identity"):
+        return None, "模型目录返回了压缩内容，可手动填写模型 ID。"
+    try:
+        contents = b"".join(_response_chunks(response, deadline, _MAX_CATALOG_BYTES))
+    except _ResponseTooLarge:
+        return None, "模型目录超过读取上限，可手动填写模型 ID。"
+    payload = _json_response(contents)
     if not isinstance(payload, dict) or payload.get("error") or not isinstance(payload.get("data"), list):
         return None, "线路可达，响应缺少兼容的模型目录，可手动填写模型 ID。"
     models = set()
@@ -332,14 +349,12 @@ def _catalog_contents(response, key, deadline):
     return sorted(models), note
 
 
-def discover_codex_models(settings, profile, *, timeout=10):
-    """Read GET /models metadata using the selected profile's proxy policy."""
+@contextmanager
+def _codex_api_response(url, key, profile, *, timeout, read_timeout, payload=None):
     from ai_assistants import proxy_environment
 
-    base, key = _validate_catalog_access(settings)
     mode = profile.get("mode", "inherit")
     environment = proxy_environment(profile, {})
-    url = base + "/models"
     proxies = {}
     if mode == "custom":
         # Check explicit exemptions without changing the application's environment.
@@ -350,44 +365,117 @@ def discover_codex_models(settings, profile, *, timeout=10):
                 proxy_bypass_environment(endpoint.netloc, {"no": no_proxy})):
             proxies = {"http": environment["HTTP_PROXY"], "https": environment["HTTPS_PROXY"]}
 
-    started = time.monotonic()
-    models = None
     try:
         with requests.Session() as session:
             session.trust_env = mode == "inherit"
             # Prepare directly to prevent inherited .netrc accounts from replacing the API key.
-            request = requests.Request("GET", url, headers={
-                "Authorization": "Bearer " + key, "Accept": "application/json", "Accept-Encoding": "identity",
-            }).prepare()
+            accept = "text/event-stream, application/json" if payload is not None else "application/json"
+            request = requests.Request("POST" if payload is not None else "GET", url, json=payload,
+                                       headers={"Authorization": "Bearer " + key, "Accept": accept,
+                                                "Accept-Encoding": "identity"}).prepare()
             options = session.merge_environment_settings(request.url, proxies, True, True, None)
             # The adapter sends once. A Session may read a redirect body to prepare response.next.
             with session.get_adapter(request.url).send(request, **options,
                                                        timeout=Timeout(total=timeout, connect=min(timeout, 5),
-                                                                       read=min(timeout, 5))) as response:
-                status = response.status_code
-                if 200 <= status < 300:
-                    models, message = _catalog_contents(response, key, started + timeout)
-                elif 300 <= status < 400:
-                    message = "地址返回跳转，请填写最终的 API 基础地址。"
-                else:
-                    message = {
-                        401: "目录鉴权失败，请检查 API Key。",
-                        403: "目录权限不足，请检查密钥权限或线路设置。",
-                        404: "线路可达，模型目录未开放时可手动填写模型 ID。",
-                        405: "线路可达，模型目录未开放时可手动填写模型 ID。",
-                        429: "请求受限，请稍后重试。",
-                    }.get(status, "上游返回异常状态。")
+                                                                       read=min(timeout, read_timeout))) as response:
+                yield response
     except (requests.Timeout, TransportTimeout, TimeoutError):
         raise ValueError("API 线路连接或响应超时，请检查网络和代理。") from None
     except (requests.RequestException, TransportError, OSError, ValueError):
         raise ValueError("API 线路连接失败，请检查地址、证书和代理。") from None
+
+
+def discover_codex_models(settings, profile, *, timeout=10):
+    """Read GET /models metadata using the selected profile's proxy policy."""
+    base, key = _validate_catalog_access(settings)
+    started = time.monotonic()
+    models = None
+    with _codex_api_response(base + "/models", key, profile, timeout=timeout, read_timeout=5) as response:
+        status = response.status_code
+        if 200 <= status < 300:
+            models, message = _catalog_contents(response, key, started + timeout)
+        elif 300 <= status < 400:
+            message = "地址返回跳转，请填写最终的 API 基础地址。"
+        else:
+            message = {
+                401: "目录鉴权失败，请检查 API Key。",
+                403: "目录权限不足，请检查密钥权限或线路设置。",
+                404: "线路可达，模型目录未开放时可手动填写模型 ID。",
+                405: "线路可达，模型目录未开放时可手动填写模型 ID。",
+                429: "请求受限，请稍后重试。",
+            }.get(status, "上游返回异常状态。")
     return {"ok": models is not None, "reachable": True, "status": status, "models": models or [],
             "elapsed_ms": round((time.monotonic() - started) * 1000), "message": f"HTTP {status} · {message}"}
 
 
-def probe_codex_api(settings, profile, *, timeout=10):
-    """Test a line with the same metadata request as model discovery."""
-    return discover_codex_models(settings, profile, timeout=timeout)
+def _streamed_probe_response(chunks):
+    pending = bytearray()
+    data = []
+    for chunk in chunks:
+        pending.extend(chunk)
+        consumed = 0
+        while (newline := pending.find(b"\n", consumed)) >= 0:
+            line = pending[consumed:newline].rstrip(b"\r")
+            consumed = newline + 1
+            if line.startswith(b"data:"):
+                data.append(line[5:].lstrip(b" "))
+            elif not line and data:
+                event = _json_response(b"\n".join(data))
+                data.clear()
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "response.completed":
+                    return event.get("response")
+                if event.get("type") in ("response.failed", "response.incomplete", "error"):
+                    return None
+        del pending[:consumed]
+    return None
+
+
+def _inference_result(response, deadline):
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if encoding not in ("", "identity"):
+        return False, "模型接口返回了压缩内容，无法确认测试结果。"
+    chunks = _response_chunks(response, deadline, _MAX_PROBE_BYTES)
+    try:
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        result = (_streamed_probe_response(chunks) if content_type == "text/event-stream"
+                  else _json_response(b"".join(chunks)))
+    except _ResponseTooLarge:
+        return False, "模型响应超过读取上限。"
+    if (not isinstance(result, dict) or result.get("error") or result.get("status") not in (None, "completed")
+            or not isinstance(result.get("output"), list) or not result["output"]):
+        return False, "模型接口未返回完整的 Responses 推理结果。"
+    return True, "已发送 Hi，模型调用成功。"
+
+
+def probe_codex_api(settings, profile, *, timeout=30):
+    """Send one Codex-compatible Responses inference request with the configured model."""
+    api = validate_codex_api(settings)
+    payload = {"model": api["model"],
+               "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}],
+               "instructions": "Reply briefly.", "stream": True, "store": False}
+    started = time.monotonic()
+    ok = False
+    with _codex_api_response(api["base_url"] + "/responses", api["api_key"], profile, timeout=timeout,
+                            read_timeout=timeout, payload=payload) as response:
+        status = response.status_code
+        if 200 <= status < 300:
+            ok, message = _inference_result(response, started + timeout)
+        elif 300 <= status < 400:
+            message = "地址返回跳转，请填写最终的 API 基础地址。"
+        else:
+            message = {
+                400: "模型请求被拒绝，请检查模型 ID 和 Responses 接口。",
+                401: "模型鉴权失败，请检查 API Key。",
+                403: "模型权限不足，请检查密钥权限或线路设置。",
+                404: "模型或 Responses 接口未找到，请检查模型 ID 和地址。",
+                405: "该地址未开放 Responses 推理请求。",
+                429: "模型请求受限，请检查额度或稍后重试。",
+            }.get(status, "模型接口返回异常状态。")
+    elapsed = round((time.monotonic() - started) * 1000)
+    return {"ok": ok, "reachable": True, "status": status, "elapsed_ms": elapsed,
+            "message": f"HTTP {status} · {message} · {elapsed} ms"}
 
 
 def _api_codex_home(root, api, profile_id):

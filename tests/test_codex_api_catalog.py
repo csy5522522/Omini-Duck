@@ -1,4 +1,4 @@
-"""Fixture HTTP tests for the direct Codex catalog and line probe."""
+"""Fixture HTTP tests for the Codex catalog and model inference probe."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,9 +21,16 @@ class CatalogHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self.respond()
+
+    def do_POST(self):
+        self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.respond()
+
+    def respond(self):
         self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
         self.send_response(self.server.status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", self.server.content_type)
         self.send_header("Content-Length", str(len(self.server.payload)))
         if self.server.location:
             self.send_header("Location", self.server.location)
@@ -42,8 +49,10 @@ class CodexCatalogTests(unittest.TestCase):
         fixture.ready = threading.Event()
         fixture.ready.set()
         fixture.seen = []
+        fixture.requests = []
         fixture.status = 200
         fixture.location = ""
+        fixture.content_type = "application/json"
         fixture.payload = json.dumps(data if data is not None else {"data": []}).encode("utf-8")
         fixture.url = f"http://127.0.0.1:{fixture.server_port}"
         thread = threading.Thread(target=fixture.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -89,7 +98,7 @@ class CodexCatalogTests(unittest.TestCase):
                              (429, "请求受限"), (200, "手动填写")):
             server.status = status
             with self.subTest(status=status):
-                result = probe_codex_api(self.access(server), DIRECT)
+                result = discover_codex_models(self.access(server), DIRECT)
                 self.assertTrue(result["reachable"])
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["status"], status)
@@ -103,7 +112,7 @@ class CodexCatalogTests(unittest.TestCase):
         source.status = 302
         source.location = target.url + "/redirected"
         source.ready.clear()
-        result = probe_codex_api(self.access(source), DIRECT, timeout=0.5)
+        result = discover_codex_models(self.access(source), DIRECT, timeout=0.5)
         self.assertEqual(result["status"], 302)
         self.assertFalse(result["ok"])
         self.assertIn("跳转", result["message"])
@@ -139,10 +148,62 @@ class CodexCatalogTests(unittest.TestCase):
         with patch("requests.adapters.HTTPAdapter.send",
                    side_effect=requests.exceptions.SSLError("injected secret " + KEY)) as send:
             with self.assertRaises(ValueError) as error:
-                probe_codex_api({"base_url": "https://gateway.example.test", "api_key": KEY}, DIRECT)
+                probe_codex_api({"base_url": "https://gateway.example.test", "api_key": KEY, "model": "fixture"}, DIRECT)
             self.assertTrue(send.call_args.kwargs["verify"])
             self.assertIn("证书", str(error.exception))
             self.assertNotIn(KEY, str(error.exception))
+
+    def test_probe_sends_hi_once_and_accepts_streamed_completion(self):
+        server = self.server()
+        server.content_type = "text/event-stream; charset=utf-8"
+        server.payload = (
+            b': stream keepalive\r\n\r\n'
+            b'data: {"type":"response.created"}\r\n\r\n'
+            b'event: response.completed\r\n'
+            b'data: {"type":"response.completed",\r\n'
+            b'data: "response":{"status":"completed","output":[{"type":"message"}]}}\r\n\r\n'
+        )
+        api = {**self.access(server), "model": "provider/selected"}
+        result = probe_codex_api(api, DIRECT)
+        self.assertEqual(server.seen, [("POST", "/v1/responses", "Bearer " + KEY)])
+        self.assertEqual(server.requests[0]["model"], "provider/selected")
+        self.assertEqual(server.requests[0]["input"][0]["content"][0]["text"], "Hi")
+        self.assertTrue(server.requests[0]["stream"])
+        self.assertFalse(server.requests[0]["store"])
+        self.assertTrue(result["ok"])
+        self.assertIn("模型调用成功", result["message"])
+
+    def test_probe_requires_model_and_valid_result(self):
+        server = self.server({"error": KEY})
+        with self.assertRaisesRegex(ValueError, "模型 ID"):
+            probe_codex_api(self.access(server), DIRECT)
+        self.assertEqual(server.seen, [])
+        api = {**self.access(server), "model": "fixture"}
+        result = probe_codex_api(api, DIRECT)
+        self.assertFalse(result["ok"])
+        self.assertNotIn(KEY, result["message"])
+        self.assertIn("HTTP 200", result["message"])
+
+        server.payload = b'{"status":"completed","output":[{"type":"message"}]}'
+        self.assertTrue(probe_codex_api(api, DIRECT)["ok"])
+
+        server.content_type = "text/event-stream"
+        server.payload = b'data: {"type":"response.incomplete"}\n\n'
+        self.assertFalse(probe_codex_api(api, DIRECT)["ok"])
+        server.payload = b'data: {"type":"response.created"}\n\n'
+        self.assertFalse(probe_codex_api(api, DIRECT)["ok"])
+
+    def test_probe_does_not_retry_redirect_or_read_error_body(self):
+        target = self.server()
+        source = self.server({"error": KEY})
+        source.status = 307
+        source.location = target.url + "/redirected"
+        source.ready.clear()
+        result = probe_codex_api({**self.access(source), "model": "fixture"}, DIRECT, timeout=0.5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], 307)
+        self.assertEqual(source.seen, [("POST", "/v1/responses", "Bearer " + KEY)])
+        self.assertEqual(target.seen, [])
 
 
 if __name__ == "__main__":

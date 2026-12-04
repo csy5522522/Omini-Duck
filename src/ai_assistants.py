@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -59,6 +60,7 @@ DESKTOP_DOWNLOAD_URLS = {
 }
 _APPS_FOLDER_PREFIX = "shell:AppsFolder\\"
 _CODEX_PACKAGE_FAMILY = "OpenAI.Codex_2p2nqsd0c76g0"
+_CODEX_DESKTOP_ALIAS = "chatgpt-desktop.exe"
 _DESKTOP_APP_IDS = {
     "codex": (_CODEX_PACKAGE_FAMILY + "!App",),
     "claude_desktop": ("Claude_pzs8sxrjxfjjc!Claude", "electron.app.Claude"),
@@ -260,14 +262,31 @@ def _registered_desktop_program(name: str, store_id: str | None = None) -> str:
                  if app_id.casefold() in registered), "")
 
 
+def _codex_store_alias() -> Path | None:
+    if sys.platform != "win32":
+        return None
+    # The package-qualified execution alias stays valid across Store updates.
+    # CreateProcess on this alias passes the launcher's child environment.
+    local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    alias = local / "Microsoft/WindowsApps" / _CODEX_PACKAGE_FAMILY / _CODEX_DESKTOP_ALIAS
+    try:
+        if alias.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_APPEXECLINK:
+            return alias
+    except OSError:
+        pass
+    return None
+
+
 def _desktop_executable(name: str, value: str | Path) -> Path | None:
     if not value:
         return None
     try:
         program = Path(value).expanduser().resolve()
         aliases = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Microsoft/WindowsApps"
-        if program.suffix.casefold() != ".exe" or program.is_relative_to(aliases):
+        if program.suffix.casefold() != ".exe":
             return None
+        if program.is_relative_to(aliases):
+            return program if name == "codex" and program == _codex_store_alias() else None
         if (name == "codex" and program.name.casefold() == "codex.exe"
                 and program.parent.name.casefold() == "resources"):
             return None
@@ -281,6 +300,8 @@ def valid_desktop_program(name: str, value: str, *, registered: bool = False) ->
     if name not in DESKTOP_ASSISTANTS or not isinstance(value, str) or not value.strip():
         return False
     value = value.strip()
+    if name == "codex":
+        value = codex_desktop_program(value)
     if is_shell_program(name, value):
         return not registered or value[len(_APPS_FOLDER_PREFIX):].casefold() in _registered_desktop_ids(name)
     return _desktop_executable(name, value) is not None
@@ -292,6 +313,20 @@ def _is_store_executable(name: str, program: Path) -> bool:
     package, publisher = _DESKTOP_APP_IDS[name][0].split("!", 1)[0].casefold().rsplit("_", 1)
     return any(part.casefold().startswith(package + "_") and part.casefold().endswith("_" + publisher)
                for part in program.parts)
+
+
+def codex_desktop_program(value: str) -> str:
+    """Resolve a saved Store target to the current package's execution alias."""
+    if not isinstance(value, str) or not value:
+        return value
+    program = Path(value)
+    packaged_desktop = (program.parent.name.casefold() == "app"
+                        and program.name.casefold() in ("codex.exe", "chatgpt.exe")
+                        and _is_store_executable("codex", program))
+    if is_shell_program("codex", value) or packaged_desktop:
+        if alias := _codex_store_alias():
+            return str(alias)
+    return value
 
 
 def _path_desktop_executables(name: str):
@@ -395,6 +430,8 @@ def detect_program(name: str, desktop=False) -> str:
         for candidate in candidates:
             if executable := _desktop_executable(name, candidate):
                 return str(executable)
+        if codex_desktop and (alias := _codex_store_alias()):
+            return str(alias)
         store_id, store_program = _store_desktop_application(name)
         if executable := _desktop_executable(name, store_program):
             return str(executable)
@@ -409,6 +446,8 @@ def detect_program(name: str, desktop=False) -> str:
 
 def validate_profile(name: str, profile: dict) -> dict:
     result = copy.deepcopy(profile)
+    if name == "codex" and "program" in result:
+        result["program"] = codex_desktop_program(result["program"])
     if is_shell_program(name, result.get("program", "")):
         return result
     if result.get("mode") == "custom":
@@ -480,7 +519,7 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
         if sys.platform != "win32":
             raise ValueError("请在 Windows 上使用开始菜单启动。")
         if name == "codex" and isolated_codex:
-            raise ValueError("Windows 开始菜单仅支持官方环境的默认配置。请在程序位置选择可直接启动的 Codex 桌面程序。")
+            raise ValueError("Windows 开始菜单仅支持官方环境的默认配置。请在 Microsoft Store 更新 Codex 后重新检测程序。")
         if pool is not None:
             raise ValueError("请选择 Codex 客户端使用账号池。")
         os.startfile(selected_program)
@@ -559,7 +598,7 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
             payload.unlink(missing_ok=True)
         if sys.platform == "win32" and gui and _is_store_executable(name, program):
             if name == "codex" and isolated_codex:
-                raise ValueError("此 Microsoft Store 安装由 Windows 激活。请为独立登录配置、API 或账号池选择可直接启动的 Codex 桌面程序。") from error
+                raise ValueError("Microsoft Store 版 Codex 启动失败。请在 Microsoft Store 更新或修复 Codex 后重新检测程序。") from error
             if name == "claude_desktop" and (profile["mode"] != "inherit" or args):
                 raise ValueError("此 Microsoft Store 安装由 Windows 激活。请选择「继承工具箱启动环境」，并清空附加参数后重试。") from error
             if registered := _registered_desktop_program(name):

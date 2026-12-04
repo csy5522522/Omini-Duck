@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.5-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.6-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -77,14 +77,14 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 ## 使用自己的 Codex API
 
 1. 在「API 配置」点击「添加配置」，选择「API 登录」并输入名称。选中该配置后，填写服务商提供的基础地址（通常以 `/v1` 结尾）和 API Key。
-2. 点击「测试线路」查看连接与 HTTP 状态。需要查询模型时点击「检测模型」，从列表中选中 ID 后点击「填入模型」。网关未开放模型列表时，可以手动填写模型 ID。
+2. 点击「检测模型」查询模型目录，从列表中选中 ID 后点击「填入模型」，也可以手动填写模型 ID。点击「发送 Hi 测试」可调用当前模型，查看 HTTP 状态和测试结果。
 3. 点击「保存 API 配置」，回到「程序启动」，选择「API 登录」和这次要用的档案，再启动 Codex。服务商需支持 OpenAI Responses API。
 
-测试线路和检测模型沿用 Codex 的启动代理，通过模型列表接口检查连接和查询目录。请求不会调用生成接口。API Key 由 Windows 加密后保存在本机。可参阅 [Codex 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-provider)。
+测试和检测模型沿用 Codex 的启动代理。「发送 Hi 测试」通过 Responses 接口发起一次推理，可能消耗额度。「检测模型」只读取模型目录。API Key 由 Windows 加密后保存在本机。可参阅 [Codex 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-provider)。
 
 ## 使用多个 Codex 官方账号
 
-点击「添加配置」，选择「官方登录」并输入名称。选中该配置后打开官方登录，在 Codex 桌面端完成登录。新增档案默认使用独立的本机 Codex 数据目录，也可以在添加时主动沿用现有登录。切换时请先通过系统托盘或应用菜单完整退出已打开的 Codex。 [Codex 本地状态目录和登录存储](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)
+点击「添加配置」，选择「官方登录」并输入名称。选中该配置后打开官方登录，在 Codex 桌面端完成登录。新增档案默认使用独立的本机 Codex 数据目录，也可以在添加时主动沿用现有登录。切换时请先通过系统托盘或应用菜单完整退出已打开的 Codex。Microsoft Store 版可通过「检测程序」找到注册的执行别名，用于启动 API 登录、独立官方登录和本地账号池。 [Codex 本地状态目录和登录存储](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)
 
 <img src="docs/images/codex-api.png" alt="Codex API 配置页，展示添加配置、命名后的配置按钮、线路测试和模型选择" width="900">
 
@@ -118,7 +118,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.5 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.6 -DeviceServicesFile $deviceServicesFile
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

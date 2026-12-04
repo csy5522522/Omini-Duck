@@ -134,6 +134,45 @@ class DesktopLauncherTests(unittest.TestCase):
                 self.assertFalse(core.valid_desktop_program("codex", str(aliases / "Codex.exe")))
                 self.assertFalse(core.valid_desktop_program("codex", str(bundled_cli / "Codex.exe")))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows app execution alias")
+    def test_codex_store_alias_replaces_saved_store_targets_in_all_modes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            family = self.CODEX_ID.split("!")[0]
+            alias = root / "Microsoft/WindowsApps" / family / "chatgpt-desktop.exe"
+            alias.parent.mkdir(parents=True)
+            alias.touch()
+            stale_program = root / f"OpenAI.Codex_1.0.0.0_x64__{family.split('_')[-1]}" / "app/ChatGPT.exe"
+            shell = "shell:AppsFolder\\" + self.CODEX_ID
+            profile = {**core.default_settings()["profiles"]["codex"], "desktop": True, "cwd": folder}
+            api = {"api_key": "api-fixture-key", "base_url": "https://example.test/v1", "model": "test-model"}
+            pool = {"api_key": "pool-fixture-key", "port": 12345, "model": "test-model"}
+            with patch.dict(os.environ, {"LOCALAPPDATA": folder, "ProgramFiles": folder}), \
+                    patch.object(core, "_codex_store_alias", return_value=alias), \
+                    patch.object(core.subprocess, "Popen") as launch, \
+                    patch.object(core.os, "startfile") as activate:
+                self.assertEqual(core.detect_program("codex", desktop=True), str(alias))
+                self.assertTrue(core.valid_desktop_program("codex", str(stale_program), registered=True))
+                self.assertTrue(core.valid_desktop_program("codex", shell, registered=True))
+                for program, mode, home, options in (
+                    (shell, "official", "codex-official", {"codex_profile_id": "official-" + "a" * 32}),
+                    (str(stale_program), "api", "codex-api", {"codex_api": api}),
+                    (str(alias), "pool", "codex-pool", {"pool": pool}),
+                ):
+                    with self.subTest(mode=mode):
+                        core.launch_assistant("codex", {**profile, "program": program}, root=root,
+                                              codex_mode=mode, **options)
+                        self.assertEqual(launch.call_args.args[0][0], str(alias))
+                        environment = launch.call_args.kwargs["env"]
+                        self.assertEqual(Path(environment["CODEX_HOME"]).relative_to(root).parts[0], home)
+                        self.assertEqual(environment["HTTPS_PROXY"], profile["proxy"])
+                        self.assertEqual(launch.call_args.kwargs["cwd"], folder)
+                        if mode == "api":
+                            self.assertEqual(environment["OMINI_CODEX_API_KEY"], api["api_key"])
+                        if mode == "pool":
+                            self.assertEqual(environment["OMINI_CODEX_POOL_KEY"], pool["api_key"])
+                activate.assert_not_called()
+
     def test_saved_manual_path_and_registered_store_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
             local = Path(folder)
@@ -190,7 +229,8 @@ class DesktopLauncherTests(unittest.TestCase):
             profile = core.default_settings()["profiles"]["codex"]
             profile.update(program=str(executable), desktop=True, cwd=folder)
             profile_id = "official-" + "a" * 32
-            with patch("codex_environments.codex_child_environment", return_value={}) as child, \
+            with patch.object(core, "_codex_store_alias", return_value=None), \
+                    patch("codex_environments.codex_child_environment", return_value={}) as child, \
                     patch.object(core.subprocess, "Popen", side_effect=PermissionError), \
                     patch.object(core, "_registered_desktop_program", return_value=shell), \
                     patch.object(core.os, "startfile") as activate:

@@ -85,6 +85,36 @@ class CodexApiUiTests(unittest.TestCase):
         page.codex_api_fill_button.click()
         self.assertEqual(page.codex_api_model.text(), "fixture-second")
 
+    def test_hi_button_uses_current_model_and_discards_a_stale_result(self):
+        page = self.page
+        page.codex_api_model.setText("draft-model")
+        page.profiles["codex"].proxy.setText("http://127.0.0.1:7899")
+        started = threading.Event()
+        release = threading.Event()
+
+        def probe(*_):
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("Fixture was not released")
+            return {"ok": True, "message": "已发送 Hi，模型调用成功。"}
+
+        with (patch("ai_assistants_page.probe_codex_api", side_effect=probe) as send,
+              patch("ai_assistants_page.discover_codex_models") as discover):
+            page.codex_api_test_button.click()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertIn("正在发送 Hi", page.codex_api_status.text())
+                page.codex_api_model.setText("changed-model")
+            finally:
+                release.set()
+            self.wait_for_worker()
+
+        settings, profile = send.call_args.args
+        self.assertEqual(settings["model"], "draft-model")
+        self.assertEqual(profile["proxy"], "http://127.0.0.1:7899")
+        self.assertIn("模型已更改", page.codex_api_status.text())
+        discover.assert_not_called()
+
     def test_results_are_discarded_when_url_key_or_proxy_changes(self):
         page = self.page
         changes = (

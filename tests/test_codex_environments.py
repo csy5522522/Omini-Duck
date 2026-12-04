@@ -262,7 +262,8 @@ class CodexEnvironmentTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows Store shell")
     def test_named_official_profile_cannot_fall_back_to_shell(self):
         profile = {**self.profile, "program": WINDOWS_CODEX}
-        with patch.object(ai_assistants.os, "startfile") as activate:
+        with patch.object(ai_assistants, "_codex_store_alias", return_value=None), \
+                patch.object(ai_assistants.os, "startfile") as activate:
             with self.assertRaises(ValueError):
                 launch_codex(profile, root=self.root, environment="official", profile_id="official-" + "a" * 32)
             activate.assert_not_called()
@@ -341,7 +342,8 @@ class CodexEnvironmentTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows Store shell")
     def test_start_menu_activates_official_only(self):
         profile = {**self.profile, "program": WINDOWS_CODEX}
-        with patch.object(ai_assistants.os, "startfile") as activate, \
+        with patch.object(ai_assistants, "_codex_store_alias", return_value=None), \
+                patch.object(ai_assistants.os, "startfile") as activate, \
                 patch.object(ai_assistants.subprocess, "Popen") as popen:
             self.assertIsNone(launch_codex(profile, root=self.root, environment="official"))
             activate.assert_called_once_with(WINDOWS_CODEX)
@@ -356,7 +358,8 @@ class CodexEnvironmentTests(unittest.TestCase):
         executable.parent.mkdir(parents=True)
         executable.write_bytes(b"MZ fixture")
         profile = {**self.profile, "program": str(executable)}
-        with patch.object(ai_assistants.subprocess, "Popen", side_effect=PermissionError), \
+        with patch.object(ai_assistants, "_codex_store_alias", return_value=None), \
+                patch.object(ai_assistants.subprocess, "Popen", side_effect=PermissionError), \
                 patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
                 patch.object(ai_assistants.os, "startfile") as activate:
             with self.assertRaisesRegex(ValueError, "Microsoft Store"):

@@ -25,7 +25,7 @@ from ui_layout import FlowLayout, wheel_to_scroll_area
 
 from ai_assistants import (
     DESKTOP_ASSISTANTS, DESKTOP_DOWNLOAD_URLS, SCHEDULING,
-    AssistantStore, PoolClient, atomic_json, available_port, check_engine_update, detect_program,
+    AssistantStore, PoolClient, atomic_json, available_port, check_engine_update, codex_desktop_program, detect_program,
     engine_path, engine_version, install_engine_update,
     is_shell_program, launch_assistant,
     pool_config, powershell_environment, proxy_environment, redact, test_connection,
@@ -156,8 +156,10 @@ class CodexPresetDialog(QDialog):
 
 
 def _desktop_profile(name, value):
-    if name == "codex" and not value.get("desktop"):
-        return {**value, "desktop": True, "program": "", "args": []}
+    if name == "codex":
+        if not value.get("desktop"):
+            return {**value, "desktop": True, "program": "", "args": []}
+        return {**value, "program": codex_desktop_program(value.get("program", ""))}
     return value
 
 
@@ -818,7 +820,7 @@ class AiAssistantsPage(QWidget):
         form.addRow("API Key", self.codex_api_key)
         form.addRow("Model ID", self.codex_api_model)
 
-        self.codex_api_test_button = _action_button("测试线路", self.check_codex_api)
+        self.codex_api_test_button = _action_button("发送 Hi 测试", self.check_codex_api)
         self.codex_api_detect_button = _action_button("检测模型", lambda: self.check_codex_api(discover=True))
         self.codex_api_login_button = _action_button("保存 API 配置", self.save_codex_api)
         self.codex_api_login_button.setObjectName("primary")
@@ -841,11 +843,11 @@ class AiAssistantsPage(QWidget):
         form.addRow("模型列表", models_row)
         self.codex_api_models.currentIndexChanged.connect(self.update_codex_api_controls)
 
-        self.codex_api_status = QLabel("测试线路和检测模型使用「程序启动」中的网络设置。")
+        self.codex_api_status = QLabel("测试和检测模型使用「程序启动」中的网络设置。")
         self.codex_api_status.setWordWrap(True)
         self.codex_api_status.setTextFormat(Qt.TextFormat.PlainText)
         form.addRow(self.codex_api_status)
-        api_note = QLabel("Model ID 也可手动填写。Codex 通过配置的 Responses 服务鉴权，"
+        api_note = QLabel("Model ID 也可手动填写。发送 Hi 会调用该模型，可能消耗额度。"
                           "首次启动如出现登录提示，请按客户端指引操作。")
         api_note.setObjectName("muted")
         api_note.setWordWrap(True)
@@ -1573,7 +1575,7 @@ class AiAssistantsPage(QWidget):
         if self._codex_editor_selection != editor_selection:
             self._codex_editor_selection = editor_selection
             self.invalidate_codex_model_list()
-            self.set_codex_api_status("测试线路和检测模型使用「程序启动」中的网络设置。")
+            self.set_codex_api_status("测试和检测模型使用「程序启动」中的网络设置。")
         self.refresh_launch_presets()
 
     def refresh_launch_presets(self):
@@ -1687,7 +1689,7 @@ class AiAssistantsPage(QWidget):
         self._codex_api_revision += 1
         self.codex_api_models.clear()
         self.update_codex_api_controls()
-        self.set_codex_api_status("线路设置已更改。可重新测试线路或检测模型。")
+        self.set_codex_api_status("线路设置已更改。可重新发送 Hi 或检测模型。")
 
     def check_codex_api(self, *, discover=False):
         if self.worker is not None or self.stopping:
@@ -1700,6 +1702,9 @@ class AiAssistantsPage(QWidget):
 
         def finished(message):
             if revision == self._codex_api_revision:
+                if not discover and settings["model"] != self.codex_api_model.text().strip():
+                    self.set_codex_api_status("模型已更改。可重新发送 Hi 测试。")
+                    return
                 message = redact(message, (settings["api_key"], profile["proxy"]))
                 self.set_codex_api_status(message, event)
 
@@ -1717,7 +1722,7 @@ class AiAssistantsPage(QWidget):
         if discover:
             self.codex_api_models.clear()
         if self.run_action(lambda _: action(settings, profile), success, finished):
-            self.set_codex_api_status("正在检测可用模型…" if discover else "正在测试 API 线路…")
+            self.set_codex_api_status("正在检测可用模型…" if discover else "正在发送 Hi 测试模型…")
 
     def fill_codex_model(self):
         if model := self.codex_api_models.currentData():
