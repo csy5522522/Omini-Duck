@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.6-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.7-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -38,9 +38,10 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ### OminiDesk 远程控制
 
-1. 接收方打开「远程控制」，将本机的 6 位 ID 和临时验证码发给对方。发起方输入这两组数字，点击「连接」。
-2. 接收方点击批准，本次远程桌面即在工具箱内打开。可点击「全屏」放大画面，结束时点击「断开连接」。
-3. 验证码一次有效，5 分钟到期。「更换」可获取一组新的 ID 和验证码。文件夹和远控分别使用各自页面上的邀请码。
+1. 接收方打开「远程控制」，把本机固定设备 ID 发给对方。需要用验证码连接时，点「在 RustDesk 查看或更换」，将当前一次性验证码发给对方。
+2. 发起方先填设备 ID，再填 6 位验证码，让工具箱自动连接。只填 ID 时，点「请求对方确认」，由接收方点击批准。
+3. 「我的设备」可保存对方的 ID 和名称。选中设备可填入连接栏。
+4. 会话默认适应窗口，可用工具栏放大、缩小或全屏。放大后用滚动条移动查看区域。工具栏有焦点时，按 `Ctrl+Alt+=` 放大、`Ctrl+Alt+-` 缩小、`Ctrl+Alt+0` 恢复适应窗口。
 
 点「断开连接」后，工具箱会等待本次远控窗口所属的引擎进程退出。若其他会话仍共用该进程，页面会提示继续确认。此时可重试，或交由 RustDesk 查看会话状态。
 
@@ -118,7 +119,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.6 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.7 -DeviceServicesFile $deviceServicesFile
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

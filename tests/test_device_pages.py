@@ -450,37 +450,31 @@ class DevicePageTests(unittest.TestCase):
         self.assertTrue(page.schedule_warning.isHidden())
         self.assertTrue(settings.sync_schedule_warning.isHidden())
 
-    def test_ominidesk_pairs_with_short_credentials_and_hosts_session_fullscreen(self):
+    def test_ominidesk_connects_with_code_or_asks_for_approval_and_hosts_fullscreen(self):
         from PySide6.QtCore import Qt
 
         backend = Mock()
         backend.get_local_id.return_value = "123456789"
-        invites = Mock()
-        invites.issue.return_value = {"id": "001234", "code": "000567", "expires_in": 300}
-        invites.redeem.return_value = "987654321"
-        with patch("device_pages.DeviceInvites", return_value=invites):
-            page = self.show_page(OminiDeskPage, "RemoteDesktop", backend)
-        self.wait_until(lambda: page.local_code.text() == "000567" and page._worker is None)
+        page = self.show_page(OminiDeskPage, "RemoteDesktop", backend)
+        self.wait_until(lambda: page.local_id.text() == "123456789" and page._worker is None)
         backend.prepare_receiver.assert_called_once_with(allow_reconfigure=False)
-        invites.issue.assert_called_once_with("remote", "123456789")
-        self.assertEqual(page.local_id.text(), "001234")
         self.assertFalse(hasattr(page, "settings_panel"))
         self.assertFalse(hasattr(page, "public_key"))
+        page.code_button.click()
+        backend.open_client.assert_called_once_with()
+        self.assertEqual(page.local_id.text(), "123456789")
 
-        with patch.object(page.host, "start", side_effect=lambda *_: page.host.session_changed.emit(True)) as start:
-            page.peer_id.setText("001234")
+        with patch.object(page.host, "start", side_effect=lambda *_, **__: page.host.session_changed.emit(True)) as start:
+            page.peer_id.setText("123456789")
             page.peer_code.setText("000567")
             page.connect_button.click()
-            invites.redeem.assert_not_called()
             start.assert_not_called()
-            page.peer_id.setText(" 002 345 ")
+            page.peer_id.setText(" 987 654 321 ")
             page.peer_code.setText("000111")
-            page.connect_button.click()
             self.wait_until(page.session.isVisible)
-            invites.redeem.assert_called_once_with("remote", "002345", "000111")
-            start.assert_called_once_with(backend, "987654321")
+            start.assert_called_once_with(backend, "987654321", code="000111")
             self.assertEqual(page.peer_code.text(), "")
-            self.assertEqual(page.local_code.text(), "—")
+            self.assertEqual(page.local_id.text(), "123456789")
             self.assertEqual(page.session_title.text(), "远程会话")
 
             page.fullscreen_button.click()
@@ -509,10 +503,15 @@ class DevicePageTests(unittest.TestCase):
             page.host.session_changed.emit(False)
             page.host.session_result.emit("远程会话已断开。")
             self.assertTrue(page.home.isVisible())
-            self.wait_until(lambda: invites.issue.call_count == 2 and page._worker is None)
             self.assertTrue(page.session_result.isVisible())
             self.assertEqual(page.session_result.text(), "远程会话已断开。")
-        backend.open_client.assert_not_called()
+            start.reset_mock()
+            page.peer_id.setText("012345678")
+            self.assertEqual(page.connect_button.text(), "请求对方确认")
+            self.assertFalse(page._auto_connect.isActive())
+            start.assert_not_called()
+            page.connect_button.click()
+            start.assert_called_once_with(backend, "012345678", code=None)
 
     def test_ominidesk_confirms_changes_to_existing_receiver_settings(self):
         from remote_desktop import ReceiverConfigurationRequired, ReceiverInUse
@@ -521,13 +520,10 @@ class DevicePageTests(unittest.TestCase):
         existing = ReceiverConfigurationRequired("PRIVATE-LEGACY-CONFIG")
         backend.prepare_receiver.side_effect = [existing, ReceiverInUse(), existing, None]
         backend.get_local_id.return_value = "123456789"
-        invites = Mock()
-        invites.issue.return_value = {"id": "121212", "code": "343434", "expires_in": 300}
-        with patch("device_pages.DeviceInvites", return_value=invites):
-            page = self.show_page(OminiDeskPage, "RemoteDesktop", backend)
+        page = self.show_page(OminiDeskPage, "RemoteDesktop", backend)
         self.wait_until(lambda: page.migrate_button.isVisible() and page._worker is None)
         self.assertNotIn("PRIVATE-LEGACY-CONFIG", page.status.text())
-        invites.issue.assert_not_called()
+        self.assertFalse(page.code_button.isEnabled())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             page.migrate_button.click()
         self.assertEqual(backend.prepare_receiver.call_count, 1)
@@ -535,68 +531,51 @@ class DevicePageTests(unittest.TestCase):
             page.migrate_button.click()
         self.wait_until(lambda: page.retry_button.isVisible() and page._worker is None)
         self.assertIn("退出 RustDesk", page.status.text())
-        invites.issue.assert_not_called()
+        self.assertFalse(page.code_button.isEnabled())
         page.retry_button.click()
         self.wait_until(lambda: page.migrate_button.isVisible() and page._worker is None)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             page.migrate_button.click()
-        self.wait_until(lambda: page.local_code.text() == "343434")
+        self.wait_until(page.code_button.isEnabled)
         backend.prepare_receiver.assert_called_with(allow_reconfigure=True)
         self.assertTrue(page.migrate_button.isHidden())
 
-    def test_ominidesk_discards_hidden_invites_and_redacts_failures(self):
+    def test_ominidesk_discards_hidden_preparation_and_redacts_failures(self):
         backend = Mock()
-        backend.get_local_id.return_value = "123456789"
-        invites = Mock()
-        issued, release = Event(), Event()
+        started, release = Event(), Event()
         self.addCleanup(release.set)
 
-        def delayed_issue(*_args):
-            issued.set()
-            release.wait(2)
-            return {"id": "111111", "code": "222222", "expires_in": 300}
+        def local_id():
+            if backend.get_local_id.call_count == 1:
+                started.set()
+                release.wait(2)
+            elif backend.get_local_id.call_count == 2:
+                raise RuntimeError("PRIVATE-DATA")
+            return "123456789"
 
-        with patch("device_pages.RemoteDesktop", return_value=backend), \
-                patch("device_pages.DeviceInvites", return_value=invites):
+        backend.get_local_id.side_effect = local_id
+        with patch("device_pages.RemoteDesktop", return_value=backend):
             page = OminiDeskPage(self.root)
         self.addCleanup(self.close_page, page)
-        invites.issue.assert_not_called()
         backend.ensure_client.assert_not_called()
 
-        def issue(*args):
-            if invites.issue.call_count == 1:
-                return delayed_issue(*args)
-            if invites.issue.call_count == 2:
-                raise RuntimeError("PRIVATE-DATA")
-            return {"id": "333333", "code": "444444", "expires_in": 300, "revoke_token": "PRIVATE-REVOKE"}
-
-        invites.issue.side_effect = issue
         page.show()
-        self.wait_until(issued.is_set)
+        self.wait_until(started.is_set)
         page.peer_code.setText("654321")
         page.hide()
         release.set()
         self.wait_ready(page)
-        self.assertEqual(page.local_code.text(), "—")
+        self.assertEqual(page.local_id.text(), "—")
         self.assertEqual(page.peer_code.text(), "")
-        self.assertEqual(invites.issue.call_count, 1)
-        invites.revoke.assert_called_once_with("remote", {"id": "111111", "code": "222222", "expires_in": 300})
         page.show()
         self.wait_until(lambda: page.retry_button.isVisible() and page._worker is None)
         self.assertNotIn("PRIVATE-DATA", page.status.text())
-        self.assertEqual(page.local_code.text(), "—")
         page.retry_button.click()
-        self.wait_until(lambda: page.local_code.text() == "444444" and page._worker is None)
-        self.assertNotIn("PRIVATE-REVOKE", page.status.text())
-        invites.redeem.side_effect = ValueError("PRIVATE-PAIRING-SERVER")
+        self.wait_until(page.code_button.isEnabled)
         page.peer_id.setText("654321")
         page.peer_code.setText("123123")
-        page.connect_button.click()
-        self.wait_ready(page)
+        with patch.object(page.host, "start", side_effect=ValueError("PRIVATE-SESSION")) as launch:
+            self.wait_until(lambda: launch.called)
         self.assertEqual(page.peer_code.text(), "")
-        self.assertNotIn("PRIVATE-PAIRING-SERVER", page.status.text())
+        self.assertNotIn("PRIVATE-SESSION", page.status.text())
         self.assertTrue(page.session.isHidden())
-        page.refresh_button.click()
-        self.wait_until(lambda: invites.issue.call_count == 4 and page._worker is None)
-        page._invite_timer.timeout.emit()
-        self.assertEqual(page.local_code.text(), "—")

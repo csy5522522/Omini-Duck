@@ -1,6 +1,6 @@
 # 客户版配对服务
 
-同一批客户安装包应连接同一套配对服务和 OminiDesk 远控网络。发布者在构建时提供连接信息，客户页面只显示短 ID 和验证码。
+同一批客户安装包应连接同一套配对服务和 OminiDesk 远控网络。发布者在构建时提供连接信息。文件夹配对使用短 ID 和验证码，OminiDesk 使用固定设备 ID 以及 RustDesk 一次性验证码或本机批准。
 
 ## 运行配对服务
 
@@ -33,11 +33,11 @@ python3 -m server.pairing_invites --port 8765 --trust-proxy
 
 公网 CA 签发的 HTTPS 证书使用默认信任库。若由自有 CA 签发，在 JSON 顶层添加 `"pairing_ca": "pairing-ca.pem"` 并把公开 CA 证书放在 JSON 旁。服务端私钥由服务器保管。
 
-同一套远控服务更换域名时，可以在 `remote_desktop` 中添加 `"receiver_aliases": [{"id_server": "old-access.example.com", "relay_server": "old-relay.example.com"}]`。发布者应确认每对旧地址仍指向同一套 ID 和中继服务，且使用当前公钥。旧接收端的地址组合、公钥和点击批准方式都匹配时，可继续使用原配置和运行中的引擎。新接收端和发起连接的一方使用主地址。
+同一套远控服务更换域名时，可以在 `remote_desktop` 中添加 `"receiver_aliases": [{"id_server": "old-access.example.com", "relay_server": "old-relay.example.com"}]`。发布者应确认每对旧地址仍指向同一套 ID 和中继服务，且使用当前公钥。接收端的地址组合、公钥和接收方式都匹配时，可继续使用原配置和运行中的引擎。应用新接收方式需要本机确认。新接收端和发起连接的一方使用主地址。
 
 ```powershell
 .\scripts\build_release.ps1 -DeviceServicesFile $deviceServicesFile -RequirePinnedEngine
 .\scripts\build_installer.ps1
 ```
 
-安装包会包含公共连接信息。向客户分发前，在两个独立网络上的设备间完成一次兑换、允许配对和测试文件同步，再验证一次经接收方批准的远控会话。
+安装包会包含公共连接信息。向客户分发前，在两个独立网络上的设备间验证文件夹配对和同步，再分别验证经验证码连接和经接收方批准的远控会话。

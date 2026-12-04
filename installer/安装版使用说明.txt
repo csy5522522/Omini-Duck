@@ -1,7 +1,7 @@
-Omini工具箱 2.1.6 · Windows 安装版
+Omini工具箱 2.1.7 · Windows 安装版
 
 安装与启动
-双击 Omini-Toolbox-2.1.6-Setup.exe（本地构建文件名为 Omini工具箱-2.1.6-Setup.exe），选择安装目录后点击安装。
+双击 Omini-Toolbox-2.1.7-Setup.exe（本地构建文件名为 Omini工具箱-2.1.7-Setup.exe），选择安装目录后点击安装。
 安装会自动放置完整程序、依赖和 AI 账号池引擎。
 安装完成后从开始菜单或桌面快捷方式打开首页，左侧菜单进入各助手。
 
@@ -12,8 +12,8 @@ Omini工具箱 2.1.6 · Windows 安装版
 关闭窗口后可在系统托盘继续同步。彻底退出时会暂停，下次启动工具箱可恢复已启用的同步。
 
 OminiDesk 远程控制
-接收方打开「远程控制」，把本机的 6 位 ID 和临时验证码发给对方。发起方输入两组数字并点击「连接」。接收方批准后，发起方即可在工具箱内操作远程桌面。
-会话工具栏可以全屏、还原和断开。验证码 5 分钟有效，每组只能使用一次。点击「更换」可生成新的一组。请使用当前功能页面显示的邀请码。
+「远程控制」显示本机固定设备 ID。接收方可在 RustDesk 查看或更换一次性验证码。发起方填完 ID 和 6 位验证码后自动连接，只填 ID 时点击「请求对方确认」，由接收方批准。
+「我的设备」可保存设备 ID 和名称。会话可通过工具栏放大、缩小、全屏或断开。放大后用滚动条查看。工具栏有焦点时，Ctrl+Alt+= 放大，Ctrl+Alt+- 缩小，Ctrl+Alt+0 恢复适应窗口。
 远程控制由开源 RustDesk 引擎提供，客户端采用 AGPL-3.0 许可证。
 RustDesk 源码 https://github.com/rustdesk/rustdesk
 RustDesk 许可证 https://github.com/rustdesk/rustdesk/blob/master/LICENCE

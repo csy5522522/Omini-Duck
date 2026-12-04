@@ -84,7 +84,16 @@ class RemoteDesktopTests(unittest.TestCase):
                 self.desktop.connect("123456789@public")
             launch.assert_called_once()
 
-    def test_packaged_receiver_alias_reuses_running_engine_only_for_exact_pair_key_and_click(self):
+    def test_one_time_code_authenticates_without_an_approval_request(self):
+        with patch.object(self.desktop, "_require_client", return_value=self.client):
+            request = self.desktop.session_request("123456789", code="000 432")
+            query = parse_qs(urlsplit(request.uri).query)
+            self.assertEqual(query, {"key": [PUBLIC_KEY], "password": ["000432"]})
+            self.assertNotIn("000432", repr(request))
+            with self.assertRaises(ValueError):
+                self.desktop.session_request("123456789", code="code&request-approval=true")
+
+    def test_packaged_receiver_alias_reuses_engine_with_expected_network_and_policy(self):
         from release_packaging import copy_device_services
 
         remote = self.settings.to_mapping()
@@ -116,6 +125,7 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), original)
             self.assertEqual(self.desktop.session_request("987654321").server, self.settings.id_server)
             for overrides in ({"key": base64.b64encode(b"x" * 32).decode("ascii")}, {"approve-mode": "password"},
+                              {"verification-method": "use-both-passwords"},
                               {"relay-server": self.settings.relay_server}, {"custom-rendezvous-server": "other.test"},
                               {"custom-rendezvous-server": "old.example.test:21115"}):
                 with self.subTest(overrides=overrides):
@@ -174,7 +184,9 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(tomllib.loads(text.decode())["options"],
                              {"custom-rendezvous-server": self.settings.id_server,
                               "relay-server": self.settings.relay_server,
-                              "key": PUBLIC_KEY, "approve-mode": "click"})
+                              "key": PUBLIC_KEY, "approve-mode": "password-click",
+                              "verification-method": "use-temporary-password", "temporary-password-length": "6",
+                              "allow-numeric-one-time-password": "Y"})
             self.assertEqual(self.desktop.prepare_receiver(), 17)
             self.assertEqual(startup.read_bytes(), text)
             self.desktop.save_settings("another.example.test", "", PUBLIC_KEY)
@@ -208,7 +220,8 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(updated["rendezvous_server"], "old.example.test:21116")
             self.assertEqual(updated["other"]["name"], "keep")
             self.assertEqual(updated["options"]["allow-file-transfer"], "N")
-            self.assertEqual(updated["options"]["approve-mode"], "click")
+            self.assertEqual(updated["options"]["approve-mode"], "password-click")
+            self.assertEqual(updated["options"]["verification-method"], "use-temporary-password")
             self.assertEqual(updated["options"]["custom-rendezvous-server"], self.settings.id_server)
             launch.assert_called_once_with(self.client)
 
@@ -231,7 +244,7 @@ class RemoteDesktopTests(unittest.TestCase):
             process.terminate.assert_called_once()
             spawn.assert_called_once()
 
-    def test_local_id_requires_the_expected_native_server_and_click_approval(self):
+    def test_local_id_requires_the_expected_native_server_and_receiver_policy(self):
         with patch.object(self.desktop, "_require_client", return_value=self.client), \
                 patch.object(module, "_client_candidates", return_value=[]), \
                 patch.object(module, "_running_client_paths", return_value=[]), \
@@ -245,9 +258,9 @@ class RemoteDesktopTests(unittest.TestCase):
             self.assertEqual(self.desktop.get_local_id(), "123456789")
             self.assertEqual(run.call_args.args[0], [str(self.client), "--get-id"])
             config = self.native / "config" / "RustDesk2.toml"
-            config.write_text(config.read_text(encoding="utf-8").replace('approve-mode = "click"', 'approve-mode = "password"'),
-                              encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "点击批准"):
+            changed = config.read_text(encoding="utf-8").replace('approve-mode = "password-click"', 'approve-mode = "click"')
+            config.write_text(changed, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "接收方式"):
                 self.desktop.get_local_id()
 
     def test_download_validates_hash_and_does_not_leave_partial_files(self):
@@ -276,6 +289,9 @@ class EmbeddedSessionTests(unittest.TestCase):
 
     def setUp(self):
         self.host = EmbeddedRemoteDesktop()
+        fixed_view = patch("remote_desktop_window._prepare_fixed_view")
+        self.configure_view = fixed_view.start()
+        self.addCleanup(fixed_view.stop)
         self.addCleanup(self.host.deleteLater)
         self.addCleanup(self.host._shutdown)
         self.native = self.host._native = Mock()
@@ -312,6 +328,7 @@ class EmbeddedSessionTests(unittest.TestCase):
 
     def test_failed_post_keeps_ownership_and_retry_waits_for_the_actual_gui(self):
         self.attach()
+        self.configure_view.assert_called_once_with(self.request)
         self.native.close.return_value = False
         self.host.close_session()
         self.assertIn("未送达", self.messages[-1])

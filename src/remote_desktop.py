@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
@@ -38,6 +38,17 @@ _RELAY_PORT = 21117
 _NATIVE_CONFIG_LIMIT = 262_144
 
 
+def normalize_remote_device_id(value: str) -> str:
+    """Return a valid RustDesk device ID, or an empty string for invalid input."""
+    compact = "".join(value.split()) if isinstance(value, str) else ""
+    return compact if _PEER_ID.fullmatch(compact) else ""
+
+
+def normalize_remote_code(value: str) -> str:
+    digits = "".join(value.split()) if isinstance(value, str) else ""
+    return digits if re.fullmatch(r"[0-9]{6}", digits) else ""
+
+
 class ReceiverConfigurationRequired(ValueError):
     """The existing receiver needs the user's consent to change settings."""
 
@@ -56,7 +67,7 @@ class RemoteDesktopRequest:
     images: tuple[Path, ...]
     peer_id: str
     server: str
-    uri: str
+    uri: str = field(repr=False)
 
 
 def _endpoint(value: str, default_port: int) -> str:
@@ -228,22 +239,28 @@ def _read_native_options(profile: Path) -> dict:
     return options if isinstance(options, dict) else {}
 
 
-def _native_matches(profile: Path, settings: RemoteDesktopSettings) -> bool:
-    options = _read_native_options(profile)
+def _receiver_matches(options: dict, settings: RemoteDesktopSettings) -> bool:
+    if not isinstance(options, dict):
+        return False
     try:
         pair = _server_pair(options.get("custom-rendezvous-server", ""), options.get("relay-server", ""))
-        return (options.get("key") == settings.public_key
-                and (pair == (settings.id_server, settings.relay_server) or pair in settings.receiver_aliases))
+        return ((pair == (settings.id_server, settings.relay_server) or pair in settings.receiver_aliases)
+                and all(options.get(key) == value for key, value in _receiver_policy(settings).items()))
     except ValueError:
         return False
+
+
+def _receiver_policy(settings: RemoteDesktopSettings) -> dict[str, str]:
+    return {"key": settings.public_key, "approve-mode": "password-click",
+            "verification-method": "use-temporary-password", "temporary-password-length": "6",
+            "allow-numeric-one-time-password": "Y"}
 
 
 def _receiver_options(settings: RemoteDesktopSettings) -> dict[str, str]:
     return {
         "custom-rendezvous-server": settings.id_server,
         "relay-server": settings.relay_server,
-        "key": settings.public_key,
-        "approve-mode": "click",
+        **_receiver_policy(settings),
     }
 
 
@@ -376,7 +393,7 @@ class RemoteDesktop:
         return self._start(self._require_client())
 
     def prepare_receiver(self, *, allow_reconfigure: bool = False) -> int:
-        """Initialize the background receiver with explicit, click-only approval."""
+        """Initialize the receiver for one-time codes and click approval."""
         with self._receiver_lock:
             return self._prepare_receiver(allow_reconfigure)
 
@@ -384,11 +401,11 @@ class RemoteDesktop:
         settings = self._require_settings()
         client = self._require_client()
         profile = _native_profile()
-        if _native_matches(profile, settings) and _read_native_options(profile).get("approve-mode") == "click":
+        if _receiver_matches(_read_native_options(profile), settings):
             return self._start_receiver(client)
         existing = profile.exists()
         if existing and not allow_reconfigure:
-            raise ReceiverConfigurationRequired("远程引擎已有本机设置，请确认更新服务器和仅点击批准方式。")
+            raise ReceiverConfigurationRequired("远程引擎已有本机设置，请确认更新服务器和本机接收方式。")
         if _running_client_paths():
             raise ReceiverInUse()
         if not existing:
@@ -439,18 +456,12 @@ class RemoteDesktop:
             if process is not None and process.poll() is None:
                 process.terminate()
 
-    @staticmethod
-    def _require_click_approval(profile: Path) -> None:
-        if _read_native_options(profile).get("approve-mode") != "click":
-            raise ValueError("请在 OminiDesk 中开启需要点击批准的本机接收。")
-
     def get_local_id(self) -> str:
         settings = self._require_settings()
         client = self._require_client()
         profile = _native_profile()
-        if not _native_matches(profile, settings):
-            raise ValueError("请先在 OminiDesk 中应用相同的网络设置，再读取本机 ID。")
-        self._require_click_approval(profile)
+        if not _receiver_matches(_read_native_options(profile), settings):
+            raise ValueError("请先在 OminiDesk 中应用相同的网络设置和接收方式，再读取本机 ID。")
         try:
             result = self._read_client_id(client)
         except subprocess.TimeoutExpired:
@@ -466,10 +477,12 @@ class RemoteDesktop:
         return subprocess.run([str(client), "--get-id"], cwd=str(client.parent), capture_output=True,
                               timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-    def session_request(self, peer_id: str) -> RemoteDesktopRequest:
-        value = "".join(peer_id.split())
-        if not _PEER_ID.fullmatch(value):
+    def session_request(self, peer_id: str, *, code: str = "") -> RemoteDesktopRequest:
+        value = normalize_remote_device_id(peer_id)
+        if not value:
             raise ValueError("请输入对方在 OminiDesk 中显示的设备 ID。")
+        if code and not normalize_remote_code(code):
+            raise ValueError("请输入 6 位数字验证码。")
         settings = self._require_settings()
         client = self._require_client()
         images = [client]
@@ -482,14 +495,13 @@ class RemoteDesktop:
         for running in _running_client_paths():
             if running and (image := Path(running)) not in images and _client_version(image) >= _MIN_VERSION:
                 images.append(image)
-        # One URI keeps public key and native approval in the same query even when
-        # RustDesk forwards this request to an already-running Windows GUI.
-        query = urlencode({"key": settings.public_key, "request-approval": "true"})
+        credentials = {"password": normalize_remote_code(code)} if code else {"request-approval": "true"}
+        query = urlencode({"key": settings.public_key, **credentials})
         target = f"rustdesk://connect/{value}/r@{settings.id_server}?{query}"
         return RemoteDesktopRequest(client, tuple(images), value, settings.id_server, target)
 
     def start_session(self, request: RemoteDesktopRequest) -> int:
         return self._start(request.client, request.uri)
 
-    def connect(self, peer_id: str) -> int:
-        return self.start_session(self.session_request(peer_id))
+    def connect(self, peer_id: str, *, code: str = "") -> int:
+        return self.start_session(self.session_request(peer_id, code=code))

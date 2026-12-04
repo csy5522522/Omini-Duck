@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import json
 import os
+import re
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 from time import monotonic
 
+import tomllib
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QScrollArea, QWidget
 
-from remote_desktop import RemoteDesktop, RemoteDesktopRequest
+from assistant_data import atomic_bytes
+from remote_desktop import RemoteDesktop, RemoteDesktopRequest, _native_profile
 
 _REMOTE_SUFFIX = " - Remote Desktop - RustDesk"
 _GWL_STYLE = -16
@@ -29,6 +34,48 @@ _SWP_ASYNCWINDOWPOS = 0x4000
 _WM_CLOSE = 0x0010
 _WINDOW_TIMEOUT = 20
 _CLOSE_TIMEOUT = 5
+_PEER_CONFIG_LIMIT = 262_144
+_FIXED_VIEW = {"view_style": "adaptive", "scroll_style": "scrollbar",
+               "follow_remote_cursor": False, "follow_remote_window": False}
+
+
+def _fixed_view_config(data: bytes) -> bytes:
+    encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+    try:
+        text = data.decode(encoding)
+        previous = tomllib.loads(text)
+        if all(type(previous.get(key)) is type(value) and previous[key] == value
+               for key, value in _FIXED_VIEW.items()):
+            return data
+        newline = "\r\n" if "\r\n" in text else "\n"
+        fields = "|".join(_FIXED_VIEW)
+        assignments = (f"{key} = {json.dumps(value)}" for key, value in _FIXED_VIEW.items())
+        table = re.search(r"(?m)^[ \t]*\[", text)
+        end = table.start() if table else len(text)
+        top = re.sub(rf"""(?m)^[ \t]*["']?(?:{fields})["']?[ \t]*=[^\r\n]*(?:\r?\n|$)""", "", text[:end])
+        updated = newline.join(assignments) + newline + top + text[end:]
+        if tomllib.loads(updated) != {**previous, **_FIXED_VIEW}:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("远程显示配置格式不受支持，原有设置已保留。") from None
+    return updated.encode(encoding)
+
+
+def _prepare_fixed_view(request: RemoteDesktopRequest) -> None:
+    # RustDesk strips the relay suffix and query before locating the peer TOML.
+    identity = f"{request.peer_id}@{request.server}".encode("ascii")
+    filename = "base64_" + base64.b64encode(identity).decode("ascii") + ".toml"
+    path = _native_profile() / "config" / "peers" / filename
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_PEER_CONFIG_LIMIT + 1)
+    except FileNotFoundError:
+        data = b""
+    if len(data) > _PEER_CONFIG_LIMIT:
+        raise ValueError("远程显示配置过大，原有设置已保留。")
+    updated = _fixed_view_config(data)
+    if updated != data:
+        atomic_bytes(path, updated)
 
 
 @dataclass(frozen=True)
@@ -271,6 +318,7 @@ class EmbeddedRemoteDesktop(QWidget):
     session_changed = Signal(bool)
     close_stalled = Signal()
     session_result = Signal(str)
+    view_ready = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -297,15 +345,16 @@ class EmbeddedRemoteDesktop(QWidget):
     def is_active(self) -> bool:
         return self._request is not None
 
-    def start(self, remote: RemoteDesktop, peer_id: str) -> None:
+    def start(self, remote: RemoteDesktop, peer_id: str, *, code: str | None = None) -> None:
         if self._native is None:
             raise ValueError("远程画面嵌入适用于 Windows。")
         if self.is_active():
             raise ValueError("请先结束当前远程会话。")
-        request = remote.session_request(peer_id)
+        request = remote.session_request(peer_id) if code is None else remote.session_request(peer_id, code=code)
         existing = self._native.remote_windows(request)
         if any(self._native.is_visible(window.handle) for window in existing):
             raise ValueError("远程引擎已有独立会话，请先结束原有会话。")
+        _prepare_fixed_view(request)
         remote.start_session(request)
         self._existing_windows = {window.key for window in existing}
         self._request = request
@@ -358,6 +407,7 @@ class EmbeddedRemoteDesktop(QWidget):
         self._close_requested_at = None
         self._close_attempted = False
         self._problem = ""
+        self.view_ready.emit(False)
 
     def _finish(self, message: str) -> None:
         self._release()
@@ -402,6 +452,7 @@ class EmbeddedRemoteDesktop(QWidget):
                 self._stall("远程窗口正在恢复。请查看 RustDesk 中的会话。")
             else:
                 self._attached = None
+                self.view_ready.emit(False)
                 if self._close_requested_at is None:
                     self._stall("会话画面已隐藏。工具箱正在等待引擎确认断开。")
         if self._window is None:
@@ -442,6 +493,7 @@ class EmbeddedRemoteDesktop(QWidget):
                     self.status_changed.emit("画面未能嵌入，正在等待远程引擎确认断开。")
                 return
             self._problem = ""
+            self.view_ready.emit(True)
             self.status_changed.emit("OminiDesk 会话画面已打开。连接状态和批准请求显示在画面中。")
         elif self._close_requested_at is not None:
             if not self._close_attempted:
@@ -478,3 +530,56 @@ class EmbeddedRemoteDesktop(QWidget):
                 except OSError:
                     pass
             self._release()
+
+
+class RemoteDesktopViewport(QScrollArea):
+    """Resize RustDesk's adaptive canvas and clip it at a fixed viewport."""
+
+    zoom_changed = Signal(int)
+    minimum_zoom = 50
+    maximum_zoom = 200
+    zoom_step = 25
+
+    def __init__(self, host: EmbeddedRemoteDesktop, parent=None):
+        super().__init__(parent)
+        self.zoom = 100
+        self.setObjectName("remoteDesktopViewport")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.setWidget(host)
+
+    def set_zoom(self, percent: int) -> None:
+        level = max(self.minimum_zoom, min(self.maximum_zoom, percent))
+        if level == self.zoom:
+            return
+        self.zoom = level
+        self._resize_host()
+        self.zoom_changed.emit(level)
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self.zoom + self.zoom_step)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self.zoom - self.zoom_step)
+
+    def fit(self) -> None:
+        self.set_zoom(100)
+
+    def _resize_host(self) -> None:
+        host = self.widget()
+        if host is None:
+            return
+        bars = self.horizontalScrollBar(), self.verticalScrollBar()
+        # Keep the centre of the current view stationary as scale changes.
+        centers = [((bar.value() + bar.pageStep() / 2) / (bar.maximum() + bar.pageStep()))
+                   if bar.maximum() and bar.pageStep() else 0.5 for bar in bars]
+        size = self.maximumViewportSize()
+        host.setFixedSize(max(1, round(size.width() * self.zoom / 100)),
+                          max(1, round(size.height() * self.zoom / 100)))
+        for bar, center in zip(bars, centers):
+            bar.setValue(round(center * (bar.maximum() + bar.pageStep()) - bar.pageStep() / 2))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._resize_host()

@@ -4,16 +4,18 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog,
+    QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QToolButton,
     QVBoxLayout, QWidget,
 )
 
 from device_invites import DeviceInvites
 from folder_pairing import FolderPairingService, preview_receive_folder, receive_folder_name
-from remote_desktop import ReceiverInUse, RemoteDesktop
+from remote_desktop import ReceiverInUse, RemoteDesktop, normalize_remote_code, normalize_remote_device_id
+from remote_devices import MAX_DEVICE_NAME_LENGTH, RemoteDevices
 from ui_layout import FlowLayout
 
 
@@ -816,32 +818,24 @@ class SyncthingPage(_DevicePage):
 
 class OminiDeskPage(_DevicePage):
     def __init__(self, data_dir: Path, parent=None):
-        from threading import Lock
-
         from PySide6.QtGui import QKeySequence, QShortcut
 
-        from remote_desktop_window import EmbeddedRemoteDesktop
+        from remote_desktop_window import EmbeddedRemoteDesktop, RemoteDesktopViewport
 
         super().__init__("远程控制", "OminiDesk", parent)
         self.client = RemoteDesktop(data_dir)
-        self.invites = DeviceInvites(data_dir)
         self._engine_ready = False
         self._receiver_started = False
         self._receiver_id = ""
-        self._local_digits = ""
-        self._current_invite = None
-        self._pending_invite = None
-        self._invite_lock = Lock()
-        self._revoke_workers = set()
         self._view_generation = 0
         self._worker_generation = 0
         self._refresh_on_idle = False
-        self._operation = ""
         self._fullscreen = None
         self._changing_fullscreen = False
-        self._invite_timer = QTimer(self)
-        self._invite_timer.setSingleShot(True)
-        self._invite_timer.timeout.connect(self._refresh_invite)
+        self._auto_connect = QTimer(self)
+        self._auto_connect.setInterval(350)
+        self._auto_connect.setSingleShot(True)
+        self._auto_connect.timeout.connect(self.connect_peer)
 
         self.home = QWidget()
         home = QVBoxLayout(self.home)
@@ -850,43 +844,38 @@ class OminiDeskPage(_DevicePage):
         receive = QGroupBox("本机")
         receive_layout = QFormLayout(receive)
         self.local_id = self._credential_label("本机 ID")
-        self.local_code = self._credential_label("本机临时验证码")
-        code_row = QHBoxLayout()
-        code_row.addWidget(self.local_code, 1)
-        self.refresh_button = _button("更换", self._refresh_invite)
-        self.refresh_button.setAccessibleName("更换本机临时验证码")
-        self.refresh_button.hide()
-        code_row.addWidget(self.refresh_button)
-        receive_layout.addRow("数字 ID", self.local_id)
-        receive_layout.addRow("临时验证码", code_row)
+        self.code_button = _button("在 RustDesk 查看或更换", self._open_code)
+        receive_layout.addRow("设备 ID", self.local_id)
+        receive_layout.addRow("临时验证码", self.code_button)
         home.addWidget(receive)
 
         send = QGroupBox("连接对方")
         send_layout = QFormLayout(send)
         self.peer_id = QLineEdit()
         self.peer_id.setAccessibleName("对方 ID")
-        self.peer_id.setPlaceholderText("输入 6 位数字")
-        self.peer_id.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
-        self.peer_id.setMaxLength(12)
+        self.peer_id.setPlaceholderText("输入对方的固定设备 ID")
+        self.peer_id.setMaxLength(32)
         self.peer_code = QLineEdit()
         self.peer_code.setAccessibleName("对方临时验证码")
-        self.peer_code.setPlaceholderText("输入 6 位数字")
+        self.peer_code.setPlaceholderText("输入 6 位数字后自动连接")
         self.peer_code.setEchoMode(QLineEdit.EchoMode.Password)
         self.peer_code.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
         self.peer_code.setMaxLength(12)
         send_layout.addRow("对方 ID", self.peer_id)
-        send_layout.addRow("临时验证码", self.peer_code)
-        self.connect_button = _button("连接", self.connect_peer)
+        send_layout.addRow("临时验证码（可选）", self.peer_code)
+        self.connect_button = _button("请求对方确认", self.connect_peer)
         self.connect_button.setObjectName("primary")
         send_layout.addRow("", self.connect_button)
         self.session_result = _note()
         self.session_result.setAccessibleName("上次远程会话结果")
         self.session_result.hide()
         send_layout.addRow("", self.session_result)
-        for field in (self.peer_id, self.peer_code):
-            field.textChanged.connect(self._update_buttons)
-            field.returnPressed.connect(self.connect_peer)
+        self.peer_id.textChanged.connect(self._peer_id_changed)
+        self.peer_code.textChanged.connect(self._queue_auto_connect)
+        self.peer_id.returnPressed.connect(self.connect_peer)
+        self.peer_code.returnPressed.connect(self.connect_peer)
         home.addWidget(send)
+        home.addWidget(self._build_my_devices(data_dir))
 
         self.retry_button = _button("重新获取", self._retry_receive)
         self.retry_button.hide()
@@ -906,6 +895,28 @@ class OminiDeskPage(_DevicePage):
         self.session_title = QLabel("远程会话")
         toolbar.addWidget(self.session_title, 1)
         self.host = EmbeddedRemoteDesktop(self.session)
+        self.viewport = RemoteDesktopViewport(self.host, self.session)
+        self.zoom_out_button = _button("−", self.viewport.zoom_out)
+        self.fit_button = _button("100%", self.viewport.fit)
+        self.zoom_in_button = _button("+", self.viewport.zoom_in)
+        zoom_controls = (
+            (self.zoom_out_button, "缩小画面", "Ctrl+Alt+-", self.viewport.zoom_out),
+            (self.fit_button, "适应窗口", "Ctrl+Alt+0", self.viewport.fit),
+            (self.zoom_in_button, "放大画面", "Ctrl+Alt+=", self.viewport.zoom_in),
+        )
+        self._zoom_shortcuts = []
+        for button, label, sequence, action in zoom_controls:
+            button.setAccessibleName(label)
+            button.setToolTip(f"{label}（焦点在会话工具栏时按 {sequence}）")
+            toolbar.addWidget(button)
+            shortcut = QShortcut(QKeySequence(sequence), self.session)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(action)
+            self._zoom_shortcuts.append(shortcut)
+        self._can_zoom = False
+        self.host.view_ready.connect(self._remote_view_ready)
+        self.viewport.zoom_changed.connect(self._refresh_zoom_controls)
+        self._refresh_zoom_controls()
         self.fullscreen_button = _button("全屏", self._toggle_fullscreen)
         toolbar.addWidget(self.fullscreen_button)
         self.disconnect_button = _button("断开连接", self.host.close_session)
@@ -914,7 +925,7 @@ class OminiDeskPage(_DevicePage):
         self.handoff_button.hide()
         toolbar.addWidget(self.handoff_button)
         session_layout.addLayout(toolbar)
-        session_layout.addWidget(self.host, 1)
+        session_layout.addWidget(self.viewport, 1)
         self.session.hide()
         self.sections.addWidget(self.session, 1)
         self.host.session_changed.connect(self._session_changed)
@@ -927,6 +938,125 @@ class OminiDeskPage(_DevicePage):
         self._escape.activated.connect(self._restore_window)
         self._update_buttons()
 
+    def _remote_view_ready(self, ready):
+        self._can_zoom = ready
+        if not ready:
+            self.viewport.fit()
+        self._refresh_zoom_controls()
+
+    def _refresh_zoom_controls(self):
+        level = self.viewport.zoom
+        self.fit_button.setText(f"{level}%")
+        self.zoom_out_button.setEnabled(self._can_zoom and level > self.viewport.minimum_zoom)
+        self.fit_button.setEnabled(self._can_zoom)
+        self.zoom_in_button.setEnabled(self._can_zoom and level < self.viewport.maximum_zoom)
+        for shortcut in self._zoom_shortcuts:
+            shortcut.setEnabled(self._can_zoom)
+
+    def _build_my_devices(self, data_dir):
+        self.saved_devices = RemoteDevices(data_dir)
+        group = QGroupBox("我的设备")
+        layout = QVBoxLayout(group)
+        self.saved_device_note = _note()
+        layout.addWidget(self.saved_device_note)
+        self.saved_device_list = QListWidget()
+        self.saved_device_list.setAccessibleName("我的设备列表")
+        self.saved_device_list.setMaximumHeight(140)
+        layout.addWidget(self.saved_device_list)
+        actions = FlowLayout(spacing=8)
+        self.add_device_button = _button("添加到我的设备", self._add_saved_device)
+        self.rename_device_button = _button("重命名", self._rename_saved_device)
+        self.remove_device_button = _button("移除", self._remove_saved_device)
+        for button in (self.add_device_button, self.rename_device_button, self.remove_device_button):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.saved_device_list.currentItemChanged.connect(self._select_saved_device)
+        self.saved_device_list.itemClicked.connect(self._fill_saved_device)
+        try:
+            self._show_saved_devices(self.saved_devices.load())
+        except ValueError as error:
+            self._show_saved_devices({})
+            self._show_saved_device_error(str(error))
+        return group
+
+    def _show_saved_devices(self, devices, selected=""):
+        self.saved_device_list.setVisible(bool(devices))
+        self.saved_device_note.setText("尚未添加设备。" if not devices else "")
+        self.saved_device_note.setVisible(not devices)
+        with QSignalBlocker(self.saved_device_list):
+            self.saved_device_list.clear()
+            for device_id, name in sorted(devices.items(), key=lambda item: (item[1].casefold() or item[0], item[0])):
+                label = f"{name}（{device_id}）" if name else device_id
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, (device_id, name))
+                self.saved_device_list.addItem(item)
+                if device_id == selected:
+                    self.saved_device_list.setCurrentItem(item)
+        self._update_saved_device_actions()
+
+    def _show_saved_device_error(self, message):
+        self.saved_device_note.setText(message)
+        self.saved_device_note.show()
+
+    def _update_saved_device_actions(self):
+        has_selection = self.saved_device_list.currentItem() is not None
+        self.rename_device_button.setEnabled(has_selection)
+        self.remove_device_button.setEnabled(has_selection)
+
+    def _select_saved_device(self, current, _previous):
+        self._update_saved_device_actions()
+        self._fill_saved_device(current)
+
+    def _fill_saved_device(self, item):
+        if item is not None:
+            device_id, _ = item.data(Qt.ItemDataRole.UserRole)
+            self.peer_id.setText(device_id)
+
+    def _add_saved_device(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("添加到我的设备")
+        form = QFormLayout(dialog)
+        device_id = QLineEdit(normalize_remote_device_id(self.peer_id.text()))
+        device_id.setPlaceholderText("对方 OminiDesk 显示的设备 ID")
+        device_id.setMaxLength(32)
+        name = QLineEdit()
+        name.setMaxLength(MAX_DEVICE_NAME_LENGTH)
+        form.addRow("设备 ID", device_id)
+        form.addRow("设备名称（可选）", name)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setEnabled(bool(normalize_remote_device_id(device_id.text())))
+        device_id.textChanged.connect(lambda value: save.setEnabled(bool(normalize_remote_device_id(value))))
+        form.addRow(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        value, label = device_id.text(), name.text()
+        dialog.deleteLater()
+        if accepted and self._save_device(value, label):
+            self._fill_saved_device(self.saved_device_list.currentItem())
+
+    def _rename_saved_device(self):
+        if item := self.saved_device_list.currentItem():
+            device_id, name = item.data(Qt.ItemDataRole.UserRole)
+            value, accepted = QInputDialog.getText(self, "重命名设备", "设备名称（可选）", text=name)
+            if accepted:
+                self._save_device(device_id, value)
+
+    def _remove_saved_device(self):
+        if item := self.saved_device_list.currentItem():
+            device_id, _ = item.data(Qt.ItemDataRole.UserRole)
+            self._save_device(device_id, None)
+
+    def _save_device(self, device_id, name):
+        try:
+            devices = self.saved_devices.update(device_id, name)
+        except (OSError, ValueError) as error:
+            self._show_saved_device_error(str(error))
+            return False
+        self._show_saved_devices(devices, device_id)
+        return True
+
     @staticmethod
     def _credential_label(name):
         label = QLabel("—")
@@ -934,13 +1064,6 @@ class OminiDeskPage(_DevicePage):
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         return label
-
-    @staticmethod
-    def _digits(value):
-        if not isinstance(value, str):
-            return ""
-        digits = "".join(value.split())
-        return digits if len(digits) == 6 and digits.isascii() and digits.isdecimal() else ""
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -955,70 +1078,45 @@ class OminiDeskPage(_DevicePage):
         self._refresh_on_idle = False
         if self._worker is not None:
             self._worker.requestInterruption()
-        self._clear_invite()
+        self._auto_connect.stop()
         self.peer_code.clear()
         self.peer_id.clear()
         self._restore_window()
 
-    def _clear_invite(self):
-        self._invite_timer.stop()
-        self._local_digits = ""
-        self.local_id.setText("—")
-        self.local_code.setText("—")
-        self.refresh_button.hide()
-        current, self._current_invite = self._current_invite, None
-        with self._invite_lock:
-            pending, self._pending_invite = self._pending_invite, None
-        for invitation in (current, pending):
-            if invitation is not None:
-                self._revoke_async(invitation)
-
-    def _revoke(self, invitation):
-        try:
-            self.invites.revoke("remote", invitation)
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-            # The server also expires an invitation even when revocation fails.
-            pass
-
-    def _revoke_async(self, invitation):
-        worker = _DeviceWorker(lambda _: self._revoke(invitation), None, self)
-        self._revoke_workers.add(worker)
-        worker.finished.connect(self._revoke_finished)
-        worker.start()
-
-    def _revoke_finished(self):
-        worker = self.sender()
-        self._revoke_workers.discard(worker)
-        worker.deleteLater()
-
-    def active_workers(self) -> tuple[QThread, ...]:
-        return (*super().active_workers(), *self._revoke_workers)
-
     def _update_buttons(self):
         idle = not self._closing and self._worker is None
-        valid = self._digits(self.peer_id.text()) and self._digits(self.peer_code.text())
-        self.connect_button.setEnabled(bool(idle and self._engine_ready and valid))
+        code = self.peer_code.text().strip()
+        valid = normalize_remote_device_id(self.peer_id.text()) and (not code or normalize_remote_code(code))
+        self.connect_button.setEnabled(bool(idle and self._engine_ready and valid and not self.host.is_active()))
+        self.connect_button.setText("连接" if code else "请求对方确认")
         self.retry_button.setEnabled(idle)
         self.migrate_button.setEnabled(idle)
-        self.refresh_button.setEnabled(idle)
+        self.code_button.setEnabled(idle and bool(self._receiver_id))
+
+    def _peer_id_changed(self):
+        self.peer_code.clear()
+        self._update_buttons()
+
+    def _queue_auto_connect(self):
+        self._auto_connect.stop()
+        self._update_buttons()
+        if self.isVisible() and self.connect_button.isEnabled() and normalize_remote_code(self.peer_code.text()):
+            self._auto_connect.start()
 
     def _refresh_visible(self):
-        if (self._closing or not self.isVisible() or not self.session.isHidden() or self._local_digits
+        if (self._closing or not self.isVisible() or not self.session.isHidden() or self._receiver_id
                 or not self.migrate_button.isHidden() or not self.retry_button.isHidden()):
             return
         if self._worker is not None:
             self._refresh_on_idle = True
-        elif self._receiver_id:
-            self._request_invite()
         else:
             self._prepare()
 
-    def _run_visible(self, operation, action, on_success, progress, failure):
+    def _run_visible(self, action, on_success, progress, failure):
         if not self.isVisible() or self._closing or self._worker is not None:
             return
         generation = self._view_generation
         self._worker_generation = generation
-        self._operation = operation
 
         def work(worker):
             try:
@@ -1038,12 +1136,11 @@ class OminiDeskPage(_DevicePage):
         if self._closing or self._worker_generation != self._view_generation or not self.isVisible():
             return
         self.status.setText(message)
-        if self._operation != "connect":
-            self._clear_invite()
-            self.retry_button.show()
+        self.retry_button.show()
 
     def _operation_finished(self):
         super()._operation_finished()
+        self._queue_auto_connect()
         if self._refresh_on_idle:
             self._refresh_on_idle = False
             self._refresh_visible()
@@ -1084,16 +1181,17 @@ class OminiDeskPage(_DevicePage):
                 self.migrate_button.show()
             elif device_id:
                 self._receiver_id = device_id
-                self._refresh_on_idle = True
+                self.local_id.setText(device_id)
+                self.status.clear()
             else:
                 self.status.setText("暂时无法获取本机信息，请稍后重试。")
                 self.retry_button.show()
 
-        self._run_visible("prepare", prepare, prepared, "正在准备远程控制…", "暂时无法启动远程控制，请稍后重试。")
+        self._run_visible(prepare, prepared, "正在准备远程控制…", "暂时无法启动远程控制，请稍后重试。")
 
     def _confirm_configuration(self):
         if QMessageBox.question(
-            self, "开启本机接收", "将应用 OminiDesk 接收配置。每次收到协助请求，你仍需在本机点击批准。",
+            self, "开启本机接收", "将应用 OminiDesk 接收配置。持有效一次性验证码的人可以连接。仅提供 ID 的请求需要你在本机批准。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes:
             self.migrate_button.hide()
@@ -1103,96 +1201,41 @@ class OminiDeskPage(_DevicePage):
         self.retry_button.hide()
         self._refresh_visible()
 
-    def _refresh_invite(self):
-        self._clear_invite()
-        self._refresh_visible()
-
-    def _request_invite(self):
-        from time import monotonic
-
-        def issue(worker):
-            if worker.isInterruptionRequested():
-                return None
-            started = monotonic()
-            result = self.invites.issue("remote", self._receiver_id)
-            if not isinstance(result, dict):
-                raise ValueError
-            short_id, code = self._digits(result.get("id")), self._digits(result.get("code"))
-            expiry = result.get("expires_in")
-            if not short_id or not code or type(expiry) is not int or not 0 < expiry <= 300:
-                self._revoke(result)
-                raise ValueError
-            deadline = started + expiry
-            if deadline <= monotonic():
-                self._revoke(result)
-                raise ValueError
-            with self._invite_lock:
-                if not worker.isInterruptionRequested():
-                    self._pending_invite = result
-                    return result, short_id, code, deadline
-            self._revoke(result)
-            return None
-
-        def issued(result):
-            if result is None:
-                return
-            invitation, short_id, code, deadline = result
-            with self._invite_lock:
-                if self._pending_invite is not invitation:
-                    return
-                self._pending_invite = None
-            remaining = int((deadline - monotonic()) * 1000)
-            if remaining <= 0:
-                self._revoke_async(invitation)
-                self._refresh_on_idle = True
-                return
-            self._current_invite = invitation
-            self._local_digits = short_id
-            self.local_id.setText(short_id)
-            self.local_code.setText(code)
-            self.refresh_button.show()
-            self.status.clear()
-            self._invite_timer.start(remaining)
-
-        self._run_visible("issue", issue, issued, "正在获取本机验证码…", "暂时无法获取验证码，请稍后重试。")
+    def _open_code(self):
+        try:
+            self.client.open_client()
+        except (OSError, RuntimeError, ValueError):
+            self.status.setText("暂时无法打开 RustDesk，请稍后重试。")
+        else:
+            self.status.setText("在 RustDesk 的「一次性密码」旁查看或更换验证码。")
 
     def connect_peer(self):
         if not self.connect_button.isEnabled() or not self.isVisible() or self.host.is_active():
             return
-        peer = self._digits(self.peer_id.text())
-        code = self._digits(self.peer_code.text())
+        peer = normalize_remote_device_id(self.peer_id.text())
+        code = normalize_remote_code(self.peer_code.text())
+        self._auto_connect.stop()
         self.peer_code.clear()
-        if peer == self._local_digits:
-            self.status.setText("请输入对方的数字 ID。")
+        if peer.casefold() == self._receiver_id.casefold():
+            self.status.setText("请输入对方的设备 ID。")
             return
-
-        def redeem(worker):
-            if worker.isInterruptionRequested():
-                return ""
-            return self.invites.redeem("remote", peer, code)
-
-        def start(device_id):
-            if not isinstance(device_id, str) or not device_id or device_id == self._receiver_id:
-                self.status.setText("连接信息已失效，请向对方获取新的验证码。")
-                return
-            self.session_title.setText("远程会话")
-            try:
-                self.host.start(self.client, device_id)
-            except (OSError, RuntimeError, ValueError):
-                self.status.setText("暂时无法打开远程会话，请稍后重试。")
-
-        self._run_visible("connect", redeem, start, "正在验证连接信息…", "连接信息未通过验证，请核对 ID 和验证码后重试。")
+        self.session_title.setText("远程会话")
+        try:
+            self.host.start(self.client, peer, code=code or None)
+        except (OSError, RuntimeError, ValueError):
+            self.status.setText("暂时无法打开远程会话，请稍后重试。")
 
     def _session_changed(self, active):
         self.handoff_button.hide()
         if active:
             self.session_result.hide()
-            self._clear_invite()
+            self._auto_connect.stop()
             self.peer_code.clear()
         else:
             self._restore_window()
         self.home.setVisible(not active)
         self.session.setVisible(active)
+        self._update_buttons()
         if not active and self.isVisible():
             self.peer_id.setFocus()
             self._refresh_visible()
@@ -1253,7 +1296,7 @@ class OminiDeskPage(_DevicePage):
             return
         preparing = self._worker.done if self._worker is not None else None
         super().stop()
-        self._clear_invite()
+        self._auto_connect.stop()
         self.peer_code.clear()
         self._restore_window()
         self.host.close_session()
