@@ -71,7 +71,6 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         from ai_assistants_page import AiAssistantsPage
-        from device_pages import OminiDeskPage, SyncthingPage
         from desktop_settings import DesktopSettingsPage
         from prompt_library import PromptLibraryPage
         from updater_page import DesktopUpdateController
@@ -95,19 +94,6 @@ class MainWindow(QMainWindow):
             APP_DIR, source_launcher=PROJECT_ROOT / "app.py", tray_available=QSystemTrayIcon.isSystemTrayAvailable()
         )
         self.prompt_library_page = PromptLibraryPage(APP_DIR)
-        self.folder_page = SyncthingPage(APP_DIR)
-        self.remote_page = OminiDeskPage(APP_DIR)
-        self._exit_after_remote = False
-        self.remote_page.host.session_changed.connect(self._remote_session_changed)
-        self.remote_page.host.close_stalled.connect(self._remote_close_stalled)
-        self.settings_page.sync_preferences_submitted.connect(self.folder_page.save_sync_preferences)
-        self.settings_page.sync_now_requested.connect(self.folder_page.sync_now)
-        self.settings_page.sync_stop_requested.connect(self.folder_page.stop_sync)
-        self.folder_page.sync_preferences_changed.connect(self.settings_page.apply_sync_preferences)
-        self.folder_page.sync_activity_changed.connect(self.settings_page.set_sync_activity)
-        self.folder_page.sync_feedback.connect(self.settings_page.show_sync_feedback)
-        self.folder_page.sync_schedule_error_changed.connect(self.settings_page.show_sync_schedule_error)
-        self.folder_page.load_sync_preferences()
         self.update_controller = DesktopUpdateController(
             APP_VERSION, APP_DIR / "updates", self, delta_root=installed_update_root()
         )
@@ -122,7 +108,6 @@ class MainWindow(QMainWindow):
         self.window_layout_timer.setInterval(500)
         self.window_layout_timer.timeout.connect(self.save_window_layout)
         self._build_tray()
-        QTimer.singleShot(0, self.folder_page.resume_if_requested)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -171,8 +156,7 @@ class MainWindow(QMainWindow):
         }
         entries = [("home", "首页")]
         entries.extend((key, tabs.tabText(index)) for key, index in self.assistant_sections.items())
-        entries.extend((("prompt_library", "提示词工程"), ("folders", "文件夹"),
-                        ("remote_control", "远程控制"), ("settings", "设置")))
+        entries.extend((("prompt_library", "提示词工程"), ("settings", "设置")))
         self.nav_items = {}
         for key, label in entries:
             item = QListWidgetItem(label)
@@ -214,15 +198,11 @@ class MainWindow(QMainWindow):
         self.standalone_pages = {
             "home": self.welcome_page,
             "prompt_library": self.prompt_library_page,
-            "folders": self.folder_page,
-            "remote_control": self.remote_page,
             "settings": self.settings_page,
         }
         self.content_stack.addWidget(self.welcome_page)
         self.content_stack.addWidget(self.ai_assistants_page)
         self.content_stack.addWidget(self.prompt_library_page)
-        self.content_stack.addWidget(self.folder_page)
-        self.content_stack.addWidget(self.remote_page)
         self.content_stack.addWidget(self.settings_page)
         layout.addWidget(self.content_stack, 1)
 
@@ -379,10 +359,6 @@ class MainWindow(QMainWindow):
 
     def install_update(self, artifact) -> None:
         self.pending_update = artifact
-        if isinstance(artifact, Delta) and self.remote_page.host.is_active():
-            self.nav.setCurrentItem(self.nav_items["remote_control"])
-            self.remote_page.status.setText("更新已准备好。本次远控结束后，工具箱会自动重启。")
-            return
         self.quitting = True
         self.close()
 
@@ -441,25 +417,14 @@ class MainWindow(QMainWindow):
         self.window_layout_timer.stop()
         self.save_window_layout()
         if (not self.quitting and QSystemTrayIcon.isSystemTrayAvailable()
-                and (self.ai_assistants_page.wants_background or self.folder_page.wants_background)):
+                and self.ai_assistants_page.wants_background):
             self.hide()
             self.tray.showMessage(APP_NAME, "已在托盘后台运行，右键托盘图标可退出。")
             event.ignore()
             return
-        if self.remote_page.host.is_active():
-            self.quitting = True
-            self._exit_after_remote = True
-            self.nav.setCurrentItem(self.nav_items["remote_control"])
-            self.restore_window()
-            self.remote_page.host.close_session()
-            event.ignore()
-            return
         self.ai_assistants_page.stop()
         self.update_controller.stop()
-        self.folder_page.stop()
-        self.remote_page.stop()
-        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers(),
-                   *self.folder_page.active_workers(), *self.remote_page.active_workers())
+        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers())
         if any(worker and worker.isRunning() for worker in workers):
             self.quitting = True
             # A thread may finish between isRunning() and connecting finished.
@@ -471,25 +436,6 @@ class MainWindow(QMainWindow):
         if self.quitting:
             # Closing an already-hidden window does not emit lastWindowClosed.
             QTimer.singleShot(0, QApplication.instance().quit)
-
-    def _remote_session_changed(self, active):
-        if self._exit_after_remote and not active:
-            self._exit_after_remote = False
-            QTimer.singleShot(0, self.close)
-        elif not active and isinstance(self.pending_update, Delta):
-            # Recheck the session when the event loop resumes before requesting exit.
-            QTimer.singleShot(0, self._resume_pending_delta)
-
-    def _resume_pending_delta(self):
-        if isinstance(self.pending_update, Delta):
-            self.install_update(self.pending_update)
-
-    def _remote_close_stalled(self):
-        if self._exit_after_remote:
-            self._exit_after_remote = False
-            self.pending_update = None
-            self.quitting = False
-            self.remote_page.status.setText("尚未确认远程会话已结束。请查看 RustDesk 中的会话，再退出或安装更新。")
 
 
 def main() -> None:

@@ -43,7 +43,7 @@ ENGINE_REPO = ENGINE_REPOSITORY
 ASSISTANTS = {
     "codex": ("Codex", "https://api.openai.com/v1/models"),
     "gemini": ("Gemini CLI", "https://generativelanguage.googleapis.com/"),
-    "antigravity": ("Antigravity 反重力", "https://antigravity.google/"),
+    "antigravity": ("Gemini 反重力", "https://antigravity.google/"),
     "claude": ("Claude Code", "https://api.anthropic.com/"),
     "claude_desktop": ("Claude 桌面端", "https://claude.ai/"),
     "deepseek": ("DeepSeek Harness", "https://chat.deepseek.com/"),

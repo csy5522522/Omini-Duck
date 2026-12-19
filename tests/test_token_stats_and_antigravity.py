@@ -472,7 +472,7 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         )
         self.assertEqual(
             [page.antigravity_tabs.tabText(i) for i in range(page.antigravity_tabs.count())],
-            ["程序启动", "Token 统计"],
+            ["账号与代理", "程序启动", "Token 统计"],
         )
 
         ag_profile = page.profiles["antigravity"]
@@ -563,6 +563,7 @@ class AntigravityAndCodexUiTests(unittest.TestCase):
         profile = page.profiles["antigravity"]
         page._auto_detection_attempted.add("antigravity")
         page.tabs.setCurrentWidget(page.antigravity_tabs)
+        page.antigravity_tabs.setCurrentIndex(1)
         page.resize(900, 640)
         page.show()
         self.qt.processEvents()

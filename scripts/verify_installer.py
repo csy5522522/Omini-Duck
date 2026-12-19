@@ -18,7 +18,8 @@ APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{87C65C31-3F6B-4
 VERIFICATION_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
 PROMPT_FIXTURE = {"title": "升级验证提示词", "body": "升级和卸载后保留这条提示。"}
 TOKEN_FIXTURES = {"claude_desktop": 12345, "deepseek": 23456}
-DEVICE_FIXTURES = {
+# Earlier releases kept these personal files outside the installation directory.
+LEGACY_DEVICE_FIXTURES = {
     "folder-sync/syncthing/config.xml": b'<configuration><folder id="fixture-documents" type="sendreceive"/></configuration>',
     "folder-sync/auto-start": b"0\n",
     "remote-desktop.json": json.dumps({
@@ -60,7 +61,7 @@ def seed_desktop_feature_data(data_dir, scratch):
     from prompt_library import PromptLibraryStore
 
     PromptLibraryStore(data_dir).update("installer-verification", PROMPT_FIXTURE, expected=None)
-    for relative, content in DEVICE_FIXTURES.items():
+    for relative, content in LEGACY_DEVICE_FIXTURES.items():
         path = data_dir / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
@@ -79,7 +80,7 @@ def verify_desktop_feature_data(data_dir, report, operation):
 
     prompts = PromptLibraryStore(data_dir).prompts
     report[f"{operation}_preserves_device_settings"] = all(
-        (data_dir / relative).read_bytes() == content for relative, content in DEVICE_FIXTURES.items()
+        (data_dir / relative).read_bytes() == content for relative, content in LEGACY_DEVICE_FIXTURES.items()
     )
     report[f"{operation}_preserves_prompt_library"] = prompts.get("installer-verification") == PROMPT_FIXTURE
     report[f"{operation}_preserves_imported_token_usage"] = all(
@@ -184,8 +185,11 @@ def main():
                 'webengine' in path.name.lower() or path.name.lower().startswith(('ffmpeg', 'ffprobe', 'ffplay'))
                 for path in target.rglob('*'))
             assert report["no_browser_or_bundled_ffmpeg"]
-            report["folder_sync_removed"] = not any(path.name.lower().startswith('syncthing') for path in target.rglob('*'))
-            assert report["folder_sync_removed"]
+            report["device_services_removed"] = not any(
+                path.name.lower().startswith(('syncthing', 'rustdesk'))
+                or path.name.lower() in ('device-services.json', 'pairing-ca.pem') for path in target.rglob('*')
+            )
+            assert report["device_services_removed"]
             retired_download_tools = ('aria2c.exe', 'gallery-dl.exe', 'spotdl.exe', 'yt-dlp.exe', 'yt-dlp-plugins')
             report["download_tools_removed"] = not any((target / "tools" / name).exists() for name in retired_download_tools)
             assert report["download_tools_removed"]
@@ -266,12 +270,16 @@ def main():
             web_data.parent.mkdir()
             web_data.write_bytes(b"separate-web-data-sentinel")
             obsolete = ["_internal/web/legacy-index.html", "tools/syncthing.exe", "tools/syncthing-release.txt", "文件夹同步使用说明.txt",
+                        "tools/rustdesk.exe", "_internal/device-services.json", "_internal/pairing-ca.pem",
                         "_internal/omini_api/runtime.py", "_internal/omini_api_page.py", "_internal/brightdata_page.py", "tools/ffmpeg.exe", "tools/ffprobe.exe", "tools/ffmpeg-release.json",
                         "_internal/PySide6/Qt6WebEngineCore.dll", "_internal/PySide6/QtWebEngineCore.pyd",
                         "_internal/PySide6/QtWebEngineProcess.exe", "_internal/PySide6/resources/icudtl.dat",
                         "_internal/PySide6/translations/qtwebengine_locales/en-US.pak",
                         "_internal/PySide6/Qt6Quick.dll", "_internal/PySide6/Qt6Qml.dll",
                         "_internal/PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll"]
+            for runtime in ("_internal/_elementtree.pyd", "_internal/psutil/_psutil_windows.pyd"):
+                if not (source / runtime).exists():
+                    obsolete.append(runtime)
             obsolete.extend("tools/" + name for name in retired_download_tools if name.endswith(".exe"))
             obsolete.append("tools/yt-dlp-plugins/omini/yt_dlp_plugins/extractor/old_plugin.py")
             for relative in obsolete:

@@ -1,5 +1,10 @@
 # 更新日志
 
+## v2.2.0
+
+- 「Gemini 反重力」新增「账号与代理」。首次点击后下载并校验 [Antigravity Tools v5.0.7](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v5.0.7)，在工具箱内使用账号、额度、API 反代、流量日志和管理设置。可以切换到独立窗口，原有的程序启动、插件和本地 Token 统计继续保留。
+- 移除远程控制、文件夹同步、设备配对和同步计划。升级保留用户已有的文件和个人数据。
+
 ## v2.1.8
 
 - Codex 桌面版新增默认的「打开 Codex 主程序」入口，沿用现有登录、历史和客户端自身网络设置。Microsoft Store 版使用 Windows 正常的应用启动入口。

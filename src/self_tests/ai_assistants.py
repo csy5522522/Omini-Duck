@@ -87,7 +87,7 @@ def run_ai_assistants_test(app_module) -> int:
                 qt.processEvents()
                 assert page.isVisible()
                 assert [page.tabs.tabText(index) for index in range(page.tabs.count())] == [
-                    "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
+                    "Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
                 ]
                 assert set(page.profiles) == {"codex", "antigravity", "claude_desktop", "deepseek"}
                 assert page.codex_tabs.tabText(0) == "程序启动"

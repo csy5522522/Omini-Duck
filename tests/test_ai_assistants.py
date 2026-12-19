@@ -363,7 +363,7 @@ class PageTests(unittest.TestCase):
 
     def test_page_profiles_save_independently_and_pool_is_opt_in(self):
         self.assertEqual([self.page.tabs.tabText(i) for i in range(self.page.tabs.count())],
-                         ["Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志"])
+                         ["Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志"])
         self.assertIs(self.page.tabs.currentWidget(), self.page.codex_tabs)
         self.assertEqual(self.page.codex_tabs.currentIndex(), 0)
         self.assertEqual([self.page.codex_tabs.tabText(i) for i in range(self.page.codex_tabs.count())],

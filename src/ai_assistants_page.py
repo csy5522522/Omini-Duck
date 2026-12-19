@@ -42,6 +42,7 @@ from assistant_data import (
 )
 from api_members import (API_PROTOCOLS, api_member_rows, api_providers, models_text, parse_models,
                          probe_api_member, validate_api_member, validate_api_members)
+from antigravity_manager import AntigravityManagerPanel
 from antigravity_panel import AntigravityContextStatus, AntigravityPluginControls
 from antigravity_plugin import (
     AntigravityPluginStore, inspect_antigravity_host_integrity,
@@ -56,7 +57,7 @@ _LEGACY_MEMBERS_TAB = 4
 _CODEX_ENVIRONMENTS = {"official": "官方登录", "api": "API 登录", "pool": "本地账号池"}
 _NATIVE_CODEX_ROUTE = f"codex/official/{DEFAULT_OFFICIAL_ID}"
 _CODEX_SECTIONS = ("launch", "api", "tokens", "advanced")
-_ANTIGRAVITY_SECTIONS = ("launch", "tokens")
+_ANTIGRAVITY_SECTIONS = ("manager", "launch", "tokens")
 _MAX_ENGINE_LINE = 65_536
 
 
@@ -642,6 +643,7 @@ class AiAssistantsPage(QWidget):
         layout.setContentsMargins(28, 22, 28, 20)
         layout.setSpacing(16)
         header = QFrame()
+        self.page_header = header
         header.setObjectName("pageHeader")
         header_layout = QVBoxLayout(header)
         header_layout.setContentsMargins(22, 15, 22, 15)
@@ -665,6 +667,9 @@ class AiAssistantsPage(QWidget):
         self.antigravity_tabs = QTabWidget()
         self.antigravity_tabs.setObjectName("antigravityConfigTabs")
         self.antigravity_tabs.setAccessibleName("Antigravity 设置")
+        self.antigravity_manager = AntigravityManagerPanel(self.root)
+        self.antigravity_tabs.addTab(self.antigravity_manager, "账号与代理")
+        self.antigravity_tabs.setCornerWidget(self.antigravity_manager.detach_button)
         self.codex_environment = FormComboBox()
         for key, label in _CODEX_ENVIRONMENTS.items():
             self.codex_environment.addItem(label, key)
@@ -743,6 +748,7 @@ class AiAssistantsPage(QWidget):
         self.tabs.currentChanged.connect(self.detect_visible_desktop_program)
         self.codex_tabs.currentChanged.connect(self.update_heading)
         self.antigravity_tabs.currentChanged.connect(self.update_heading)
+        self.antigravity_manager.embedded_changed.connect(self.update_heading)
         for subtabs in self.extra_stats_tabs.values():
             subtabs.currentChanged.connect(self.update_heading)
         self.update_heading()
@@ -769,6 +775,11 @@ class AiAssistantsPage(QWidget):
     def update_heading(self):
         index = self.tabs.currentIndex()
         section = self.tabs.tabBar().tabData(index)
+        embedded = (section == "antigravity" and self.antigravity_manager.embedded
+                    and self.antigravity_tabs.currentWidget() is self.antigravity_manager)
+        self.page_header.setVisible(not embedded)
+        self.antigravity_manager.detach_button.setVisible(embedded)
+        self.layout().setContentsMargins(*((8, 8, 8, 8) if embedded else (28, 22, 28, 20)))
         self.heading.setText(self.tabs.tabText(index))
         subtitle = {
             "history": "查看应用操作和账号池引擎日志。",
@@ -780,11 +791,10 @@ class AiAssistantsPage(QWidget):
                 self.pool_scroll: "启动本地服务、添加成员和查询账号额度。",
             }.get(self.codex_tabs.currentWidget(), "打开现有 Codex 主程序，或使用所选启动配置。")
         elif section == "antigravity":
-            subtitle = (
-                "查看所选来源的 Token 用量与活跃趋势。"
-                if self.antigravity_tabs.currentWidget() is self.antigravity_token_stats
-                else "配置网络连接、检测程序并启动 Antigravity。"
-            )
+            subtitle = {
+                self.antigravity_manager: "在工具箱内管理 Antigravity 账号、模型额度和 API 代理。",
+                self.antigravity_token_stats: "查看所选来源的 Token 用量与活跃趋势。",
+            }.get(self.antigravity_tabs.currentWidget(), "配置网络连接、检测程序并启动 Antigravity。")
         elif section in self.extra_stats_tabs and self.extra_stats_tabs[section].currentWidget() is self.token_stats[section]:
             subtitle = "查看此客户端的 Token 用量记录和按日汇总。"
         self.subtitle.setText(subtitle)
@@ -1134,7 +1144,7 @@ class AiAssistantsPage(QWidget):
         if section not in sections or codex_section not in _CODEX_SECTIONS:
             codex_section = "advanced" if codex_members else "launch"
         self.codex_tabs.setCurrentIndex(_CODEX_SECTIONS.index(codex_section))
-        ag_section = ui.get("antigravity_section")
+        ag_section = ui.get("antigravity_section", "manager")
         if ag_section not in _ANTIGRAVITY_SECTIONS:
             ag_section = "launch"
         self.antigravity_tabs.setCurrentIndex(_ANTIGRAVITY_SECTIONS.index(ag_section))
@@ -2820,6 +2830,7 @@ class AiAssistantsPage(QWidget):
     def active_workers(self):
         return (
             self.worker,
+            self.antigravity_manager.worker,
             self.antigravity_context._worker,
             *(stats._worker for stats in self.token_stats.values()),
         )
@@ -2828,6 +2839,7 @@ class AiAssistantsPage(QWidget):
         if self.stopping:
             return
         self.history_timer.stop()
+        self.antigravity_manager.stop()
         self.antigravity_context.stop()
         for stats in self.token_stats.values():
             stats.stop()

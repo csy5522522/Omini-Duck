@@ -60,36 +60,14 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual((window.width(), window.height()), (1150, 780))
         self.assertNotIn("geometry", app.load_json(self.settings_file, {}))
 
-    def test_remote_disconnect_timeout_returns_to_the_session_during_upgrade(self):
+    def test_delta_requests_restart_immediately(self):
         window = self.create_window()
-        host = window.remote_page.host
-        window.pending_update = object()
-        window.quitting = True
-        with patch.object(host, "is_active", return_value=True), patch.object(host, "close_session") as disconnect:
-            self.assertFalse(window.close())
-            disconnect.assert_called_once()
-            self.assertTrue(window._exit_after_remote)
-            host.close_stalled.emit()
-        self.assertFalse(window.quitting)
-        self.assertIsNone(window.pending_update)
-        self.assertIs(window.content_stack.currentWidget(), window.remote_page)
-
-    def test_delta_waits_for_remote_user_to_disconnect_before_restart(self):
-        window = self.create_window()
-        host = window.remote_page.host
         update = app.Delta(self.root / "update.zip", "0" * 64, "2.1.5", "2.1.4")
-        with patch.object(host, "is_active", return_value=True) as active, \
-                patch.object(host, "close_session") as disconnect, patch.object(window, "close") as close:
+        with patch.object(window, "close") as close:
             window.install_update(update)
-            close.assert_not_called()
-            disconnect.assert_not_called()
-            self.assertIs(window.content_stack.currentWidget(), window.remote_page)
-            self.assertFalse(window.quitting)
-            active.return_value = False
-            host.session_changed.emit(False)
-            self.qt.processEvents()
             close.assert_called_once()
             self.assertTrue(window.quitting)
+            self.assertIs(window.pending_update, update)
         window.pending_update = None
 
     def test_deferred_layout_save_uses_the_windows_own_data_directory(self):
@@ -116,7 +94,7 @@ class DesktopShellTests(unittest.TestCase):
         self.assertTrue(window.sidebar.isAncestorOf(window.version_button))
         self.assertIsNotNone(window.update_controller)
         self.assertFalse(window.findChildren(QMenuBar))
-        for retired in ("manager", "notes_page", "stack", "account_button", "cloud_sync"):
+        for retired in ("manager", "notes_page", "stack", "account_button", "cloud_sync", "remote_page", "folder_page"):
             self.assertFalse(hasattr(window, retired), retired)
         self.assertEqual(queue.read_bytes(), b'[{"id":"previous-task","status":"queued"}]')
         self.assertEqual(app.load_json(self.settings_file, {})["last_feature"], "notes")
@@ -154,8 +132,8 @@ class DesktopShellTests(unittest.TestCase):
         self.assertFalse(page.tabs.tabBar().isVisible())
         self.assertEqual(
             [window.nav.item(index).text() for index in range(window.nav.count())],
-            ["首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-             "提示词工程", "文件夹", "远程控制", "设置"],
+            ["首页", "Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
+             "提示词工程", "设置"],
         )
         for row in range(1, page.tabs.count() + 1):
             item_rect = window.nav.visualItemRect(window.nav.item(row))
@@ -341,7 +319,9 @@ app.APP_DIR = Path(sys.argv[1])
 app.SETTINGS_FILE = app.APP_DIR / "settings.json"
 window = app.MainWindow()
 for name in ('web_server', 'account_panel', 'campus_network', 'campus_page', 'timetable_page', 'text_notes_page',
-             'component_installer', 'brightdata_page', 'folder_sync', 'tailscale_sync', 'omini_api_page'):
+             'component_installer', 'brightdata_page', 'folder_sync', 'tailscale_sync', 'omini_api_page',
+             'device_pages', 'device_services', 'device_invites', 'folder_pairing', 'remote_desktop',
+             'remote_desktop_window', 'remote_devices'):
     assert name not in sys.modules, name
 window.quitting = True
 window.close()

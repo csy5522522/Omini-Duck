@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.8-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.2.0-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -24,28 +24,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. Codex 可点击「打开 Codex 主程序」，沿用现有登录和历史。其他助手按需设置代理和工作目录，再点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
-工具箱管理 **Codex 桌面版、Antigravity 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
-
-## 文件夹和远程控制
-
-### 文件夹同步
-
-1. 双方打开「文件夹 → 添加文件夹」。接收方切到「接收文件夹」，把 6 位 ID 和 6 位验证码发给分享者。分享者在「分享文件夹」输入这两组数字，选择要共享的目录。
-2. 接收方点击「允许配对」，再接受文件夹邀请并选择保存位置。默认会预览并新建一个空子目录。主动选择已有目录时，需要再次确认，因为目录中已有的文件也会发给对方。此后直接选择要共享的目录，有多台已配对设备时再选接收方。
-3. 两台电脑在线且允许同步时，任一方的修改和删除都会传到对方。待传输的修改可在重连后继续同步。同步引擎使用 [Syncthing](https://github.com/syncthing/syncthing)，文件副本保存在配对电脑上。[Syncthing 中继说明](https://docs.syncthing.net/users/relaying.html)
-
-在「设置 → 文件夹同步」可选择自动同步、按分钟间隔同步或每天定时同步。自动模式会检测变更并定期补扫。双方使用定时模式时，请让同步窗口重叠。已有共享时可点击「立即同步」，引擎按需启动，并保留下次启动偏好。关闭窗口时可以在托盘继续运行，彻底退出后暂停，下次打开工具箱会恢复已启用的同步。
-
-### OminiDesk 远程控制
-
-1. 接收方打开「远程控制」，把本机固定设备 ID 发给对方。需要用验证码连接时，点「在 RustDesk 查看或更换」，将当前一次性验证码发给对方。
-2. 发起方先填设备 ID，再填 6 位验证码，让工具箱自动连接。只填 ID 时，点「请求对方确认」，由接收方点击批准。
-3. 「我的设备」可保存对方的 ID 和名称。选中设备可填入连接栏。
-4. 会话默认适应窗口，可用工具栏放大、缩小或全屏。放大后用滚动条移动查看区域。工具栏有焦点时，按 `Ctrl+Alt+=` 放大、`Ctrl+Alt+-` 缩小、`Ctrl+Alt+0` 恢复适应窗口。
-
-点「断开连接」后，工具箱会等待本次远控窗口所属的引擎进程退出。若其他会话仍共用该进程，页面会提示继续确认。此时可重试，或交由 RustDesk 查看会话状态。
-
-OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用 AGPL-3.0 许可证。[RustDesk 源码](https://github.com/rustdesk/rustdesk) · [许可证](https://github.com/rustdesk/rustdesk/blob/master/LICENCE) · [开源服务端配置](https://github.com/rustdesk/rustdesk-server/blob/master/docs/environment-variables.md)
+工具箱管理 **Codex 桌面版、Gemini 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
 
 ## Codex 桌面版
 
@@ -58,12 +37,19 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 
 停用 API 线路时，「待停用」表示选择已保存，引擎尚待确认。「已停用」表示运行中的引擎已确认。服务停止时保存的选择会在下次启动时核对。
 
-## Antigravity 反重力
+## Gemini 反重力
+
+打开「账号与代理」，点击「下载并打开管理器」。首次从 [lbjlaq/Antigravity-Manager 的 v5.0.7 发布页](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v5.0.7) 下载约 42 MB 的 Windows x64 桌面组件，校验 SHA-256 后解包到本机。打开管理器需要 Microsoft Edge WebView2 运行时。再次打开会先校验缓存，缓存完整时无需重新下载。
+
+管理器在当前标签中运行。点击右上角「独立窗口」可以移到桌面，点击「打开管理器」可以移回标签。若已运行其他安装目录的版本，请从系统托盘退出该版本再打开。
 
 | 页面 | 用途 |
 | --- | --- |
+| 账号与代理 | 在管理器顶部切换仪表盘、账号管理、API 反代、中转站、流量日志、Token 统计、用户 Token、IP 管理和设置。管理器中的统计对应代理流量。 |
 | 程序启动 | 直接选择连接方式、编辑代理地址和端口、检测或选择程序、测试线路和启动应用。有可识别的桌面端日志时显示最近会话上下文。「高级设置」收纳工作目录、附加参数、直连例外和插件操作。 |
 | Token 统计 | 默认查看 Antigravity 桌面端，可切换到 CLI 或全部来源。首页显示选中时段的总用量和近 20 周活跃热力图。展开「明细和导出」查看模型、会话、按日汇总并导出。 |
+
+账号和代理设置沿用 Antigravity Tools 的数据目录，默认为 `~/.antigravity_tools/`。它有自己的主题、托盘和本机管理服务。退出 Omini 后，若要同时停止管理器，请在其托盘菜单选择退出。管理器来自 [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)，保留原程序与 [CC BY-NC-SA 4.0 许可](https://github.com/lbjlaq/Antigravity-Manager/blob/v5.0.7/LICENSE)。
 
 ## Claude 桌面端与 DeepSeek Harness
 
@@ -92,7 +78,7 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 ## 更新与设置
 
 - **软件更新**：点击左上角版本号，再点「检查更新」。找到新版后，窗口会显示两个版本号。选「立即更新」开始下载，选「稍后」继续使用当前版本。
-- **增量更新**从 v2.1.4 安装版开始支持。同意更新后，工具箱会优先下载变更文件，校验后保存内容并重启。远控会话进行中时会等到会话结束。新版启动失败会恢复旧版。
+- **增量更新**从 v2.1.4 安装版开始支持。同意更新后，工具箱会优先下载变更文件，校验后保存内容并重启。新版启动失败会恢复旧版。
 - GitHub API 暂时限流时，工具箱会通过公开发布页继续检查和下载。缺少适用补丁或安装文件与基线不符时，将使用完整安装包。手动重装可直接运行正式发布的安装程序。
 - **设置**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
 - **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
@@ -116,10 +102,10 @@ py -3.11 -m venv .venv
 
 ### 构建与验证
 
-从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
+从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.8 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.0
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

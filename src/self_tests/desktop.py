@@ -38,8 +38,7 @@ def run_desktop_test(app_module):
             })
             queue = root / "tasks.json"
             queue.write_bytes(b'[{"id":"old-queue","status":"queued"}]')
-            with patch.object(app_module, "APP_DIR", root), patch.object(app_module, "SETTINGS_FILE", settings_file), \
-                    patch("device_pages.RemoteDesktop.load_settings", return_value=None):
+            with patch.object(app_module, "APP_DIR", root), patch.object(app_module, "SETTINGS_FILE", settings_file):
                 window = app_module.MainWindow()
                 try:
                     window.show()
@@ -51,7 +50,7 @@ def run_desktop_test(app_module):
                     assert not any(button.isVisible() for button in window.welcome_page.findChildren(QPushButton))
                     report["welcome_page"] = True
                     assert not window.findChildren(QMenuBar)
-                    for retired in ("account_button", "cloud_sync", "stack"):
+                    for retired in ("account_button", "cloud_sync", "stack", "folder_page", "remote_page"):
                         assert not hasattr(window, retired), retired
                     report["single_ai_window"] = True
                     assert window.version_button.isVisible() and window.version_button.isEnabled()
@@ -74,11 +73,11 @@ def run_desktop_test(app_module):
                         window.nav.setCurrentItem(window.nav_items["home"])
                     report["tray_launch_presets"] = True
                     assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
-                    assert window.nav.isVisible() and window.nav.count() == 10
+                    assert window.nav.isVisible() and window.nav.count() == 8
                     assert not page.tabs.tabBar().isVisible()
                     assert [window.nav.item(row).text() for row in range(window.nav.count())] == [
-                        "首页", "Codex 桌面版", "Antigravity 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-                        "提示词工程", "文件夹", "远程控制", "设置",
+                        "首页", "Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
+                        "提示词工程", "设置",
                     ]
                     for row in range(1, page.tabs.count() + 1):
                         rectangle = window.nav.visualItemRect(window.nav.item(row))
@@ -97,8 +96,12 @@ def run_desktop_test(app_module):
                     assert set(page.token_stats) == {"codex", "antigravity", "claude_desktop", "deepseek"}
                     assert page.antigravity_token_stats.scope_combo.currentData() == "desktop"
                     assert [page.antigravity_tabs.tabText(index) for index in range(page.antigravity_tabs.count())] == [
-                        "程序启动", "Token 统计",
+                        "账号与代理", "程序启动", "Token 统计",
                     ]
+                    manager = page.antigravity_manager
+                    assert page.antigravity_tabs.widget(0) is manager
+                    assert manager.open_button.isEnabled() and manager.worker is None and not manager.embedded
+                    report["antigravity_manager"] = True
                     antigravity = page.profiles["antigravity"]
                     assert antigravity.advanced_options.isHidden()
                     assert all(widget.isVisibleTo(antigravity) for widget in (
@@ -106,10 +109,6 @@ def run_desktop_test(app_module):
                         antigravity.detect_button, antigravity.test_button,
                     ))
                     assert not page.antigravity_token_stats.details_button.isChecked()
-                    for key, device_page in (("folders", window.folder_page), ("remote_control", window.remote_page)):
-                        window.nav.setCurrentItem(window.nav_items[key])
-                        assert window.content_stack.currentWidget() is device_page
-                    report["device_pages"] = True
                     rectangle = window.nav.visualItemRect(window.nav_items["prompt_library"])
                     QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
                     library = window.prompt_library_page

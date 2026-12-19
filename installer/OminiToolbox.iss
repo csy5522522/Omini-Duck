@@ -55,6 +55,12 @@ Source: "安装版使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal\web"
 Type: files; Name: "{app}\tools\syncthing*"
+Type: files; Name: "{app}\tools\rustdesk.exe"
+Type: files; Name: "{app}\_internal\device-services.json"
+Type: files; Name: "{app}\_internal\pairing-ca.pem"
+Type: files; Name: "{app}\_internal\_elementtree.pyd"
+Type: files; Name: "{app}\_internal\psutil\_psutil_windows.pyd"
+Type: dirifempty; Name: "{app}\_internal\psutil"
 Type: files; Name: "{app}\文件夹同步使用说明.txt"
 Type: filesandordirs; Name: "{app}\_internal\omini_api"
 Type: files; Name: "{app}\_internal\omini_api*.py*"

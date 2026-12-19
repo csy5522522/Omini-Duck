@@ -39,6 +39,8 @@ def main():
         env.pop('OMINI_AI_CAPTURE_DIR', None)
         env['NO_PROXY'] = env['no_proxy'] = 'localhost,127.0.0.1,::1'
         assert not (release / '_internal/web').exists()
+        assert not (release / '_internal/device-services.json').exists()
+        assert not (release / '_internal/pairing-ca.pem').exists()
         assert not (release / '_internal/PySide6/qml').exists()
         assert not (release / '_internal/PySide6/Qt6Quick.dll').exists()
         assert not (release / '_internal/PySide6/Qt6Qml.dll').exists()
@@ -50,6 +52,8 @@ def main():
         modules = CArchiveReader(str(executable)).open_embedded_archive('PYZ.pyz').toc
         assert not any(name == 'omini_api' or name.startswith(('omini_api.', 'omini_api_', 'brightdata')) for name in modules)
         assert not {'folder_sync', 'folder_sync_page', 'tailscale_sync', 'sync_self_test',
+                    'device_invites', 'device_pages', 'device_services', 'folder_pairing',
+                    'remote_desktop', 'remote_desktop_window', 'remote_devices',
                     'web_server', 'server_common', 'account_panel', 'account_sync', 'campus_network',
                     'component_installer', 'campus_page', 'timetable_page', 'text_notes_page', 'notes_self_test',
                     'timetable_self_test', 'download_self_test'} & modules.keys()
@@ -67,7 +71,8 @@ def main():
             if name == 'desktop':
                 assert all(data.get(key) for key in ('single_ai_window', 'ai_sidebar_navigation', 'version_update_button',
                                                     'theme_toggle_persistence', 'legacy_local_data_preserved',
-                                                    'welcome_page', 'tray_launch_presets', 'device_pages')), data
+                                                    'welcome_page', 'tray_launch_presets', 'desktop_settings',
+                                                    'antigravity_manager')), data
                 if args.expected_version:
                     assert data.get('app_version') == args.expected_version, data
                     checks['packaged_app_version'] = True
