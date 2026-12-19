@@ -1,7 +1,7 @@
-Omini工具箱 2.2.1 · Windows 安装版
+Omini工具箱 2.2.2 · Windows 安装版
 
 安装与启动
-双击 Omini-Toolbox-2.2.1-Setup.exe（本地构建文件名为 Omini工具箱-2.2.1-Setup.exe），选择安装目录后点击安装。
+双击 Omini-Toolbox-2.2.2-Setup.exe（本地构建文件名为 Omini工具箱-2.2.2-Setup.exe），选择安装目录后点击安装。
 安装会自动放置完整程序、依赖和 AI 账号池引擎。
 安装完成后从开始菜单或桌面快捷方式打开首页，左侧菜单进入各助手。
 
@@ -12,9 +12,10 @@ AI 配置中心
 需要使用 API、账号池或独立官方档案时，回到「程序启动」选择档案，完整退出已打开的 Codex 后点「启动所选配置」。
 在「Codex 桌面版 → Token 统计」可查看本机与隔离环境的 Token 汇总、20 周活跃热力图、按模型/会话/日期/工作区明细并导出 CSV/JSON。
 本地账号池环境使用「账号池」页中已启动的服务。
-在「Gemini 反重力 → 账号与代理」点击「下载并打开管理器」，首次从 GitHub 下载约 42 MB，校验并解包 Antigravity Tools v5.0.7，需要 WebView2。可管理账号、额度、API 反代、中转站、流量日志、用户 Token 和 IP 访问规则。
-点击「独立窗口」可分离管理器，「打开管理器」可重新嵌入。管理器使用自己的数据目录和系统托盘，完全退出请右键管理器托盘图标。若已打开其他安装目录的版本，请先从托盘退出该版本。
-管理器由 lbjlaq/Antigravity-Manager 提供，遵循 CC BY-NC-SA 4.0。项目地址为 https://github.com/lbjlaq/Antigravity-Manager 。
+进入「Gemini 反重力 → 账号与代理」就能使用内置管理页，无需额外下载或打开独立窗口。页面使用 Windows 的 Microsoft Edge WebView2 运行时。支持账号、额度、API 反代、中转站、请求记录、用量、用户令牌和 IP 规则。
+切页保留服务，点「停止服务」或退出工具箱会关闭管理页和本地代理。使用 Google 登录时，复制授权链接，在浏览器完成授权后回到工具箱。
+沿用已有账号、端口和密钥。请先退出旧版托盘管理器。服务仅监听本机，默认端口 8045。旧配置如为自动或关闭认证，上游会启用认证，调用代理时请填写 API Key。
+内置 Antigravity Tools v5.0.7 由 lbjlaq/Antigravity-Manager 提供，保留 CC BY-NC-SA 4.0 许可。项目地址为 https://github.com/lbjlaq/Antigravity-Manager 。适配说明和许可随附于 tools/antigravity。
 「程序启动」和「Token 统计」用于 Antigravity 客户端。启动页可以直接选代理、改端口、检测程序和测试线路，并显示可识别的最近桌面会话上下文。工作目录、附加参数和插件操作位于「高级设置」。Token 统计默认读取桌面端记录，展开「明细和导出」可查看详情。
 Claude 桌面端和 DeepSeek Harness 分别通过各自的 JSON 模板导入用量。先预览记录，再选择追加或替换。
 首次进入 Codex、Claude 或 Antigravity 页面会自动检测程序位置。也可点击「检测程序」或手动选择 Windows 可执行文件。Codex 新建的桌面启动配置默认直接连接。

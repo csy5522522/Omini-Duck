@@ -710,7 +710,7 @@ class AiAssistantsPage(QWidget):
         self.antigravity_tabs.setAccessibleName("Antigravity 设置")
         self.antigravity_manager = AntigravityManagerPanel(self.root)
         self.antigravity_tabs.addTab(self.antigravity_manager, "账号与代理")
-        self.antigravity_tabs.setCornerWidget(self.antigravity_manager.detach_button)
+        self.antigravity_tabs.setCornerWidget(self.antigravity_manager.controls)
         self.codex_environment = FormComboBox()
         for key, label in _CODEX_ENVIRONMENTS.items():
             self.codex_environment.addItem(label, key)
@@ -776,10 +776,6 @@ class AiAssistantsPage(QWidget):
         )
         self.token_stats["antigravity"] = self.antigravity_token_stats
         self.antigravity_tabs.addTab(self.antigravity_token_stats, "Token 统计")
-        self.antigravity_manager.launch_requested.connect(lambda: self.antigravity_tabs.setCurrentIndex(1))
-        self.antigravity_manager.stats_requested.connect(
-            lambda: self.antigravity_tabs.setCurrentWidget(self.antigravity_token_stats)
-        )
 
         self.build_history()
         layout.addWidget(self.tabs, 1)
@@ -793,7 +789,6 @@ class AiAssistantsPage(QWidget):
         self.tabs.currentChanged.connect(self.detect_visible_desktop_program)
         self.codex_tabs.currentChanged.connect(self.update_heading)
         self.antigravity_tabs.currentChanged.connect(self.update_heading)
-        self.antigravity_manager.embedded_changed.connect(self.update_heading)
         for subtabs in self.extra_stats_tabs.values():
             subtabs.currentChanged.connect(self.update_heading)
         self.update_heading()
@@ -823,11 +818,10 @@ class AiAssistantsPage(QWidget):
     def update_heading(self):
         index = self.tabs.currentIndex()
         section = self.tabs.tabBar().tabData(index)
-        embedded = (section == "antigravity" and self.antigravity_manager.embedded
-                    and self.antigravity_tabs.currentWidget() is self.antigravity_manager)
-        self.page_header.setVisible(not embedded)
-        self.antigravity_manager.detach_button.setVisible(embedded)
-        self.layout().setContentsMargins(*((8, 8, 8, 8) if embedded else (28, 22, 28, 20)))
+        # Keep the tabs in the same place when switching to client configuration or usage.
+        compact = section == "antigravity"
+        self.page_header.setVisible(not compact)
+        self.layout().setContentsMargins(*((12, 12, 12, 12) if compact else (28, 22, 28, 20)))
         self.heading.setText(self.tabs.tabText(index))
         subtitle = {
             "history": "查看应用操作和账号池引擎日志。",

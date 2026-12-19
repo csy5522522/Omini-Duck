@@ -456,6 +456,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName(WINDOW_TITLE)
     window = MainWindow()
+    window.ai_assistants_page.antigravity_manager.enable()
     if "--startup" not in sys.argv or not window.tray.isVisible() or not startup_minimized(APP_DIR):
         window.show()
     QTimer.singleShot(0, lambda: acknowledge_startup(APP_VERSION))

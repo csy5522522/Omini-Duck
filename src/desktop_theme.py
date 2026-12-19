@@ -327,17 +327,9 @@ def apply_desktop_theme(window, dark: bool) -> None:
         QFrame#metricCard {{
             background: {card}; border: 1px solid {border}; border-radius: 12px;
         }}
-        QLabel#managerTitle {{ font-size: 26px; font-weight: 700; color: #FFFFFF; }}
-        QLabel#managerVersion {{
-            color: #A4F2EC; background: #183F51; border: 1px solid #316273;
-            border-radius: 6px; font-size: 12px; padding: 3px 7px;
-        }}
-        QLabel#managerDescription {{ color: #E6EEF9; font-size: 14px; }}
-        QLabel#managerStatus {{ color: #BFD1EA; font-size: 12px; }}
         QProgressBar#managerProgress {{ border: 0; background: #314966; border-radius: 3px; }}
         QProgressBar#managerProgress::chunk {{ background: #56DDCE; border-radius: 3px; }}
         QLabel#shortcutIcon {{ background: {soft}; border-radius: 10px; }}
-        QLabel#shortcutTitle {{ font-size: 15px; font-weight: 700; }}
         QLabel#metricValue {{
             font-size: 21px; font-weight: 700; color: {brand};
         }}

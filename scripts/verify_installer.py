@@ -193,7 +193,8 @@ def main():
             retired_download_tools = ('aria2c.exe', 'gallery-dl.exe', 'spotdl.exe', 'yt-dlp.exe', 'yt-dlp-plugins')
             report["download_tools_removed"] = not any((target / "tools" / name).exists() for name in retired_download_tools)
             assert report["download_tools_removed"]
-            for name in ("Omini工具箱.exe", "tools/cli-proxy-api.exe"):
+            for name in ("Omini工具箱.exe", "tools/cli-proxy-api.exe", "tools/antigravity/antigravity-server.exe",
+                         "tools/antigravity/WebView2Loader.dll", "tools/antigravity/dist/index.html"):
                 with (source / name).open("rb") as original, (target / name).open("rb") as copied:
                     assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(copied, "sha256").digest()
             report["binary_integrity"] = True

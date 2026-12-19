@@ -36,6 +36,7 @@ try {
     $spec = Join-Path $root ($appName + '.spec')
 
     Invoke-DesktopPython @('-c', 'import socks')
+    Invoke-DesktopPython @('src/antigravity_runtime.py', $root)
     if (-not (Test-Path -LiteralPath (Join-Path $root 'tools/cli-proxy-api.exe') -PathType Leaf)) {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py')
     }
@@ -45,6 +46,7 @@ try {
     Invoke-DesktopPython @('-m', 'PyInstaller', '--noconfirm', '--distpath', $dist, '--workpath', $work, $spec)
     $release = Join-Path $dist $appName
     Invoke-DesktopPython @('src/release_packaging.py', '--copy-tools', (Join-Path $release 'tools'))
+    Invoke-DesktopPython @('src/antigravity_runtime.py', $release)
     if ($RequirePinnedEngine) {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $release 'tools/cli-proxy-api.exe'))
     }

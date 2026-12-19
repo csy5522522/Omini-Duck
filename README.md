@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.2.1-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.2.2-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -40,21 +40,21 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## Gemini 反重力
 
-<img src="docs/images/gemini.png" alt="Gemini 反重力页面，提供管理器、客户端启动配置和 Token 统计三个入口" width="900">
+在侧栏点击「Gemini 反重力 → 账号与代理」就会进入内置管理页。首次使用和以后一样，不用下载管理器、拉取源码、安装 Node.js 或运行独立应用。页面使用 Windows 的 Microsoft Edge WebView2 运行时。
 
-打开「账号与代理」，点击「下载并打开管理器」。首次从 [lbjlaq/Antigravity-Manager 的 v5.0.7 发布页](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v5.0.7) 下载约 42 MB 的 Windows x64 桌面组件，校验 SHA-256 后解包到本机。打开管理器需要 Microsoft Edge WebView2 运行时。再次打开会先校验缓存，缓存完整时无需重新下载。
-
-下载时会显示进度，可随时取消并重试。点击「启动配置」和「查看统计」可直接使用客户端功能，无需下载管理器。
-
-管理器在当前标签中运行。点击右上角「独立窗口」可以移到桌面，点击「打开管理器」可以移回标签。若已运行其他安装目录的版本，请从系统托盘退出该版本再打开。
+<img src="docs/images/gemini.png" alt="Omini Duck 内嵌的反重力管理页" width="100%">
 
 | 页面 | 用途 |
 | --- | --- |
-| 账号与代理 | 在管理器顶部切换仪表盘、账号管理、API 反代、中转站、流量日志、Token 统计、用户 Token、IP 管理和设置。管理器中的统计对应代理流量。 |
-| 程序启动 | 直接选择连接方式、编辑代理地址和端口、检测或选择程序、测试线路和启动应用。有可识别的桌面端日志时显示最近会话上下文。「高级设置」收纳工作目录、附加参数、直连例外和插件操作。 |
-| Token 统计 | 默认查看 Antigravity 桌面端，可切换到 CLI 或全部来源。首页显示选中时段的总用量和近 20 周活跃热力图。展开「明细和导出」查看模型、会话、按日汇总并导出。 |
+| 账号与代理 | 概览、账号、API 代理、中转站、请求记录、用量统计、用户令牌、安全与设置。用量统计对应代理流量。 |
+| 程序启动 | 检测或选择 Antigravity 客户端，设置网络和端口，测试线路并启动。工作目录、附加参数和插件位于「高级设置」。 |
+| Token 统计 | 查看本地桌面端或 CLI 的用量、近 20 周热力图、按模型和日期汇总的明细，也可导出数据。 |
 
-账号和代理设置沿用 Antigravity Tools 的数据目录，默认为 `~/.antigravity_tools/`。它有自己的主题、托盘和本机管理服务。退出 Omini 后，若要同时停止管理器，请在其托盘菜单选择退出。管理器来自 [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)，保留原程序与 [CC BY-NC-SA 4.0 许可](https://github.com/lbjlaq/Antigravity-Manager/blob/v5.0.7/LICENSE)。
+- 管理界面直接在工具箱里显示。切换页面时本地服务继续运行。右上角「停止服务」会关闭内置管理页和本地代理，退出 Omini 也会停止服务。Google 登录可复制授权链接，在浏览器完成后回到这里。
+- 沿用 Antigravity Tools 的账号与设置，默认数据目录为 `~/.antigravity_tools/`。旧版管理器仍在托盘时请先退出，避免两个程序同时使用同一份数据。
+- 后台服务仅监听 `127.0.0.1`，默认端口为 `8045`。会沿用已有端口和 API Key。上游服务会将关闭或自动认证的配置改为除健康检查外均需认证，原先未带密钥的代理客户端需要填写 API Key。
+
+内置组件来自 [lbjlaq/Antigravity-Manager v5.0.7](https://github.com/lbjlaq/Antigravity-Manager/tree/v5.0.7)。使用其预编译的 Windows 后端和适配 Omini 的构建版界面，保留 [CC BY-NC-SA 4.0 许可](tools/antigravity/LICENSE.txt) 和[组件说明](tools/antigravity/NOTICE.txt)。
 
 ## Claude 桌面端与 DeepSeek Harness
 
@@ -111,7 +111,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.1
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.2
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

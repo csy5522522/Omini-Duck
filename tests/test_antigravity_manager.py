@@ -1,18 +1,40 @@
-"""End-to-end Qt panel state transitions, without downloading or touching accounts."""
+"""In-app manager integration without any desktop account or external request."""
 from __future__ import annotations
 
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from threading import Event
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 import antigravity_manager as manager
 from ai_assistants_page import AiAssistantsPage
 from assistant_data import AssistantState
+
+
+class FixtureView(QWidget):
+    ready = Signal()
+    failed = Signal(str)
+    external_requested = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.dark = None
+
+    def open(self, url, loader, user_data, password):
+        self.args = url, loader, user_data, password
+        self.active = True
+        self.ready.emit()
+
+    def shutdown(self):
+        self.active = False
+
+    def set_theme(self, dark):
+        self.dark = dark
 
 
 class ManagerPanelTests(unittest.TestCase):
@@ -24,39 +46,37 @@ class ManagerPanelTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.exe = manager.runtime_path(self.root)
-        self.prepare = self.enterContext(patch.object(manager, "ensure_runtime", return_value=self.exe))
-        self.launch = self.enterContext(patch.object(manager.subprocess, "Popen"))
-        self.process = self.launch.return_value
-        self.process.pid = 5432
-        self.process.poll.return_value = None
-        self.existing = self.enterContext(patch.object(manager, "find_runtime_window", return_value=None))
-        self.find = self.enterContext(patch.object(manager, "find_main_window", return_value=0))
-        self.close_window = self.enterContext(patch.object(manager, "request_close"))
+        self.bundle = manager.ManagerBundle(self.root/"server", self.root/"loader", self.root/"dist")
+        self.verify = self.enterContext(patch.object(manager, "verify_bundle", return_value=self.bundle))
+        self.server = self.enterContext(patch.object(manager, "ManagerServer")).return_value
+        self.server.start.return_value = manager.ServerSession("http://127.0.0.1:8045/", "fixture")
+        self.server.running.return_value = True
+        self.enterContext(patch.object(manager.AntigravityManagerPanel, "_create_view", FixtureView))
         self.panel = manager.AntigravityManagerPanel(self.root)
-        self.attach = self.enterContext(patch.object(self.panel.host, "attach"))
-        self.owned = self.enterContext(patch.object(self.panel.host, "is_attached", return_value=True))
+        self.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         self.addCleanup(self.cleanup_panel)
 
     def cleanup_panel(self):
         self.panel.stop()
-        self.wait_prepared()
+        self.wait_for(lambda: self.panel.worker is None)
+        self.panel.close()
         self.panel.deleteLater()
         self.app.processEvents()
 
-    def wait_prepared(self):
-        deadline = time.monotonic() + 3
-        while self.panel.worker is not None and time.monotonic() < deadline:
+    def wait_for(self, ready):
+        deadline = time.monotonic() + 4
+        while not ready() and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(.005)
-        self.assertIsNone(self.panel.worker)
+        self.assertTrue(ready())
 
-    def test_tabs_restore_without_starting_or_downloading(self):
+    def test_restore_tabs_while_hidden_starts_no_service(self):
         for section, index in (("launch", 1), ("tokens", 2), ("manager", 0)):
             state = AssistantState(self.root)
             state.save({**state.data, "ui": {"section": "antigravity", "antigravity_section": section}})
             page = AiAssistantsPage(self.root)
             try:
+                page.antigravity_manager.enable()
                 self.assertIs(page.tabs.currentWidget(), page.antigravity_tabs)
                 self.assertEqual(page.antigravity_tabs.currentIndex(), index)
                 self.assertIs(page.antigravity_tabs.widget(0), page.antigravity_manager)
@@ -66,128 +86,84 @@ class ManagerPanelTests(unittest.TestCase):
                 page.stop()
                 page.deleteLater()
                 self.app.processEvents()
-        self.prepare.assert_not_called()
-        self.launch.assert_not_called()
+        self.verify.assert_not_called()
+        self.server.start.assert_not_called()
 
-    def test_shortcuts_only_switch_tabs_without_launching(self):
-        page = AiAssistantsPage(self.root)
-        try:
-            page.tabs.setCurrentWidget(page.antigravity_tabs)
-            page.antigravity_manager.launch_button.click()
-            self.assertEqual(page.antigravity_tabs.currentIndex(), 1)
-            page.antigravity_tabs.setCurrentIndex(0)
-            page.antigravity_manager.stats_button.click()
-            self.assertIs(page.antigravity_tabs.currentWidget(), page.antigravity_token_stats)
-            self.prepare.assert_not_called()
-            self.launch.assert_not_called()
-        finally:
-            page.stop()
-            page.deleteLater()
-            self.app.processEvents()
+    def test_first_show_embeds_directly_and_switching_tabs_reuses_view(self):
+        self.panel.enable()
+        self.server.start.assert_not_called()
+        self.panel.show()
+        self.wait_for(lambda: self.panel.embedded)
+        view = self.panel.view
+        self.assertTrue(view.active and view.isVisible())
+        self.assertTrue(self.panel.isAncestorOf(view))
+        self.assertFalse(view.isWindow())
+        self.assertEqual(view.args, ("http://127.0.0.1:8045/", self.bundle.loader,
+                                     self.root / "manager-webview", "fixture"))
+        self.assertFalse(any("下载" in b.text() or "窗口" in b.text()
+                             for b in self.panel.findChildren(QPushButton)))
+        self.panel.hide()
+        self.panel.sync_theme(True)
+        self.panel.show()
+        self.app.processEvents()
+        self.assertIs(self.panel.view, view)
+        self.assertTrue(view.dark)
+        self.server.start.assert_called_once()
+        self.panel.stop()
+        self.wait_for(lambda: self.panel.worker is None)
+        self.assertFalse(view.active)
+        self.server.stop.assert_called_once()
 
-    def test_download_progress_and_cancel_reset(self):
-        hold = Event()
-        self.prepare.side_effect = lambda *_: hold.wait(2)
-        self.panel.open_button.click()
-        try:
-            self.assertFalse(self.panel.progress_bar.isHidden())
-            self.assertEqual(self.panel.progress_bar.maximum(), 0)
-            self.panel._progress("正在下载 Antigravity Tools · 67%")
-            self.assertEqual(self.panel.progress_bar.value(), 67)
-            self.panel.cancel_button.click()
-            self.panel._progress("正在下载 Antigravity Tools · 95%")
-            self.assertEqual(self.panel.progress_bar.value(), 67)
-        finally:
-            hold.set()
-            self.wait_prepared()
-        self.assertTrue(self.panel.progress_bar.isHidden())
-        self.launch.assert_not_called()
-
-    def test_click_waits_for_first_show_and_detach_does_not_close(self):
-        self.panel.open_button.click()
+    def test_service_pause_does_not_restart_by_switching_tabs(self):
         self.panel.open_manager()
-        self.wait_prepared()
-        self.prepare.assert_called_once()
-        self.launch.assert_called_once()
-        self.assertEqual(self.launch.call_args.args[0], [str(self.exe)])
-        self.panel._check_window()
-        self.find.assert_called_with(self.process.pid, visible_only=True)
-        self.assertFalse(self.panel.embedded)
-        self.find.return_value = 123
-        self.panel._check_window()
-        self.attach.assert_called_once_with(123, self.process.pid)
-        self.assertIs(self.panel.stack.currentWidget(), self.panel.host)
-        self.panel.detach_button.click()
-        self.assertFalse(self.panel.embedded)
-        self.assertTrue(self.panel.open_button.isEnabled())
+        self.wait_for(lambda: self.panel.embedded)
+        self.panel.stop_button.click()
+        self.wait_for(lambda: self.panel.worker is None)
+        self.panel.show()
+        self.app.processEvents()
+        self.server.start.assert_called_once()
+        self.assertEqual(self.panel.retry.text(), "启动服务")
+        self.panel.retry.click()
+        self.wait_for(lambda: self.panel.embedded)
+        self.assertEqual(self.server.start.call_count, 2)
+
+    def test_verification_failure_is_inline_and_retryable(self):
+        self.verify.side_effect = RuntimeError("组件校验失败")
+        self.panel.open_manager()
+        self.wait_for(lambda: self.panel.worker is None)
+        self.server.start.assert_not_called()
+        self.assertIn("校验失败", self.panel.status.text())
+        self.verify.side_effect = None
+        self.panel.retry.click()
+        self.wait_for(lambda: self.panel.embedded)
+
+    def test_webview_failure_stops_owned_service(self):
+        self.panel.open_manager()
+        self.wait_for(lambda: self.panel.embedded)
+        self.panel.view.failed.emit("加载失败")
+        self.wait_for(lambda: self.panel.worker is None)
+        self.assertEqual(self.panel.status.text(), "加载失败")
+        self.assertIsNone(self.panel.view)
+        self.server.stop.assert_called_once()
+
+    def test_lost_service_disposes_of_the_browser(self):
+        self.panel.open_manager()
+        self.wait_for(lambda: self.panel.embedded)
+        self.server.running.return_value = False
+        self.wait_for(lambda: self.panel.worker is None)
+        self.assertIn("停止", self.panel.status.text())
+        self.assertIsNone(self.panel.view)
+
+    def test_shutdown_during_initialization_drops_late_result(self):
+        def prepare(cancelled):
+            while not cancelled():
+                time.sleep(.01)
+            return manager.ServerSession("http://127.0.0.1:8045/", "fixture")
+
+        self.server.start.side_effect = prepare
+        self.panel.open_manager()
+        self.wait_for(lambda: self.server.start.called)
         self.panel.stop()
-        self.close_window.assert_not_called()
-
-    def test_verified_tray_window_is_reused_and_returns_to_tray(self):
-        self.existing.return_value = (125, 45)
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.existing.assert_called_once_with(self.exe)
-        self.launch.assert_not_called()
-        self.attach.assert_called_once_with(125, 45)
-        self.panel.stop()
-        self.panel.stop()
-        self.close_window.assert_called_once_with(125, 45)
-
-    def test_lost_window_and_failed_attachment_allow_retry(self):
-        self.existing.return_value = (126, 46)
-        self.attach.side_effect = OSError("fixture")
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.assertIn("嵌入失败", self.panel.status.text())
-        self.assertTrue(self.panel.open_button.isEnabled())
-        self.attach.side_effect = None
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.owned.return_value = False
-        self.panel._check_window()
-        self.assertFalse(self.panel.embedded)
-        self.assertTrue(self.panel.open_button.isEnabled())
-        self.close_window.assert_not_called()
-
-    def test_failed_download_timeout_and_external_instance(self):
-        self.prepare.side_effect = RuntimeError("校验失败")
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.launch.assert_not_called()
-        self.assertEqual(self.panel.status.text(), "校验失败")
-        self.prepare.side_effect = None
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.panel._deadline = 0
-        self.panel._check_window()
-        self.assertIn("超时", self.panel.status.text())
-        self.process.poll.return_value = self.process.returncode = 0
-        self.panel.open_button.click()
-        self.wait_prepared()
-        self.panel._check_window()
-        self.assertIn("其他版本", self.panel.status.text())
-        self.attach.assert_not_called()
-        self.assertTrue(self.panel.open_button.isEnabled())
-
-    def test_cancel_and_shutdown_discard_late_success(self):
-        for stop in (False, True):
-            ready = Event()
-
-            def delayed_result(*args, ready=ready):
-                ready.wait(2)
-                return self.exe
-
-            self.prepare.side_effect = delayed_result
-            self.panel.open_button.click()
-            if stop:
-                self.panel.stop()
-            else:
-                self.panel.cancel_button.click()
-            ready.set()
-            self.wait_prepared()
-            self.launch.assert_not_called()
-            self.existing.assert_not_called()
-            if not stop:
-                self.assertIn("取消", self.panel.status.text())
-                self.assertTrue(self.panel.open_button.isEnabled())
+        self.wait_for(lambda: self.panel.worker is None)
+        self.server.stop.assert_called_once()
+        self.assertIsNone(self.panel.view)

@@ -1,0 +1,6 @@
+tools/antigravity/dist/** -text whitespace=cr-at-eol linguist-generated=true
+tools/antigravity/dist/assets/** binary
+tools/antigravity/*.exe binary
+tools/antigravity/*.dll binary
+tools/antigravity/*.txt -text whitespace=cr-at-eol
+tools/antigravity/WebView2-LICENSE.txt -whitespace

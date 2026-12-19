@@ -1,0 +1,15 @@
+Antigravity Tools v5.0.7
+Copyright lbjlaq and Antigravity-Manager contributors
+https://github.com/lbjlaq/Antigravity-Manager/tree/v5.0.7
+https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v5.0.7
+
+The unmodified Windows x64 headless server is from the official v5.0.7
+release. The Web UI is adapted for Omini Duck. See WEBUI.md for changes.
+Both are distributed under Creative Commons Attribution-NonCommercial-
+ShareAlike 4.0 International (LICENSE.txt).
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+WebView2Loader.dll is the unmodified win-x64 library from the local
+Microsoft.Web.WebView2 1.0.4191.47 SDK. Copyright Microsoft Corporation.
+See WebView2-LICENSE.txt and WebView2-NOTICE.txt. The system WebView2
+Runtime is not redistributed in this package.

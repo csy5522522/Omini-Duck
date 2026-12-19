@@ -100,7 +100,10 @@ def run_desktop_test(app_module):
                     ]
                     manager = page.antigravity_manager
                     assert page.antigravity_tabs.widget(0) is manager
-                    assert manager.open_button.isEnabled() and manager.worker is None and not manager.embedded
+                    assert manager.worker is None and not manager.embedded
+                    assert not hasattr(manager, "detach_button")
+                    from antigravity_runtime import verify_bundle
+                    verify_bundle()
                     report["antigravity_manager"] = True
                     antigravity = page.profiles["antigravity"]
                     assert antigravity.advanced_options.isHidden()

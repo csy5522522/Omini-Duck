@@ -41,6 +41,10 @@ def main():
         assert not (release / '_internal/web').exists()
         assert not (release / '_internal/device-services.json').exists()
         assert not (release / '_internal/pairing-ca.pem').exists()
+        assert not list(release.rglob("antigravity-tools.exe"))
+        assert (release / "tools/antigravity/antigravity-server.exe").is_file()
+        assert (release / "tools/antigravity/WebView2Loader.dll").is_file()
+        assert (release / "tools/antigravity/dist/index.html").is_file()
         assert not (release / '_internal/PySide6/qml').exists()
         assert not (release / '_internal/PySide6/Qt6Quick.dll').exists()
         assert not (release / '_internal/PySide6/Qt6Qml.dll').exists()
@@ -57,7 +61,8 @@ def main():
                     'web_server', 'server_common', 'account_panel', 'account_sync', 'campus_network',
                     'component_installer', 'campus_page', 'timetable_page', 'text_notes_page', 'notes_self_test',
                     'timetable_self_test', 'download_self_test'} & modules.keys()
-        checks = {'standalone_desktop_package': True, 'standalone_delta_helper': True, 'no_embedded_browser_or_media_engines': True,
+        checks = {'standalone_desktop_package': True, 'standalone_delta_helper': True, 'no_qt_webengine_or_media_engines': True,
+                  'embedded_antigravity_bundle': True,
                   'retired_modules_removed': True}
         for name in (() if args.skip_ui else ('desktop', 'ai-assistants', 'update')):
             target = root / f'{name}.json'
