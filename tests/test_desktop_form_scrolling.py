@@ -88,6 +88,9 @@ class DesktopFormScrollingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             window = QMainWindow()
             page = AiAssistantsPage(Path(directory))
+            # A background scan for installed apps temporarily disables pool inputs.
+            # Keep this wheel test independent of the machine's installed clients.
+            page._auto_detection_attempted.update(page.profiles)
             page.tabs.tabBar().hide()
             window.setCentralWidget(page)
             window.resize(682, 640)
@@ -119,6 +122,7 @@ class DesktopFormScrollingTests(unittest.TestCase):
                         page.pool_member_tools_toggle.setChecked(True)
                         QTest.qWait(40)
                         port = page.port.value()
+                        self.assertTrue(page.port.isEnabled())
                         page.port.setFocus()
                         page.pool_scroll.verticalScrollBar().setValue(0)
                         wheel_down(page.port)
