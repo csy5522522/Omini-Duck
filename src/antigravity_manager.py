@@ -5,13 +5,22 @@ import subprocess
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QStackedLayout,
@@ -26,6 +35,7 @@ from antigravity_window import (
     find_runtime_window,
     request_close,
 )
+from desktop_theme import navigation_icon
 
 _RELEASE = f"https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v{VERSION}"
 
@@ -54,10 +64,63 @@ def _label(text, style="muted"):
     return label
 
 
+class _ManagerBanner(QWidget):
+    """Keep the vector illustration in the space to the right of the controls."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bounds = QRectF(self.rect())
+        path = QPainterPath()
+        path.addRoundedRect(bounds, 16, 16)
+        painter.setClipPath(path)
+        background = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+        background.setColorAt(0, QColor("#142138"))
+        background.setColorAt(0.58, QColor("#192D4D"))
+        background.setColorAt(1, QColor("#0D4155"))
+        painter.fillRect(bounds, background)
+
+        width = self.width()
+        if width < 490:
+            return
+        size = min(self.height(), width * .31, 268)
+        painter.translate(width - size * .77, self.height() / 2)
+        painter.scale(size / 220, size / 220)
+        glow = QRadialGradient(0, 0, 180)
+        glow.setColorAt(0, QColor(55, 186, 228, 130))
+        glow.setColorAt(1, QColor(67, 139, 245, 0))
+        painter.fillRect(QRectF(-180, -180, 360, 360), glow)
+        painter.rotate(-24)
+        for radius, height in ((106, 45), (151, 70), (204, 98)):
+            painter.setPen(QPen(QColor(135, 226, 245, 68), 1))
+            painter.drawEllipse(QPointF(), radius, height)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for x, y, r, color in ((-151, 0, 4, "#FFCB74"), (0, -70, 3, "#7EE6EE"),
+                               (91, 56, 3, "#F3F9FF"), (-49, 95, 2, "#7EE6EE")):
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(x, y), r, r)
+        painter.rotate(38)
+        tip, left, right = QPointF(0, -69), QPointF(-65, 56), QPointF(65, 56)
+        ridge, base = QPointF(0, 6), QPointF(0, 28)
+        for points, start, end in (
+            ([tip, left, ridge], "#FFFFFF", "#82EEE6"),
+            ([tip, right, ridge], "#ACF9FD", "#4799FE"),
+            ([ridge, left, base], "#2D91B6", "#174A82"),
+            ([ridge, right, base], "#3286DF", "#203E98"),
+        ):
+            shade = QLinearGradient(points[0], points[1])
+            shade.setColorAt(0, QColor(start))
+            shade.setColorAt(1, QColor(end))
+            painter.setBrush(shade)
+            painter.drawPolygon(QPolygonF(points))
+
+
 class AntigravityManagerPanel(QWidget):
     """Only an explicit click downloads or starts the native manager."""
 
     embedded_changed = Signal()
+    launch_requested = Signal()
+    stats_requested = Signal()
 
     def __init__(self, root: Path, parent=None):
         super().__init__(parent)
@@ -81,6 +144,7 @@ class AntigravityManagerPanel(QWidget):
         self.detach_button.setToolTip("把管理器移到独立窗口，保留当前页面和服务")
         self.detach_button.clicked.connect(self.detach)
         self.detach_button.hide()
+        self.sync_theme(False)
         self._idle()
 
     def _build_intro(self):
@@ -89,53 +153,92 @@ class AntigravityManagerPanel(QWidget):
         scroll.setWidgetResizable(True)
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(16)
+        layout.setContentsMargins(0, 16, 0, 0)
+        layout.setSpacing(14)
 
+        banner = _ManagerBanner()
+        banner.setMinimumHeight(214)
+        banner_layout = QHBoxLayout(banner)
+        banner_layout.setContentsMargins(26, 22, 18, 22)
+        controls = QVBoxLayout()
+        controls.setSpacing(10)
         heading = QHBoxLayout()
-        heading.addWidget(_label(f"Antigravity Tools  v{VERSION}", "sectionTitle"), 1)
-        source = QPushButton("查看源项目")
-        source.setToolTip(_RELEASE)
-        source.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(_RELEASE)))
-        heading.addWidget(source)
-        layout.addLayout(heading)
-
-        overview = QFrame()
-        overview.setObjectName("metricCard")
-        grid = QGridLayout(overview)
-        grid.setContentsMargins(18, 16, 18, 16)
-        grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(14)
-        grid.setColumnStretch(1, 1)
-        for row, (title, detail) in enumerate((
-            ("账号管理", "在仪表盘查看额度，添加或切换账号。"),
-            ("API 反代", "配置模型路由、中转站和用户 Token。"),
-            ("流量日志", "查看请求记录和 Token 统计，管理 IP 访问规则。"),
-        )):
-            grid.addWidget(QLabel(title), row, 0)
-            grid.addWidget(_label(detail), row, 1)
-        layout.addWidget(overview)
-
+        heading.addWidget(_label("Antigravity Tools", "managerTitle"))
+        heading.addWidget(_label(f"v{VERSION}", "managerVersion"), 0, Qt.AlignmentFlag.AlignVCenter)
+        heading.addStretch()
+        controls.addLayout(heading)
+        controls.addWidget(_label("切换账号、查询模型额度，配置 API 反代和流量日志。", "managerDescription"))
+        controls.addSpacing(5)
         actions = QHBoxLayout()
         self.open_button = QPushButton()
         self.open_button.setObjectName("primary")
+        self.open_button.setMinimumHeight(40)
         self.open_button.clicked.connect(self.open_manager)
         self.cancel_button = QPushButton("取消")
         self.cancel_button.clicked.connect(self._cancel)
         actions.addWidget(self.open_button)
         actions.addWidget(self.cancel_button)
         actions.addStretch()
-        layout.addLayout(actions)
-        self.status = _label("")
+        controls.addLayout(actions)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("managerProgress")
+        self.progress_bar.setAccessibleName("下载进度")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
+        controls.addWidget(self.progress_bar)
+        self.status = _label("", "managerStatus")
         self.status.setAccessibleName("管理器状态")
-        layout.addWidget(self.status)
+        controls.addWidget(self.status)
+        banner_layout.addLayout(controls, 3)
+        banner_layout.addStretch(2)
+        layout.addWidget(banner)
+
+        self.launch_button = QPushButton("启动配置")
+        self.launch_button.clicked.connect(self.launch_requested)
+        self.stats_button = QPushButton("查看统计")
+        self.stats_button.clicked.connect(self.stats_requested)
+        self.shortcut_icons = {}
+        for key, title, note, button in (
+            ("antigravity", "Antigravity 客户端", "检测程序路径，设置网络和启动参数。", self.launch_button),
+            ("usage", "本地 Token 用量", "查看每日消耗、活跃热力图和使用明细。", self.stats_button),
+        ):
+            card = QFrame()
+            card.setObjectName("metricCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(18, 15, 18, 15)
+            row.setSpacing(14)
+            icon = QLabel()
+            icon.setObjectName("shortcutIcon")
+            icon.setFixedSize(40, 40)
+            icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.shortcut_icons[key] = icon
+            row.addWidget(icon)
+            text = QVBoxLayout()
+            text.setSpacing(4)
+            text.addWidget(_label(title, "shortcutTitle"))
+            text.addWidget(_label(note))
+            row.addLayout(text, 1)
+            row.addWidget(button)
+            layout.addWidget(card)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(2, 2, 2, 0)
+        footer.addWidget(_label(
+            "沿用管理器原有的账号和设置。关闭工具箱后，可从系统托盘退出管理器。"
+        ), 1)
+        self.source = QPushButton("查看源项目")
+        self.source.setToolTip(_RELEASE)
+        self.source.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(_RELEASE)))
+        footer.addWidget(self.source)
+        layout.addLayout(footer)
         layout.addStretch()
-        layout.addWidget(_label(
-            "管理器沿用 Antigravity Tools 的账号与设置。退出工具箱后，管理器可在系统托盘继续运行。"
-            "如需完全退出，请右键它的托盘图标。"
-        ))
         scroll.setWidget(body)
         return scroll
+
+    def sync_theme(self, dark):
+        for key, label in self.shortcut_icons.items():
+            label.setPixmap(navigation_icon(key, dark).pixmap(QSize(22, 22), self.devicePixelRatioF()))
+        for button in (self.source, self.detach_button):
+            button.setIcon(navigation_icon("external_link", dark))
 
     @property
     def embedded(self):
@@ -148,11 +251,13 @@ class AntigravityManagerPanel(QWidget):
         self.detach_button.hide()
         cached = runtime_path(self.root).is_file()
         self.open_button.setText("打开管理器" if cached else "下载并打开管理器")
+        self.open_button.setIcon(navigation_icon("play" if cached else "download", False))
         self.open_button.setEnabled(True)
         self.cancel_button.hide()
+        self.progress_bar.hide()
         self.status.setText(message or (
-            "将在当前标签页打开管理器，启动前会校验本地文件。" if cached else
-            f"首次使用需从 GitHub 下载约 {DOWNLOAD_SIZE / 1024**2:.0f} MB，校验后在当前标签页打开。"
+            "本地组件已就绪，校验后在此页打开。" if cached else
+            f"首次从 GitHub 下载约 {DOWNLOAD_SIZE / 1024**2:.0f} MB，自动校验后在此页打开。"
         ))
         self.embedded_changed.emit()
 
@@ -163,6 +268,8 @@ class AntigravityManagerPanel(QWidget):
         self.open_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.cancel_button.show()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
         self.status.setText("正在准备管理器…")
         self.worker = _PrepareManager(self.root, self)
         self.worker.progress.connect(self._progress)
@@ -171,6 +278,12 @@ class AntigravityManagerPanel(QWidget):
 
     def _progress(self, message):
         if not self._cancelled and not self._stopping:
+            percent = message.rsplit("·", 1)[-1].strip().removesuffix("%")
+            if message.endswith("%") and percent.isdecimal():
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(int(percent))
+            else:
+                self.progress_bar.setRange(0, 0)
             self.status.setText(message)
 
     def _cancel(self):
@@ -197,6 +310,7 @@ class AntigravityManagerPanel(QWidget):
         if existing:
             self._embed(*existing)
             return
+        self.progress_bar.setRange(0, 0)
         self.status.setText("正在启动 Antigravity Tools…")
         try:
             self._process = subprocess.Popen(

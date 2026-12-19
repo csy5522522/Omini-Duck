@@ -4,16 +4,49 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QPoint, QPointF, QRect, QSignalBlocker, QSize, QTimer, Qt
-from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextLayout, QTextOption
+from PySide6.QtCore import (
+    QLockFile,
+    QPoint,
+    QPointF,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+)
+from PySide6.QtGui import (
+    QFont,
+    QFontMetrics,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPen,
+    QShortcut,
+    QTextLayout,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle,
-    QStyledItemDelegate, QVBoxLayout, QWidget,
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QVBoxLayout,
+    QWidget,
 )
 
 from assistant_data import READ_ERRORS, read_protected, write_protected
-
 
 _UNTITLED = "未命名提示词"
 _CONFLICT_SUFFIX = "（冲突副本）"
@@ -113,17 +146,59 @@ def _card_contents(prompt: dict, body: str) -> tuple[str, str]:
     return name, _preview_text(preview) if preview.strip() else ""
 
 
-_CARD_SIZE = 156
-_CARD_GAP = 16
+_CARD_GAP = 12
+_MIN_CELL = 160
+_MAX_CELL = 226
+
+
+def _draw_document(painter: QPainter, rect: QRect, palette: QPalette) -> None:
+    """Render the same prompt symbol at card and empty-state sizes."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(rect.topLeft())
+    painter.scale(rect.width() / 28, rect.height() / 28)
+    accent = palette.color(QPalette.ColorRole.Highlight)
+    fill = palette.color(QPalette.ColorRole.Highlight)
+    fill.setAlpha(42)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(fill)
+    painter.drawRoundedRect(0, 0, 28, 28, 8, 8)
+    ink = accent if palette.color(QPalette.ColorRole.ToolTipBase).lightness() < 128 else accent.darker(205)
+    painter.setPen(QPen(ink, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(8, 6, 12, 16, 2, 2)
+    for y, end in ((11, 17), (14, 17), (17, 15)):
+        painter.drawLine(11, y, end, y)
+    painter.restore()
+
+
+class _EmptyPromptIcon(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(56, 56)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        _draw_document(painter, self.rect(), self.palette())
+        painter.end()
+
+
+class _PromptList(QListWidget):
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Reserve a scrollbar gutter even when Qt has not shown the bar yet.
+        # Otherwise the last column can repeatedly move into and out of view.
+        columns = max(1, self.width() // _MIN_CELL)
+        available = self.width() - self.verticalScrollBar().sizeHint().width()
+        pitch = min(_MAX_CELL, available // columns)
+        if pitch > _CARD_GAP and pitch != self.gridSize().width():
+            self.setGridSize(QSize(pitch, pitch))
 
 
 class _PromptCardDelegate(QStyledItemDelegate):
-    def __init__(self, view: QListWidget):
-        super().__init__(view)
-        self._folder_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
-
     def sizeHint(self, option, index) -> QSize:
-        return QSize(_CARD_SIZE, _CARD_SIZE)
+        side = self.parent().gridSize().width() - _CARD_GAP
+        return QSize(side, side)
 
     def paint(self, painter, option, index) -> None:
         painter.save()
@@ -140,13 +215,14 @@ class _PromptCardDelegate(QStyledItemDelegate):
         painter.setPen(QPen(border))
         painter.setBrush(palette.color(role.AlternateBase if hovered else role.ToolTipBase))
         painter.drawRoundedRect(rect, 12, 12)
-        self._folder_icon.paint(painter, QRect(rect.left() + 14, rect.top() + 13, 24, 24))
+        _draw_document(painter, QRect(rect.left() + 14, rect.top() + 12, 28, 28), palette)
         title_font = QFont(option.font)
+        title_font.setPixelSize(max(14, title_font.pixelSize()))
         title_font.setBold(True)
         painter.setFont(title_font)
         painter.setPen(ink)
         title_metrics = QFontMetrics(title_font)
-        title_rect = QRect(rect.left() + 14, rect.top() + 42, rect.width() - 28, title_metrics.height())
+        title_rect = QRect(rect.left() + 14, rect.top() + 48, rect.width() - 28, title_metrics.height())
         name = index.data(CARD_NAME_ROLE)
         visible_name = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, title_rect.width())
         painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, visible_name)
@@ -154,9 +230,11 @@ class _PromptCardDelegate(QStyledItemDelegate):
         if not preview_text and visible_name != name:
             # A single-line prompt should still be readable when it exceeds the heading width.
             preview_text = index.data(Qt.ItemDataRole.DisplayRole)
-        preview = rect.adjusted(14, title_rect.bottom() - rect.top() + 8, -14, -14)
+        preview = rect.adjusted(14, title_rect.bottom() - rect.top() + 8, -14, -12)
         painter.setClipRect(preview)
         painter.setFont(option.font)
+        ink.setAlpha(195)
+        painter.setPen(ink)
         self._draw_preview(painter, preview, preview_text)
         painter.restore()
 
@@ -178,7 +256,7 @@ class _PromptCardDelegate(QStyledItemDelegate):
                 break
             line.setPosition(QPointF(0, height))
             lines.append(line)
-            height += line.height()
+            height += line.height() + 2
         layout.endLayout()
         if not lines:
             return
@@ -217,7 +295,7 @@ class PromptLibraryPage(QWidget):
         header = QFrame()
         header.setObjectName("pageHeader")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(22, 15, 22, 15)
+        header_layout.setContentsMargins(0, 0, 0, 0)
         heading = QLabel("提示词工程")
         heading.setObjectName("pageTitle")
         header_layout.addWidget(heading, 1)
@@ -240,17 +318,37 @@ class PromptLibraryPage(QWidget):
         self.search.setPlaceholderText("搜索名称或正文")
         self.search.setClearButtonEnabled(True)
         self.search.setEnabled(self._store.writable)
-        library_layout.addWidget(self.search)
-        self.empty_label = QLabel()
-        self.empty_label.setObjectName("muted")
-        library_layout.addWidget(self.empty_label)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(14)
+        search_row.addWidget(self.search, 1)
+        self.result_count = QLabel()
+        self.result_count.setObjectName("muted")
+        search_row.addWidget(self.result_count)
+        library_layout.addLayout(search_row)
 
-        self.prompt_list = QListWidget()
+        self.empty_state = QWidget()
+        empty_layout = QVBoxLayout(self.empty_state)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        empty_layout.setSpacing(10)
+        empty_layout.addStretch(3)
+        empty_layout.addWidget(_EmptyPromptIcon(), alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.empty_label = QLabel()
+        self.empty_label.setObjectName("sectionTitle")
+        self.empty_hint = QLabel()
+        self.empty_hint.setObjectName("muted")
+        for label in (self.empty_label, self.empty_hint):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            empty_layout.addWidget(label)
+        empty_layout.addStretch(5)
+        library_layout.addWidget(self.empty_state, 1)
+
+        self.prompt_list = _PromptList()
         self.prompt_list.setAccessibleName("提示词卡片")
         self.prompt_list.setViewMode(QListView.ViewMode.IconMode)
         self.prompt_list.setResizeMode(QListView.ResizeMode.Adjust)
         self.prompt_list.setMovement(QListView.Movement.Static)
-        self.prompt_list.setGridSize(QSize(_CARD_SIZE + _CARD_GAP, _CARD_SIZE + _CARD_GAP))
+        self.prompt_list.setGridSize(QSize(_MIN_CELL, _MIN_CELL))
         self.prompt_list.setUniformItemSizes(True)
         self.prompt_list.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
         self.prompt_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -269,26 +367,38 @@ class PromptLibraryPage(QWidget):
         self.body = QPlainTextEdit()
         self.body.setAccessibleName("提示词正文")
         self.body.setPlaceholderText("在这里输入提示词，停笔后自动保存。")
+        self.body.document().setDocumentMargin(9)
+        self.body.setStyleSheet("QPlainTextEdit { font-size: 15px; }")
         editor_layout.addWidget(self.body, 1)
-        actions = QHBoxLayout()
+        self._pages.addWidget(self.editor_view)
+        layout.addWidget(self._pages, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        self.status = QLabel(self._store.notice)
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+        footer.addWidget(self.status, 1)
+        self.editor_actions = QWidget()
+        actions = QHBoxLayout(self.editor_actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
         self.save_retry_button = QPushButton("重试保存")
         self.save_retry_button.hide()
         self.rename_button = QPushButton("重命名")
         self.copy_button = QPushButton("复制内容")
+        self.copy_button.setObjectName("primary")
         self.delete_button = QPushButton("删除")
         actions.addWidget(self.save_retry_button)
-        actions.addStretch()
         actions.addWidget(self.rename_button)
         actions.addWidget(self.copy_button)
         actions.addWidget(self.delete_button)
-        editor_layout.addLayout(actions)
-        self._pages.addWidget(self.editor_view)
-        layout.addWidget(self._pages, 1)
-
-        self.status = QLabel(self._store.notice)
-        self.status.setObjectName("muted")
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.editor_actions.hide()
+        footer.addWidget(self.editor_actions)
+        layout.addLayout(footer)
+        self._pages.currentChanged.connect(
+            lambda _: self.editor_actions.setVisible(self._pages.currentWidget() is self.editor_view)
+        )
 
         self.search.textChanged.connect(self._refresh_list)
         self.search.returnPressed.connect(self._open_first_match)
@@ -324,8 +434,21 @@ class PromptLibraryPage(QWidget):
                 item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, preview)
                 if prompt_id == self._last_card_id:
                     self.prompt_list.setCurrentItem(item)
-        self.empty_label.setText("没有匹配的提示词。" if query else "尚未添加提示词。")
-        self.empty_label.setVisible(self._store.writable and self.prompt_list.count() == 0)
+        count = self.prompt_list.count()
+        self.result_count.setText(f"匹配 {count} 条" if query else f"共 {count} 条")
+        self.result_count.setVisible(bool(self._store.prompts))
+        if not self._store.writable:
+            self.empty_label.setText("提示词库暂时不可用")
+            self.empty_hint.setText(self._store.notice)
+            self.status.hide()
+        elif query:
+            self.empty_label.setText("没有匹配的提示词")
+            self.empty_hint.setText("换个关键词，或清空搜索框查看全部提示词。")
+        else:
+            self.empty_label.setText("还没有提示词")
+            self.empty_hint.setText("点击右上角的「新增提示词」，写下常用的指令。")
+        self.empty_state.setVisible(not count)
+        self.prompt_list.setVisible(bool(count))
 
     def _open_first_match(self) -> None:
         item = self.prompt_list.item(0)

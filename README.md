@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.2.0-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.2.1-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -22,7 +22,8 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 1. 首次安装时，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。v2.1.3 及更早版本也可使用完整安装包直接升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
-3. Codex 可点击「打开 Codex 主程序」，沿用现有登录和历史。其他助手按需设置代理和工作目录，再点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
+3. Codex 可点击「打开 Codex 主程序」，沿用现有登录和历史。其他助手按需设置代理，再点击「启动应用」。工作目录、附加参数和直连地址在「高级设置」里。
+4. 按 `Alt+1` 到 `Alt+8` 可按侧栏顺序切换页面。比如 `Alt+3` 打开 Gemini 反重力，`Alt+8` 打开设置。
 
 工具箱管理 **Codex 桌面版、Gemini 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
 
@@ -39,7 +40,11 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## Gemini 反重力
 
+<img src="docs/images/gemini.png" alt="Gemini 反重力页面，提供管理器、客户端启动配置和 Token 统计三个入口" width="900">
+
 打开「账号与代理」，点击「下载并打开管理器」。首次从 [lbjlaq/Antigravity-Manager 的 v5.0.7 发布页](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/v5.0.7) 下载约 42 MB 的 Windows x64 桌面组件，校验 SHA-256 后解包到本机。打开管理器需要 Microsoft Edge WebView2 运行时。再次打开会先校验缓存，缓存完整时无需重新下载。
+
+下载时会显示进度，可随时取消并重试。点击「启动配置」和「查看统计」可直接使用客户端功能，无需下载管理器。
 
 管理器在当前标签中运行。点击右上角「独立窗口」可以移到桌面，点击「打开管理器」可以移回标签。若已运行其他安装目录的版本，请从系统托盘退出该版本再打开。
 
@@ -80,11 +85,12 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 - **软件更新**：点击左上角版本号，再点「检查更新」。找到新版后，窗口会显示两个版本号。选「立即更新」开始下载，选「稍后」继续使用当前版本。
 - **增量更新**从 v2.1.4 安装版开始支持。同意更新后，工具箱会优先下载变更文件，校验后保存内容并重启。新版启动失败会恢复旧版。
 - GitHub API 暂时限流时，工具箱会通过公开发布页继续检查和下载。缺少适用补丁或安装文件与基线不符时，将使用完整安装包。手动重装可直接运行正式发布的安装程序。
-- **设置**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
+- **外观**在「设置」里调整。新用户默认使用浅色，已有主题和侧栏状态会保留。左下角的按钮也能快速折叠侧栏或切换明暗主题。
+- **启动**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
 - **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
 - **运行日志**打开时定位到最新一条。停在底部时会跟随新日志，向上滚动时可以继续查看当前内容。应用在本机加密保留最近 24 小时的记录，也可将这段时间的日志导出为 TXT。
 
-<img src="docs/images/settings.png" alt="设置页，展示开机自启和登录时最小化到系统托盘" width="900">
+<img src="docs/images/settings.png" alt="设置页，展示界面主题、侧边栏、开机自启和登录时最小化到系统托盘" width="900">
 
 ## 从源码运行
 
@@ -105,7 +111,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.0
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.1
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

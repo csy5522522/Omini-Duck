@@ -15,13 +15,14 @@ if __name__ == "__main__" and getattr(sys, "frozen", False) and recover_interrup
 from project_paths import PROJECT_ROOT, RESOURCE_ROOT
 from app_version import APP_VERSION
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
+    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow,
     QMenu, QMessageBox, QStackedWidget, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )
 
 from updater import Delta, launch_installer
+from desktop_navigation import NavigationDelegate, NavigationList
 
 # Keep the original data directory and installer identity for in-place upgrades.
 APP_NAME = "Omini工具箱"
@@ -80,7 +81,7 @@ class MainWindow(QMainWindow):
         settings = load_json(SETTINGS_FILE, {})
         if not isinstance(settings, dict):
             settings = {}
-        self.dark_theme = settings.get("theme", "深色") == "深色"
+        self.dark_theme = settings.get("theme") == "深色"
         self.pending_update = None
         self.quitting = False
         self.setWindowTitle(WINDOW_TITLE)
@@ -99,6 +100,8 @@ class MainWindow(QMainWindow):
         )
         self.update_controller.install_requested.connect(self.install_update)
         self._build_ui()
+        self.settings_page.theme_requested.connect(self.set_dark_theme)
+        self.settings_page.sidebar_requested.connect(self.set_sidebar_collapsed)
         self.update_controller.status_changed.connect(self.set_version_status)
         self.set_version_status("pending", "")
         self.restore_window_layout()
@@ -119,19 +122,19 @@ class MainWindow(QMainWindow):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         side = QVBoxLayout(self.sidebar)
-        side.setContentsMargins(10, 0, 10, 12)
-        side.setSpacing(8)
+        side.setContentsMargins(12, 0, 12, 18)
+        side.setSpacing(6)
 
         self.brand_header = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self.brand_header.setContentsMargins(0, 36, 0, 36)
-        self.brand_header.setSpacing(8)
+        self.brand_header.setContentsMargins(0, 24, 0, 22)
+        self.brand_header.setSpacing(6)
         self.brand_icon = QLabel()
         self.brand_icon.setFixedSize(36, 36)
         self.brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_size = self.brand_icon.size()
         self.brand_icon.setPixmap(self.windowIcon().pixmap(icon_size, self.devicePixelRatioF()))
         self.brand_header.addWidget(self.brand_icon, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.brand_title = QLabel("Omini Ai工具箱")
+        self.brand_title = QLabel("Omini Duck")
         self.brand_title.setObjectName("sidebarBrand")
         self.brand_header.addWidget(self.brand_title, alignment=Qt.AlignmentFlag.AlignCenter)
         self.version_button = QToolButton()
@@ -146,9 +149,12 @@ class MainWindow(QMainWindow):
 
         tabs = self.ai_assistants_page.tabs
         tabs.tabBar().hide()
-        self.nav = QListWidget()
+        self.nav = NavigationList()
         self.nav.setObjectName("navigation")
         self.nav.setAccessibleName("工具箱导航")
+        self.nav.setItemDelegate(NavigationDelegate(self.nav))
+        self.nav.setMouseTracking(True)
+        self.nav.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         self.nav.setIconSize(QSize(20, 20))
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.assistant_sections = {
@@ -163,15 +169,13 @@ class MainWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(label)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
-            item.setSizeHint(QSize(0, 44))
+            shortcut = QShortcut(QKeySequence(f"Alt+{self.nav.count() + 1}"), self)
+            shortcut.activated.connect(lambda current=item: self.nav.setCurrentItem(current))
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, shortcut.key().toString())
             self.nav.addItem(item)
             self.nav_items[key] = item
         side.addWidget(self.nav, 1)
 
-        divider = QFrame()
-        divider.setObjectName("sidebarDivider")
-        divider.setFixedHeight(1)
-        side.addWidget(divider)
         self.sidebar_actions = QHBoxLayout()
         self.sidebar_actions.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.sidebar_actions.setSpacing(6)
@@ -232,15 +236,18 @@ class MainWindow(QMainWindow):
 
     def set_sidebar_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
         self.sidebar_collapsed = collapsed
-        self.sidebar.setFixedWidth(76 if collapsed else 256)
+        self.sidebar.setFixedWidth(76 if collapsed else 224)
         direction = QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
         self.brand_header.setDirection(direction)
         self.brand_title.setVisible(not collapsed)
         for index in range(self.nav.count()):
             item = self.nav.item(index)
             item.setText("" if collapsed else item.toolTip())
+            key = item.data(Qt.ItemDataRole.UserRole)
+            item.setSizeHint(QSize(0, NavigationDelegate.item_height(key, collapsed)))
         self.sidebar_actions.setDirection(direction)
         self.update_sidebar_controls()
+        self.settings_page.sync_appearance(self.dark_theme, collapsed)
         if save:
             self.save_window_layout()
 
@@ -275,7 +282,12 @@ class MainWindow(QMainWindow):
         self.theme_button.setChecked(self.dark_theme)
 
     def toggle_theme(self) -> None:
-        self.dark_theme = not self.dark_theme
+        self.set_dark_theme(not self.dark_theme)
+
+    def set_dark_theme(self, dark: bool) -> None:
+        if self.dark_theme == dark:
+            return
+        self.dark_theme = dark
         self.apply_theme()
         self.save_window_layout()
 
@@ -283,8 +295,8 @@ class MainWindow(QMainWindow):
         from desktop_theme import apply_desktop_theme, navigation_icon
 
         apply_desktop_theme(self, self.dark_theme)
-        self.welcome_page.set_dark(self.dark_theme)
         self.ai_assistants_page.sync_theme(self.dark_theme)
+        self.settings_page.sync_appearance(self.dark_theme, self.sidebar_collapsed)
         for index in range(self.nav.count()):
             item = self.nav.item(index)
             item.setIcon(navigation_icon(item.data(Qt.ItemDataRole.UserRole), self.dark_theme))

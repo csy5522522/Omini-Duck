@@ -27,6 +27,63 @@ class DesktopFormScrollingTests(unittest.TestCase):
     def setUpClass(cls):
         cls.qt = QApplication.instance() or QApplication([])
 
+    def test_launch_controls_fit_and_advanced_fields_remain_reachable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = QMainWindow()
+            window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+            page = AiAssistantsPage(Path(directory))
+            page._auto_detection_attempted.update(page.profiles)
+            page.antigravity_context._ag_dir = Path(directory)
+            page.tabs.tabBar().hide()
+            window.setCentralWidget(page)
+            window.resize(682, 640)
+            window.show()
+            try:
+                tabs = {"codex": page.codex_tabs, "antigravity": page.antigravity_tabs, **page.extra_stats_tabs}
+                for dark in (False, True):
+                    apply_desktop_theme(window, dark)
+                    page.sync_theme(dark)
+                    for name, subpage in tabs.items():
+                        with self.subTest(name=name, dark=dark):
+                            profile = page.profiles[name]
+                            page.tabs.setCurrentWidget(subpage)
+                            subpage.setCurrentIndex(1 if name == "antigravity" else 0)
+                            scroll = subpage.currentWidget()
+                            scroll.verticalScrollBar().setValue(0)
+                            QTest.qWait(30)
+                            viewport = scroll.viewport()
+                            self.assertTrue(profile.advanced_options.isHidden())
+                            self.assertFalse(profile.launch_button.icon().isNull())
+                            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                            self.assertGreater(profile.program.width(), 200)
+                            fields = (profile.program, profile.mode, profile.proxy)
+                            self.assertEqual(len({f.mapTo(profile, QPoint()).x() for f in fields}), 1)
+                            for button in (profile.launch_button, profile.configured_launch_button):
+                                if button is not None:
+                                    self.assertTrue(viewport.rect().contains(
+                                        button.mapTo(viewport, button.rect().bottomRight())
+                                    ))
+                            scroll.ensureWidgetVisible(profile.advanced_toggle, 0, 0)
+                            profile.advanced_toggle.click()
+                            QTest.qWait(40)
+                            self.assertTrue(viewport.rect().contains(
+                                profile.no_proxy.mapTo(viewport, profile.no_proxy.rect().bottomRight())
+                            ))
+                            for field in (profile.cwd, profile.args, profile.copy_button, profile.browse_cwd):
+                                self.assertTrue(field.isVisible())
+                            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                            profile.args.setPlainText("--fixture\nA path with spaces")
+                            profile.advanced_toggle.click()
+                            self.assertTrue(profile.advanced_options.isHidden())
+                            self.assertEqual(profile.raw_value()["args"], ["--fixture", "A path with spaces"])
+            finally:
+                page.stop()
+                if page.worker is not None:
+                    page.worker.wait(15000)
+                window.close()
+                window.deleteLater()
+                self.qt.processEvents()
+
     def test_compact_forms_scroll_over_focused_fields_in_both_themes(self):
         with tempfile.TemporaryDirectory() as directory:
             window = QMainWindow()

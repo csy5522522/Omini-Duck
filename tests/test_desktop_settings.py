@@ -1,14 +1,14 @@
 """Single-window desktop checks and standalone regression tests for old user data."""
 from __future__ import annotations
 
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenuBar, QPushButton
@@ -164,6 +164,33 @@ class DesktopShellTests(unittest.TestCase):
         prompts = list(PromptLibraryStore(self.root).prompts.values())
         self.assertEqual([prompt["body"] for prompt in prompts], ["提示词正文"])
 
+    def test_navigation_headings_shortcuts_and_appearance_settings(self):
+        window = self.create_window()
+        window.resize(window.minimumSize())
+        window.show()
+        window.activateWindow()
+        QTest.qWait(100)
+        self.assertGreaterEqual(window.brand_title.width(), window.brand_title.sizeHint().width())
+        for key in ("codex", "history"):
+            rect = window.nav.visualItemRect(window.nav_items[key])
+            QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rect.topLeft() + QPoint(20, 15))
+            self.assertEqual(window.nav.currentRow(), 0)
+
+        QTest.keyClick(window, Qt.Key.Key_8, Qt.KeyboardModifier.AltModifier)
+        page = window.settings_page
+        self.assertIs(window.content_stack.currentWidget(), page)
+        page.theme_buttons.button(1).click()
+        page.sidebar_buttons.button(1).click()
+        self.assertTrue(window.dark_theme and window.sidebar_collapsed)
+        saved = app.load_json(window.layout_file, {})
+        self.assertEqual(saved["theme"], "深色")
+        window.theme_button.click()
+        window.sidebar_toggle.click()
+        self.assertEqual(page.theme_buttons.checkedId(), 0)
+        self.assertEqual(page.sidebar_buttons.checkedId(), 0)
+        QTest.keyClick(window, Qt.Key.Key_3, Qt.KeyboardModifier.AltModifier)
+        self.assertIs(window.nav.currentItem(), window.nav_items["antigravity"])
+
     def test_sidebar_collapse_retains_tooltips_and_restores_after_reopen(self):
         window = self.create_window()
         window.show()
@@ -230,15 +257,25 @@ class DesktopShellTests(unittest.TestCase):
             self.assertIs(window.nav.currentItem(), window.nav_items["history"])
             self.assertEqual(restore.call_count, 2)
 
-    def test_fresh_theme_defaults_to_dark_and_legacy_light_is_kept(self):
-        fresh = self.create_window()
-        self.assertTrue(fresh.dark_theme)
-        self.assertTrue(fresh.welcome_page.dark)
-
-        app.save_json(self.settings_file, {"theme": "浅色"})
-        legacy = self.create_window()
-        self.assertFalse(legacy.dark_theme)
-        self.assertFalse(legacy.welcome_page.dark)
+    def test_fresh_theme_defaults_to_light_and_legacy_dark_is_kept(self):
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                if dark:
+                    app.save_json(self.settings_file, {"theme": "深色"})
+                window = self.create_window()
+                self.assertEqual(window.dark_theme, dark)
+                window.show()
+                self.qt.processEvents()
+                canvas = window.palette().color(QPalette.ColorRole.Window)
+                welcome_margin = window.welcome_page.grab(QRect(3, 3, 1, 1)).toImage()
+                self.assertEqual(welcome_margin.pixelColor(0, 0), canvas)
+                sidebar = window.sidebar.grab().toImage()
+                scale = sidebar.devicePixelRatio()
+                self.assertEqual(sidebar.pixelColor(sidebar.width() - 1, round(3 * scale)), canvas)
+                footer_x = round(18 * scale)
+                footer_start = round(window.nav.geometry().bottom() * scale)
+                for y in range(footer_start, sidebar.height()):
+                    self.assertEqual(sidebar.pixelColor(footer_x, y), canvas)
 
     def test_theme_button_changes_palette_and_restores_after_reopen(self):
         app.save_json(self.settings_file, {"theme": "深色", "last_feature": "notes"})

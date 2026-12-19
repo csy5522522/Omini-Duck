@@ -67,9 +67,10 @@ def _action_button(text, callback):
     return button
 
 
-def _settings_form(parent):
+def _settings_form(parent=None):
     form = QFormLayout(parent)
-    form.setContentsMargins(10, 4, 10, 6)
+    if parent is not None:
+        form.setContentsMargins(10, 4, 10, 6)
     form.setHorizontalSpacing(16)
     form.setVerticalSpacing(12)
     form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -183,60 +184,106 @@ class AssistantWorker(QThread):
             self.failed.emit(str(error))
 
 
+def _launch_note(text=""):
+    note = QLabel(text)
+    note.setObjectName("muted")
+    note.setTextFormat(Qt.TextFormat.PlainText)
+    note.setWordWrap(True)
+    return note
+
+
+def _launch_card(layout, title):
+    card = QFrame()
+    card.setObjectName("metricCard")
+    body = QVBoxLayout(card)
+    body.setContentsMargins(18, 16, 18, 16)
+    body.setSpacing(14)
+    heading = QHBoxLayout()
+    heading.setSpacing(8)
+    label = QLabel(title)
+    label.setObjectName("sectionTitle")
+    heading.addWidget(label, 1)
+    body.addLayout(heading)
+    layout.addWidget(card)
+    return body, heading
+
+
+def _launch_field(form, label, editor, *actions):
+    caption = QLabel(label)
+    caption.setBuddy(editor)
+    editor.setAccessibleName(label)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(editor, 1)
+    for action in actions:
+        row.addWidget(action)
+    form.addRow(caption, row)
+
+
 class AssistantProfile(QWidget):
     def __init__(self, name, profile, owner, *, launch_environment=None, launch_preset=None, plugin_launch_callback=None):
         super().__init__()
         self.name = name
         self.owner = owner
         self.program_revision = 0
+        self._icons = {}
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 6, 12, 16)
-        layout.setSpacing(16)
-        compact = plugin_launch_callback is not None
+        layout.setContentsMargins(0, 16, 0, 16)
+        layout.setSpacing(12)
         is_codex = name == "codex"
+        has_plugin = plugin_launch_callback is not None
         self.configured_launch_button = None
         if is_codex:
-            primary_box = QGroupBox("Codex 主程序")
-            primary_layout = QVBoxLayout(primary_box)
-            primary_note = QLabel("沿用 Windows 和 Codex 自身的网络设置，保留现有登录和历史。")
-            primary_note.setObjectName("muted")
-            primary_note.setWordWrap(True)
-            primary_layout.addWidget(primary_note)
-            self.launch_button = _action_button("打开 Codex 主程序", owner.launch_primary_codex)
+            primary, heading = _launch_card(layout, "快速启动")
+            self.launch_button = self._button("打开 Codex 主程序", owner.launch_primary_codex, "play")
             self.launch_button.setObjectName("primary")
-            primary_layout.addWidget(self.launch_button, alignment=Qt.AlignmentFlag.AlignLeft)
-            self.primary_launch_status = QLabel()
-            self.primary_launch_status.setTextFormat(Qt.TextFormat.PlainText)
-            self.primary_launch_status.setObjectName("muted")
-            self.primary_launch_status.setWordWrap(True)
+            heading.addWidget(self.launch_button)
+            primary.addWidget(_launch_note("保留现有登录和历史记录，沿用 Windows 和 Codex 的网络设置。"))
+            self.primary_launch_status = _launch_note()
             self.primary_launch_status.hide()
-            primary_layout.addWidget(self.primary_launch_status)
-            layout.addWidget(primary_box)
-        options_layout = layout
-        if compact:
-            self.advanced_options = QWidget()
-            options_layout = QVBoxLayout(self.advanced_options)
-            options_layout.setContentsMargins(0, 0, 0, 0)
-            options_layout.setSpacing(14)
-            self.advanced_options.hide()
+            primary.addWidget(self.primary_launch_status)
+
+        body, heading = _launch_card(layout, "按配置启动" if is_codex else "应用与网络")
+        self.favorite_button = None
+        if not has_plugin:
+            self.favorite_button = self._button("收藏启动", lambda: owner.toggle_launch_favorite(name), "star")
+            self.favorite_button.setCheckable(True)
+            self.favorite_button.setToolTip("在系统托盘里快速启动这项配置")
+            heading.addWidget(self.favorite_button)
         if is_codex:
-            connection = QGroupBox("所选配置的网络连接")
-        else:
-            connection = QGroupBox("网络连接" if compact else "独立代理环境")
-        form = _settings_form(connection)
+            self.configured_launch_button = self._button("启动所选配置", lambda: owner.launch_profile(name), "codex")
+            heading.addWidget(self.configured_launch_button)
+        if install_url := DESKTOP_DOWNLOAD_URLS.get(name):
+            download = self._button("官网下载", lambda: QDesktopServices.openUrl(QUrl(install_url)), "external_link")
+            download.setToolTip(install_url)
+            heading.addWidget(download)
+
+        form = _settings_form()
+        body.addLayout(form)
+        if launch_environment is not None:
+            form.addRow("启动环境", launch_environment)
+            form.addRow("启动配置", launch_preset)
+            form.addRow(_launch_note("API、账号池和独立登录各自保存数据。切换配置前，请先退出 Codex。"))
+
+        self.program = QLineEdit(profile.get("program", ""))
+        self.program.setPlaceholderText("检测或选择 .exe")
+        self.detect_button = self._button("检测程序", self.detect, "refresh")
+        self.choose_button = self._button("选择文件", self.choose_program, "folder")
+        _launch_field(form, "程序位置", self.program, self.detect_button, self.choose_button)
+
         self.mode = FormComboBox()
         for title, key in (("使用指定代理", "custom"), ("直接连接", "direct"), ("继承工具箱启动环境", "inherit")):
             self.mode.addItem(title, key)
         self.mode.setCurrentIndex(max(0, self.mode.findData(profile["mode"])))
+        form.addRow("连接方式", self.mode)
         self.proxy = QLineEdit(profile["proxy"])
         self.proxy.setPlaceholderText("http://127.0.0.1:7890")
-        self.no_proxy = QLineEdit(profile["no_proxy"])
-        form.addRow("连接方式", self.mode)
         self.proxy_port = None
-        if compact:
+        if has_plugin:
             self.proxy_port = FormSpinBox()
             self.proxy_port.setRange(0, 65535)
             self.proxy_port.setSpecialValueText("未设置")
+            self.proxy_port.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
             self.proxy_port.setKeyboardTracking(False)
             self.proxy_port.setFixedWidth(96)
             self.proxy_port.setAccessibleName("代理端口")
@@ -245,102 +292,61 @@ class AssistantProfile(QWidget):
             self.proxy.textChanged.connect(self._sync_proxy_port)
             port_label = QLabel("端口")
             port_label.setBuddy(self.proxy_port)
-            proxy_row = QHBoxLayout()
-            proxy_row.addWidget(self.proxy, 1)
-            proxy_row.addWidget(port_label)
-            proxy_row.addWidget(self.proxy_port)
-            form.addRow("代理地址", proxy_row)
+            _launch_field(form, "代理地址", self.proxy, port_label, self.proxy_port)
         else:
             form.addRow("代理地址", self.proxy)
-            form.addRow("直连地址", self.no_proxy)
-        self.shell_note = QLabel("Windows 开始菜单启动时沿用系统或应用的网络设置，工作目录和附加参数由应用决定。")
-        self.shell_note.setObjectName("muted")
-        self.shell_note.setWordWrap(True)
+        self.shell_note = _launch_note("从开始菜单启动时，由系统或应用决定网络、工作目录和启动参数。")
         form.addRow(self.shell_note)
-        layout.addWidget(connection)
-        program_box = QGroupBox("配置启动" if is_codex else "启动程序")
-        launch_form = _settings_form(program_box)
-        if launch_environment is not None:
-            launch_form.addRow("启动环境", launch_environment)
-            launch_form.addRow("启动配置", launch_preset)
-            environment_note = QLabel("API、账号池及独立官方登录各自使用独立数据目录。切换前，请先退出已打开的 Codex。")
-            environment_note.setObjectName("muted")
-            environment_note.setWordWrap(True)
-            launch_form.addRow(environment_note)
-        self.program = QLineEdit(profile.get("program", ""))
-        self.program.setPlaceholderText("检测已安装的应用，或选择 .exe 文件")
-        program_row = QHBoxLayout()
-        program_row.setSpacing(8)
-        program_row.addWidget(self.program, 1)
-        self.detect_button = _action_button("检测程序", self.detect)
-        program_row.addWidget(self.detect_button)
-        choose = _action_button("选择文件", self.choose_program)
-        program_row.addWidget(choose)
-        if install_url := DESKTOP_DOWNLOAD_URLS.get(name):
-            install = _action_button("官方获取", lambda: QDesktopServices.openUrl(QUrl(install_url)))
-            program_row.addWidget(install)
-        launch_form.addRow("程序位置", program_row)
-        extra_form = launch_form
-        if compact:
-            more_options = QGroupBox("更多启动选项")
-            extra_form = _settings_form(more_options)
-            extra_form.addRow("直连地址", self.no_proxy)
-            options_layout.addWidget(more_options)
+
+        if not is_codex:
+            self.launch_button = self._button("启动应用", lambda: owner.launch_profile(name), "play")
+            self.launch_button.setObjectName("primary")
+        self.test_button = self._button("测试线路", lambda: owner.test_profile(name), "network")
+        self.save_button = self._button("保存配置", lambda: owner.save_profile(name), "save")
+        self.advanced_toggle = QPushButton("高级设置")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setToolTip("直连地址、工作目录、附加参数和 PowerShell 环境" +
+                                        ("，以及 Antigravity 插件" if has_plugin else ""))
+        self.advanced_toggle.toggled.connect(self._toggle_advanced)
+        actions = FlowLayout(spacing=8)
+        if not is_codex:
+            actions.addWidget(self.launch_button)
+        for button in (self.test_button, self.save_button, self.advanced_toggle):
+            actions.addWidget(button)
+        body.addLayout(actions)
+        self.status = _launch_note()
+        self._program_status()
+        body.addWidget(self.status)
+        if has_plugin:
+            self.context_status = AntigravityContextStatus(owner.antigravity_plugin_store)
+            body.addWidget(self.context_status)
+
+        self.advanced_options = QWidget()
+        options_layout = QVBoxLayout(self.advanced_options)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.setSpacing(12)
+        more, heading = _launch_card(options_layout, "高级设置")
+        self.copy_button = self._button("复制 PowerShell 环境", self.copy_environment, "copy")
+        heading.addWidget(self.copy_button)
+        extra_form = _settings_form()
+        more.addLayout(extra_form)
+        self.no_proxy = QLineEdit(profile["no_proxy"])
+        self.no_proxy.setPlaceholderText("多个地址用英文逗号分隔")
+        extra_form.addRow("直连地址", self.no_proxy)
         self.cwd = QLineEdit(profile.get("cwd", str(Path.home())))
-        cwd_row = QHBoxLayout()
-        cwd_row.setSpacing(8)
-        cwd_row.addWidget(self.cwd, 1)
-        self.browse_cwd = _action_button("选择目录", self.choose_cwd)
-        cwd_row.addWidget(self.browse_cwd)
-        extra_form.addRow("工作目录", cwd_row)
+        self.browse_cwd = self._button("选择目录", self.choose_cwd, "folder")
+        _launch_field(extra_form, "工作目录", self.cwd, self.browse_cwd)
         self.args = QPlainTextEdit("\n".join(profile.get("args", [])))
-        self.args.setPlaceholderText("可选，每行一个参数；路径里的空格无需额外加引号")
+        self.args.setPlaceholderText("每行一个参数。路径含空格时无需加引号。")
         self.args.setFixedHeight(78)
         extra_form.addRow("附加参数", self.args)
-        row = FlowLayout(spacing=10)
-        self.save_button = _action_button("保存配置", lambda: owner.save_profile(name))
-        self.test_button = _action_button("测试线路" if compact else "测试网络", lambda: owner.test_profile(name))
-        if is_codex:
-            self.configured_launch_button = _action_button("启动所选配置", lambda: owner.launch_profile(name))
-        else:
-            self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
-            self.launch_button.setObjectName("primary")
-        if compact:
-            self.favorite_button = None
-            self.launch_button.setToolTip("通过高级设置管理插件和纯净启动。")
-            self.plugin_launch_button = _action_button("带插件启动", plugin_launch_callback)
-        else:
-            row.addWidget(self.save_button)
-            row.addWidget(self.test_button)
-            row.addWidget(self.configured_launch_button if is_codex else self.launch_button)
-            self.plugin_launch_button = None
-            self.favorite_button = _action_button("收藏启动", lambda: owner.toggle_launch_favorite(name))
-            self.favorite_button.setCheckable(True)
-            row.addWidget(self.favorite_button)
-        self.copy_button = _action_button("复制 PowerShell 环境", self.copy_environment)
-        if compact:
-            extra_form.addRow(self.copy_button)
-        else:
-            row.addWidget(self.copy_button)
-            launch_form.addRow(row)
-        self.status = QLabel("选好程序后即可启动。" if self.program.text() else "请先检测或选择程序。")
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setObjectName("muted")
-        self.status.setWordWrap(True)
-        layout.addWidget(program_box)
-        self.restart_note = QLabel("如需应用新的启动代理，请先退出已打开的客户端，再重新启动。")
-        self.restart_note.setWordWrap(True)
-        self.restart_note.setObjectName("muted")
-        if compact:
-            self.advanced_toggle = QPushButton("高级设置")
-            self.advanced_toggle.setCheckable(True)
-            self.advanced_toggle.toggled.connect(self._toggle_advanced)
-            for button in (self.launch_button, self.test_button, self.save_button, self.advanced_toggle):
-                row.addWidget(button)
-            layout.addLayout(row)
-            layout.addWidget(self.status)
-            self.context_status = AntigravityContextStatus(owner.antigravity_plugin_store)
-            layout.addWidget(self.context_status)
+        self.restart_note = _launch_note("更换代理后，请先退出已打开的客户端，再重新启动。")
+        more.addWidget(self.restart_note)
+
+        self.plugin_launch_button = None
+        if has_plugin:
+            self.launch_button.setToolTip("在高级设置中管理插件和启动选项。")
+            self.plugin_launch_button = self._button("带插件启动", plugin_launch_callback, "antigravity")
             self.plugin_controls = AntigravityPluginControls(
                 owner.antigravity_plugin_store,
                 program_provider=lambda: self.program.text().strip(),
@@ -350,16 +356,37 @@ class AssistantProfile(QWidget):
             )
             self.program.textChanged.connect(self._refresh_plugin_controls)
             options_layout.addWidget(self.plugin_controls)
-            options_layout.addWidget(self.restart_note)
-            layout.addWidget(self.advanced_options)
-        else:
-            launch_form.addRow(self.status)
-            layout.addWidget(self.restart_note)
+        self.advanced_options.hide()
+        layout.addWidget(self.advanced_options)
         layout.addStretch()
         self.mode.currentIndexChanged.connect(self.update_mode)
         self.program.textChanged.connect(self.bump_program_revision)
         self.program.textChanged.connect(self.update_mode)
+        self.program.textChanged.connect(self._program_status)
         self.update_mode()
+        self.sync_theme(False)
+
+    def _button(self, text, callback, icon):
+        button = _action_button(text, callback)
+        self._icons[button] = icon
+        return button
+
+    def sync_theme(self, dark):
+        from desktop_theme import navigation_icon
+
+        self._dark = dark
+        for button, icon in self._icons.items():
+            button.setIcon(navigation_icon(icon, dark))
+        self._sync_advanced_icon()
+
+    def _sync_advanced_icon(self):
+        from desktop_theme import navigation_icon
+
+        direction = "chevron_up" if self.advanced_toggle.isChecked() else "chevron_down"
+        self.advanced_toggle.setIcon(navigation_icon(direction, self._dark))
+
+    def _program_status(self):
+        self.status.setText("程序位置已填写。" if self.program.text().strip() else "请先检测程序或选择应用文件。")
 
     @staticmethod
     def _proxy_endpoint(address: str) -> SplitResult | None:
@@ -395,7 +422,21 @@ class AssistantProfile(QWidget):
 
     def _toggle_advanced(self, expanded: bool) -> None:
         self.advanced_options.setVisible(expanded)
-        self.advanced_toggle.setText("收起高级设置" if expanded else "高级设置")
+        self.advanced_toggle.setText("收起设置" if expanded else "高级设置")
+        self._sync_advanced_icon()
+        if expanded:
+            QTimer.singleShot(0, self, self._reveal_advanced)
+
+    def _reveal_advanced(self):
+        if not self.advanced_options.isVisible():
+            return
+        parent = self.parentWidget()
+        while parent and not isinstance(parent, QScrollArea):
+            parent = parent.parentWidget()
+        if parent:
+            # ensureWidgetVisible on a line edit only reveals its text cursor.
+            point = self.cwd.mapTo(self, self.cwd.rect().bottomLeft())
+            parent.ensureVisible(point.x(), point.y(), 0, 16)
 
     def _refresh_plugin_controls(self) -> None:
         if self.plugin_controls.isVisible():
@@ -646,7 +687,7 @@ class AiAssistantsPage(QWidget):
         self.page_header = header
         header.setObjectName("pageHeader")
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(22, 15, 22, 15)
+        header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(5)
         self.heading = QLabel()
         self.heading.setObjectName("pageTitle")
@@ -735,6 +776,10 @@ class AiAssistantsPage(QWidget):
         )
         self.token_stats["antigravity"] = self.antigravity_token_stats
         self.antigravity_tabs.addTab(self.antigravity_token_stats, "Token 统计")
+        self.antigravity_manager.launch_requested.connect(lambda: self.antigravity_tabs.setCurrentIndex(1))
+        self.antigravity_manager.stats_requested.connect(
+            lambda: self.antigravity_tabs.setCurrentWidget(self.antigravity_token_stats)
+        )
 
         self.build_history()
         layout.addWidget(self.tabs, 1)
@@ -769,6 +814,9 @@ class AiAssistantsPage(QWidget):
         QTimer.singleShot(500, self.resume_pool)
 
     def sync_theme(self, dark: bool):
+        self.antigravity_manager.sync_theme(dark)
+        for profile in self.profiles.values():
+            profile.sync_theme(dark)
         for stats in self.token_stats.values():
             stats.sync_appearance(dark=dark)
 
@@ -792,7 +840,7 @@ class AiAssistantsPage(QWidget):
             }.get(self.codex_tabs.currentWidget(), "打开现有 Codex 主程序，或使用所选启动配置。")
         elif section == "antigravity":
             subtitle = {
-                self.antigravity_manager: "在工具箱内管理 Antigravity 账号、模型额度和 API 代理。",
+                self.antigravity_manager: "管理账号与代理，启动桌面客户端或查看本地用量。",
                 self.antigravity_token_stats: "查看所选来源的 Token 用量与活跃趋势。",
             }.get(self.antigravity_tabs.currentWidget(), "配置网络连接、检测程序并启动 Antigravity。")
         elif section in self.extra_stats_tabs and self.extra_stats_tabs[section].currentWidget() is self.token_stats[section]:
@@ -803,7 +851,7 @@ class AiAssistantsPage(QWidget):
     def build_codex_api_tab(self):
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(12, 6, 12, 16)
+        layout.setContentsMargins(0, 16, 0, 16)
         layout.setSpacing(16)
 
         configs = QGroupBox("登录配置")
@@ -902,7 +950,7 @@ class AiAssistantsPage(QWidget):
         layout = QVBoxLayout(widget)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         layout.setSpacing(16)
-        layout.setContentsMargins(12, 6, 12, 12)
+        layout.setContentsMargins(0, 16, 0, 12)
         box = QGroupBox("本地服务")
         service = _settings_form(box)
         self.engine_status = QLabel()
@@ -1095,7 +1143,7 @@ class AiAssistantsPage(QWidget):
     def build_history(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         buttons = FlowLayout(spacing=8)
         export = _action_button("导出最近 24 小时 TXT", self.export_history)
@@ -1104,6 +1152,7 @@ class AiAssistantsPage(QWidget):
         buttons.addWidget(directory)
         layout.addLayout(buttons)
         self.history_view = RunLogView()
+        self.history_view.setObjectName("runLog")
         self.history_view.setReadOnly(True)
         self.history_view.setMaximumBlockCount(1500)
         self.history_view.shown.connect(self.open_history_view)
@@ -1396,7 +1445,7 @@ class AiAssistantsPage(QWidget):
         text = self.redacted_text(text)
         if event == "engine":
             text = text[:1000]
-        else:
+        elif event != "app.open":
             self.status.setText(text)
         try:
             record = self.history.append(text, event)

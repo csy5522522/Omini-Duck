@@ -1,14 +1,26 @@
-"""Current-user Windows startup options for the desktop application."""
+"""Desktop appearance and current-user Windows startup preferences."""
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
-from PySide6.QtWidgets import QCheckBox, QFrame, QGroupBox, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from assistant_data import atomic_bytes
+from desktop_theme import navigation_icon
 
 if sys.platform == "win32":
     import winreg
@@ -71,6 +83,9 @@ def startup_minimized(data_dir: Path) -> bool:
 
 
 class DesktopSettingsPage(QWidget):
+    theme_requested = Signal(bool)
+    sidebar_requested = Signal(bool)
+
     def __init__(self, data_dir: Path, *, source_launcher: Path, tray_available: bool, parent=None):
         super().__init__(parent)
         self._data_dir = data_dir
@@ -79,36 +94,47 @@ class DesktopSettingsPage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 22, 28, 20)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
         header = QFrame()
         header.setObjectName("pageHeader")
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(22, 15, 22, 15)
+        header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(5)
         title = QLabel("设置")
         title.setObjectName("pageTitle")
         header_layout.addWidget(title)
-        subtitle = QLabel("应用于当前 Windows 用户")
+        subtitle = QLabel("更改只对当前 Windows 用户生效")
         subtitle.setObjectName("pageSubtitle")
         subtitle.setWordWrap(True)
         header_layout.addWidget(subtitle)
         layout.addWidget(header)
 
+        appearance = QGroupBox("外观")
+        options = QGridLayout(appearance)
+        options.setColumnStretch(0, 1)
+        options.setHorizontalSpacing(8)
+        options.setVerticalSpacing(12)
+        self.theme_buttons = self._choice_row(options, 0, "界面主题", ("浅色", "深色"), self.theme_requested)
+        self.sidebar_buttons = self._choice_row(options, 1, "侧边栏", ("展开", "折叠"), self.sidebar_requested)
+        self.sync_appearance(dark=False, collapsed=False)
+        layout.addWidget(appearance)
+
         group = QGroupBox("启动")
         group_layout = QVBoxLayout(group)
-        group_layout.setSpacing(8)
+        group_layout.setSpacing(10)
         self.autostart_checkbox = QCheckBox("开机自启")
         group_layout.addWidget(self.autostart_checkbox)
-        description = QLabel("登录 Windows 时打开工具箱。也可在 Windows 设置的「启动」中管理。")
+        self.minimized_checkbox = QCheckBox("登录时最小化到托盘")
+        self.minimized_checkbox.setToolTip("仅在开机自启时生效" if tray_available else "当前系统托盘不可用")
+        group_layout.addWidget(self.minimized_checkbox)
+        description = QLabel("仅影响登录 Windows 时的启动方式。手动打开时仍会显示主窗口。"
+                             if tray_available else "当前系统托盘不可用，启动时将显示主窗口。")
         description.setObjectName("muted")
         description.setWordWrap(True)
         group_layout.addWidget(description)
-
-        self.minimized_checkbox = QCheckBox("登录时最小化到托盘")
-        self.minimized_checkbox.setToolTip("仅在开机自启时生效")
-        group_layout.addWidget(self.minimized_checkbox)
         self.status = QLabel()
         self.status.setObjectName("muted")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         group_layout.addWidget(self.status)
         layout.addWidget(group)
@@ -117,6 +143,37 @@ class DesktopSettingsPage(QWidget):
         self.autostart_checkbox.clicked.connect(self._change_autostart)
         self.minimized_checkbox.clicked.connect(self._change_minimized)
         self.refresh()
+
+    def _choice_row(self, grid: QGridLayout, row: int, title: str, labels: tuple[str, str], requested) -> QButtonGroup:
+        grid.addWidget(QLabel(title), row, 0)
+        group = QButtonGroup(self)
+        for index, text in enumerate(labels):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setMinimumWidth(96)
+            button.setIconSize(QSize(18, 18))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setAccessibleName(f"{title}，{text}")
+            group.addButton(button, index)
+            grid.addWidget(button, row, index + 1)
+
+        def on_toggled(index: int, checked: bool) -> None:
+            if checked:
+                requested.emit(bool(index))
+
+        group.idToggled.connect(on_toggled)
+        return group
+
+    def sync_appearance(self, dark: bool, collapsed: bool) -> None:
+        """Reflect changes from the window without requesting another change."""
+        for group, value, icons in (
+            (self.theme_buttons, dark, ("sun", "moon")),
+            (self.sidebar_buttons, collapsed, ("expand", "collapse")),
+        ):
+            with QSignalBlocker(group):
+                group.button(int(value)).setChecked(True)
+                for index, icon in enumerate(icons):
+                    group.button(index).setIcon(navigation_icon(icon, dark))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -163,3 +220,5 @@ class DesktopSettingsPage(QWidget):
         except OSError as error:
             self.refresh()
             self._show_status("保存托盘设置失败：" + str(error))
+        else:
+            self.refresh()

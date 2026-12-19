@@ -1,4 +1,4 @@
-"""Windows startup settings use a fake registry throughout these tests."""
+"""Desktop appearance and startup settings with an isolated Windows registry."""
 from contextlib import nullcontext
 from pathlib import Path
 import sys
@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import desktop_settings as settings
@@ -71,6 +73,43 @@ class WindowsStartupTests(unittest.TestCase):
                                             tray_available=tray_available)
         self.addCleanup(page.deleteLater)
         return page
+
+    def test_window_appearance_sync_does_not_echo_requests(self):
+        page = self.page()
+        requests = []
+        page.theme_requested.connect(requests.append)
+        page.sidebar_requested.connect(requests.append)
+        for dark, collapsed in ((True, False), (False, True), (True, True), (False, False)):
+            page.sync_appearance(dark, collapsed)
+            page.refresh()
+            for group, selected in ((page.theme_buttons, dark), (page.sidebar_buttons, collapsed)):
+                self.assertEqual(group.checkedId(), int(selected))
+                self.assertFalse(group.button(int(not selected)).isChecked())
+                for button in group.buttons():
+                    self.assertIn(button.text(), button.accessibleName())
+                    self.assertFalse(button.icon().isNull())
+        self.assertEqual(requests, [])
+        self.assertEqual(self.registry.writes, [])
+
+    def test_appearance_choices_request_one_change_and_work_without_autostart(self):
+        page = self.page(tray_available=False)
+        themes, sidebars = [], []
+        page.theme_requested.connect(themes.append)
+        page.sidebar_requested.connect(sidebars.append)
+        page.theme_buttons.button(1).click()
+        page.theme_buttons.button(1).click()
+        self.assertEqual(themes, [True])
+        self.assertEqual(sidebars, [])
+        QTest.keyClick(page.sidebar_buttons.button(1), Qt.Key.Key_Space)
+        self.assertEqual(sidebars, [True])
+        self.assertEqual(page.theme_buttons.checkedId(), 1)
+        page.theme_buttons.button(0).click()
+        page.sidebar_buttons.button(0).click()
+        self.assertEqual(themes, [True, False])
+        self.assertEqual(sidebars, [True, False])
+        self.assertFalse(page.autostart_checkbox.isChecked())
+        self.assertFalse((self.root / "startup-settings.json").exists())
+        self.assertEqual(self.registry.writes, [])
 
     def test_frozen_command_quotes_packaged_executable(self):
         executable = self.root / "Omini Duck" / "Omini工具箱.exe"
@@ -143,6 +182,19 @@ class WindowsStartupTests(unittest.TestCase):
         self.assertFalse(page.autostart_checkbox.isChecked())
         self.assertIn("路径过长", page.status.text())
         self.assertEqual(self.registry.writes, [])
+
+    def test_tray_write_failure_preserves_appearance_and_allows_retry(self):
+        page = self.page()
+        page.sync_appearance(dark=True, collapsed=True)
+        page.autostart_checkbox.click()
+        with patch.object(settings, "atomic_bytes", side_effect=PermissionError("fixture")):
+            page.minimized_checkbox.click()
+        self.assertFalse(page.minimized_checkbox.isChecked())
+        self.assertIn("保存托盘设置失败", page.status.text())
+        page.minimized_checkbox.click()
+        self.assertTrue(settings.startup_minimized(self.root))
+        self.assertFalse(page.status.text())
+        self.assertEqual((page.theme_buttons.checkedId(), page.sidebar_buttons.checkedId()), (1, 1))
 
     def test_invalid_settings_file_does_not_request_tray_startup(self):
         saved = self.root / "startup-settings.json"

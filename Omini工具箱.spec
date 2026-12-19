@@ -12,6 +12,8 @@ a = Analysis(
     pathex=[str(Path(SPECPATH)), str(Path(SPECPATH) / 'src')],
     binaries=[],
     datas=[
+        ('assets/checkbox-tick.svg', 'assets'),
+        ('assets/combo-chevron.svg', 'assets'),
         ('assets/desktop-welcome-duck.png', 'assets'),
         ('assets/omini_icon.ico', 'assets'),
     ],

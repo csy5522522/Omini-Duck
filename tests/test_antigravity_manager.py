@@ -69,6 +69,40 @@ class ManagerPanelTests(unittest.TestCase):
         self.prepare.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_shortcuts_only_switch_tabs_without_launching(self):
+        page = AiAssistantsPage(self.root)
+        try:
+            page.tabs.setCurrentWidget(page.antigravity_tabs)
+            page.antigravity_manager.launch_button.click()
+            self.assertEqual(page.antigravity_tabs.currentIndex(), 1)
+            page.antigravity_tabs.setCurrentIndex(0)
+            page.antigravity_manager.stats_button.click()
+            self.assertIs(page.antigravity_tabs.currentWidget(), page.antigravity_token_stats)
+            self.prepare.assert_not_called()
+            self.launch.assert_not_called()
+        finally:
+            page.stop()
+            page.deleteLater()
+            self.app.processEvents()
+
+    def test_download_progress_and_cancel_reset(self):
+        hold = Event()
+        self.prepare.side_effect = lambda *_: hold.wait(2)
+        self.panel.open_button.click()
+        try:
+            self.assertFalse(self.panel.progress_bar.isHidden())
+            self.assertEqual(self.panel.progress_bar.maximum(), 0)
+            self.panel._progress("正在下载 Antigravity Tools · 67%")
+            self.assertEqual(self.panel.progress_bar.value(), 67)
+            self.panel.cancel_button.click()
+            self.panel._progress("正在下载 Antigravity Tools · 95%")
+            self.assertEqual(self.panel.progress_bar.value(), 67)
+        finally:
+            hold.set()
+            self.wait_prepared()
+        self.assertTrue(self.panel.progress_bar.isHidden())
+        self.launch.assert_not_called()
+
     def test_click_waits_for_first_show_and_detach_does_not_close(self):
         self.panel.open_button.click()
         self.panel.open_manager()

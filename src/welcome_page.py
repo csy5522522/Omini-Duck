@@ -1,10 +1,9 @@
 """Welcome artwork with an accessible text description."""
 from pathlib import Path
 
-from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
-
 
 WELCOME_COPY = (
     "Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」，"
@@ -17,7 +16,6 @@ class WelcomePage(QWidget):
         super().__init__()
         self.setObjectName("duckWelcome")
         self.artwork = QPixmap(str(artwork))
-        self.dark = True
 
         self.artwork_area = QWidget()
         self.artwork_area.setAccessibleName("Omini Duck")
@@ -34,12 +32,13 @@ class WelcomePage(QWidget):
             fallback.addStretch(1)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setContentsMargins(28, 20, 28, 20)
+        layout.setSpacing(14)
         layout.addWidget(self.artwork_area, 1)
-
-    def set_dark(self, dark: bool) -> None:
-        self.dark = dark
-        self.update()
+        hint = QLabel("按 Alt + 1 至 Alt + 8，按侧栏顺序切换页面")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
 
     def artwork_rect(self) -> QRectF:
         available = QRectF(self.artwork_area.geometry())
@@ -53,8 +52,12 @@ class WelcomePage(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#060D15" if self.dark else "#FBF6EA"))
+        painter.fillRect(self.rect(), self.palette().window())
         fitted = self.artwork_rect()
         if not fitted.isEmpty():
+            mask = QPainterPath()
+            mask.addRoundedRect(fitted, 18, 18)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setClipPath(mask)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawPixmap(fitted, self.artwork, QRectF(self.artwork.rect()))
