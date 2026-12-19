@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -624,6 +625,30 @@ def _codex_desktop_running(program):
     return False
 
 
+def launch_primary_codex(profile):
+    """Open the installed desktop app using its regular Windows launch entry."""
+    from ai_assistants import (
+        _CODEX_PACKAGE_FAMILY, _codex_store_alias, _desktop_executable,
+        _is_store_executable, _registered_desktop_program, detect_program,
+    )
+
+    if sys.platform == "win32":
+        store_id = _CODEX_PACKAGE_FAMILY + "!App" if _codex_store_alias() else None
+        if target := _registered_desktop_program("codex", store_id):
+            os.startfile(target)
+            return None
+
+    program = _desktop_executable("codex", profile.get("program", ""))
+    if program is None or _is_store_executable("codex", program):
+        program = _desktop_executable("codex", detect_program("codex", desktop=True))
+    if program is None or _is_store_executable("codex", program):
+        raise ValueError("未找到 Codex 桌面主程序，请先安装客户端或检测程序。")
+    if sys.platform == "win32":
+        os.startfile(str(program), cwd=str(program.parent))
+        return None
+    return subprocess.Popen([str(program)], cwd=str(program.parent)).pid
+
+
 def launch_codex(profile, *, root, environment, api=None, pool=None, profile_id=None):
     from ai_assistants import launch_assistant
 
@@ -631,6 +656,8 @@ def launch_codex(profile, *, root, environment, api=None, pool=None, profile_id=
         raise ValueError("请选择有效的 Codex 环境。")
     if profile_id is not None and (environment == "pool" or not _is_profile_id(environment, profile_id)):
         raise ValueError("Codex 启动配置标识有误。")
+    if environment == "official" and profile_id in (None, DEFAULT_OFFICIAL_ID):
+        return launch_primary_codex(profile)
     if environment == "pool":
         if not isinstance(pool, dict) or not pool.get("api_key"):
             raise ValueError("请先启动本地账号池。")

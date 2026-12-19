@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(WINDOW_TITLE)
         menu = QMenu(self)
         menu.addAction("打开工具箱", self.restore_window)
+        menu.addAction("打开 Codex 主程序", self._start_primary_codex_from_tray)
         menu.addSeparator()
         self.tray_recent_action = menu.addAction("启动上次使用的配置", self._start_recent_from_tray)
         self.tray_favorites_menu = menu.addMenu("启动收藏预设")
@@ -353,6 +354,12 @@ class MainWindow(QMainWindow):
         target = self.tray_recent_action.data()
         if isinstance(target, str):
             self._start_from_tray(target)
+
+    def _start_primary_codex_from_tray(self) -> None:
+        if self.quitting or self.ai_assistants_page.launch_primary_codex(saved_only=True):
+            return
+        self.nav.setCurrentItem(self.nav_items["codex"])
+        self.restore_window()
 
     def _start_from_tray(self, target: str) -> None:
         if self.quitting or self.ai_assistants_page.launch_from_tray(target):

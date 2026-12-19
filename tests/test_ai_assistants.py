@@ -409,14 +409,14 @@ class PageTests(unittest.TestCase):
             api = CodexEnvironmentStore(page.root).data["api"]
             self.assertEqual(api, {"base_url": "https://fixture.example/v1", "model": "fixture-model",
                                    "api_key": "fixture-private-api-key"})
-            page.profiles["codex"].launch_button.click()
+            page.profiles["codex"].configured_launch_button.click()
             self.assertEqual(launcher.call_args.kwargs["environment"], "api")
             self.assertEqual(launcher.call_args.kwargs["api"], api)
             launcher.reset_mock()
 
             selector.setCurrentIndex(selector.findData("pool"))
             page.codex_pool_model.setText("fixture-local-model")
-            page.profiles["codex"].launch_button.click()
+            page.profiles["codex"].configured_launch_button.click()
             launcher.assert_not_called()
         self.assertNotIn("fixture-private-api-key", page.history_view.toPlainText())
 

@@ -100,6 +100,15 @@ def run_ai_assistants_test(app_module) -> int:
                 selector = page.codex_environment
                 assert [selector.itemData(index) for index in range(selector.count())] == ["official", "api", "pool"]
                 assert selector.currentData() == "official"
+                assert page.profiles["codex"].mode.currentData() == "direct"
+                with patch("ai_assistants_page.launch_primary_codex", return_value=None) as primary:
+                    page.profiles["codex"].launch_button.click()
+                    primary.assert_called_once_with({"program": str(programs["codex"])})
+                    primary.reset_mock()
+                    main_action = next(action for action in window.tray.contextMenu().actions()
+                                       if action.text() == "打开 Codex 主程序")
+                    main_action.trigger()
+                    primary.assert_called_once_with({"program": str(programs["codex"])})
                 saved_api = {"base_url": "https://fixture.example/v1", "model": "fixture-route-model",
                              "api_key": "fixture-route-key"}
                 page.codex_tabs.setCurrentWidget(page.codex_api_scroll)
@@ -128,7 +137,8 @@ def run_ai_assistants_test(app_module) -> int:
                 for route in (api_route, official_route):
                     page.codex_store.set_favorite(route, True)
                 page.refresh_named_codex_profiles()
-                with patch("ai_assistants_page.launch_codex", return_value=1234) as launcher:
+                with patch("ai_assistants_page.launch_codex", return_value=1234) as launcher, \
+                        patch("ai_assistants_page.launch_primary_codex", return_value=None) as primary:
                     window.tray.contextMenu().aboutToShow.emit()
                     actions = window.tray_favorites_menu.actions()
                     assert len(actions) == 2
@@ -136,8 +146,7 @@ def run_ai_assistants_test(app_module) -> int:
                     assert launcher.call_args.kwargs["profile_id"] == api_preset
                     assert launcher.call_args.kwargs["api"] == saved_api
                     actions[1].trigger()
-                    assert launcher.call_args.kwargs["profile_id"] == official_preset
-                    assert launcher.call_args.kwargs["environment"] == "official"
+                    primary.assert_called_once_with({"program": str(programs["codex"])})
                 assert page.tray_last_launch_option()[0] == official_route
                 page.profiles["claude_desktop"].proxy.setText("http://127.0.0.1:7899")
                 page.save_profile("claude_desktop")
@@ -216,7 +225,7 @@ def run_ai_assistants_test(app_module) -> int:
                 program.write_bytes(b"MZfixture")
                 page.profiles["codex"].program.setText(str(program))
                 with patch("ai_assistants_page.launch_codex", return_value=1234) as launcher:
-                    page.profiles["codex"].launch_button.click()
+                    page.profiles["codex"].configured_launch_button.click()
                 assert launcher.call_args.kwargs["environment"] == "pool"
                 assert launcher.call_args.kwargs["pool"]["port"] == page.active_pool["port"]
                 assert launcher.call_args.kwargs["pool"]["model"] == "api-self-test-model"

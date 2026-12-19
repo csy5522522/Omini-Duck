@@ -513,6 +513,10 @@ def launch_assistant(name: str, profile: dict, *, root: Path, pool=None, termina
         raise ValueError("本地配置仅适用于 Codex 官方和 API 环境。")
     named_official = codex_mode == "official" and codex_profile_id not in (None, "official-default")
     isolated_codex = codex_mode in ("api", "pool") or pool is not None or named_official
+    if name == "codex" and codex_mode == "official" and not isolated_codex:
+        from codex_environments import launch_primary_codex
+
+        return launch_primary_codex(profile)
     profile = validate_profile(name, profile)
     selected_program = profile.get("program", "")
     if is_shell_program(name, selected_program):

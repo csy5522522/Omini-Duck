@@ -11,7 +11,7 @@ import ai_assistants
 from assistant_data import read_protected, write_protected
 from codex_environments import (
     API_ENV_KEY, DEFAULT_API_ID, DEFAULT_OFFICIAL_ID, CodexEnvironmentStore,
-    _codex_desktop_running, launch_codex, validate_codex_api,
+    _codex_desktop_running, launch_codex, launch_primary_codex, validate_codex_api,
 )
 
 
@@ -191,10 +191,12 @@ class CodexEnvironmentTests(unittest.TestCase):
         second = store.add_official_profile("个人")
         self.assertNotEqual(first, second)
         with patch.dict(os.environ, {"CODEX_HOME": "ambient", "CODEX_SQLITE_HOME": "ambient-sqlite"}), \
-                patch.object(ai_assistants.subprocess, "Popen") as popen:
+                patch.object(ai_assistants.subprocess, "Popen") as popen, \
+                patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
+                patch.object(os, "startfile") as activate:
             for profile_id in (first, second, DEFAULT_OFFICIAL_ID):
                 launch_codex(self.profile, root=self.root, environment="official", profile_id=profile_id)
-        first_environment, second_environment, native = (call.kwargs["env"] for call in popen.call_args_list)
+        first_environment, second_environment = (call.kwargs["env"] for call in popen.call_args_list)
         for profile_id, environment in ((first, first_environment), (second, second_environment)):
             home = self.root / "codex-official" / profile_id
             self.assertEqual(Path(environment["CODEX_HOME"]), home)
@@ -202,7 +204,7 @@ class CodexEnvironmentTests(unittest.TestCase):
             config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(config, {"model_provider": "openai", "cli_auth_credentials_store": "keyring"})
             self.assertFalse((home / "auth.json").exists())
-        self.assertNotIn("CODEX_HOME", native)
+        activate.assert_called_once_with(WINDOWS_CODEX)
         native_settings = self.root / "codex-official" / second / "native-settings.txt"
         native_settings.write_text("existing native state", encoding="utf-8")
         store.set_favorite(f"codex/official/{second}", True)
@@ -221,6 +223,8 @@ class CodexEnvironmentTests(unittest.TestCase):
         native_config = native_home / "config.toml"
         native_config.write_text("native settings", encoding="utf-8")
         with patch.object(Path, "home", return_value=native_home.parent), \
+                patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
+                patch.object(os, "startfile") as activate, \
                 patch.object(ai_assistants.subprocess, "Popen") as popen:
             profile_id = store.add_official_profile("沿用现有账号", native=True)
             self.assertEqual(profile_id, DEFAULT_OFFICIAL_ID)
@@ -228,7 +232,8 @@ class CodexEnvironmentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "已有配置沿用"):
                 store.add_official_profile("重复原有账号", native=True)
             launch_codex(self.profile, root=self.root, environment="official", profile_id=profile_id)
-            self.assertNotIn("CODEX_HOME", popen.call_args.kwargs["env"])
+            activate.assert_called_once_with(WINDOWS_CODEX)
+            popen.assert_not_called()
             route_id = f"codex/official/{profile_id}"
             store.set_favorite(route_id, True)
             store.set_last_launch(route_id)
@@ -309,7 +314,8 @@ class CodexEnvironmentTests(unittest.TestCase):
         self.assertNotEqual(current, previous)
         self.assertEqual((previous / "config.toml").read_bytes(), previous_config)
 
-    def test_official_leaves_native_account_files_and_starts_without_custom_values(self):
+    @unittest.skipUnless(sys.platform == "win32", "Windows main application activation")
+    def test_official_leaves_native_account_files_and_activates_main_program(self):
         native_home = self.root / "native-home"
         native_home.mkdir()
         marker = native_home / "auth.json"
@@ -317,12 +323,40 @@ class CodexEnvironmentTests(unittest.TestCase):
         dirty = {"CODEX_HOME": str(native_home), API_ENV_KEY: "stale-key", "OMINI_CODEX_POOL_KEY": "stale-pool",
                  "OPENAI_API_KEY": "non-native-auth", "OPENAI_BASE_URL": "https://gateway.example.test",
                  "CODEX_ACCESS_TOKEN": "other-login-mode"}
-        with patch.dict(os.environ, dirty), patch.object(ai_assistants.subprocess, "Popen") as popen:
+        with patch.dict(os.environ, dirty), patch.object(ai_assistants.subprocess, "Popen") as popen, \
+                patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
+                patch.object(os, "startfile") as activate:
             launch_codex(self.profile, root=self.root, environment="official")
             self.assertEqual(os.environ["CODEX_HOME"], str(native_home))
-        self.assertTrue(set(dirty).isdisjoint(popen.call_args.kwargs["env"]))
+        popen.assert_not_called()
+        activate.assert_called_once_with(WINDOWS_CODEX)
         self.assertEqual(marker.read_text(encoding="utf-8"), "fixture unchanged")
         self.assertFalse((self.root / "codex-api").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows main application activation")
+    def test_primary_codex_opens_registered_app_even_with_old_proxy_and_program(self):
+        self.desktop_running.return_value = True
+        stale = {"program": "C:/missing.exe", "mode": "custom", "proxy": "invalid",
+                 "args": ["--user-data-dir=unused"], "cwd": "C:/missing"}
+        with patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
+                patch.object(os, "startfile") as activate, \
+                patch.object(ai_assistants.subprocess, "Popen") as popen:
+            self.assertIsNone(launch_primary_codex(stale))
+            self.assertIsNone(launch_codex(stale, root=self.root, environment="official",
+                                           profile_id=DEFAULT_OFFICIAL_ID))
+            self.assertEqual(activate.call_count, 2)
+            self.assertTrue(all(call.args == (WINDOWS_CODEX,) for call in activate.call_args_list))
+            popen.assert_not_called()
+            self.desktop_running.assert_not_called()
+        self.assertFalse((self.root / "codex-official").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows unpackaged main application")
+    def test_primary_codex_uses_normal_launch_for_standalone_installation(self):
+        with patch.object(ai_assistants, "_codex_store_alias", return_value=None), \
+                patch.object(ai_assistants, "_registered_desktop_program", return_value=""), \
+                patch.object(os, "startfile") as activate:
+            self.assertIsNone(launch_primary_codex(self.profile))
+            activate.assert_called_once_with(str(self.program), cwd=str(self.program.parent))
 
     def test_pool_uses_existing_home_local_url_and_key(self):
         pool = {"port": 19289, "model": "fixture-pool-model", "api_key": "fixture-pool-key"}
@@ -343,6 +377,7 @@ class CodexEnvironmentTests(unittest.TestCase):
     def test_start_menu_activates_official_only(self):
         profile = {**self.profile, "program": WINDOWS_CODEX}
         with patch.object(ai_assistants, "_codex_store_alias", return_value=None), \
+                patch.object(ai_assistants, "_registered_desktop_program", return_value=WINDOWS_CODEX), \
                 patch.object(ai_assistants.os, "startfile") as activate, \
                 patch.object(ai_assistants.subprocess, "Popen") as popen:
             self.assertIsNone(launch_codex(profile, root=self.root, environment="official"))

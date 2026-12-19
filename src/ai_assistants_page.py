@@ -33,7 +33,8 @@ from ai_assistants import (
 )
 from codex_quota import quota_cell
 from codex_environments import (
-    CodexEnvironmentStore, discover_codex_models, launch_codex, probe_codex_api, validate_codex_api,
+    DEFAULT_OFFICIAL_ID, CodexEnvironmentStore, discover_codex_models, launch_codex, launch_primary_codex, probe_codex_api,
+    validate_codex_api,
 )
 from assistant_data import (
     AssistantState, OperationHistory, backup_credentials, history_cutoff, history_line, local_members,
@@ -53,6 +54,7 @@ from token_stats_panel import TokenStatsPanel
 _LEGACY_SECTIONS = ("codex", "gemini", "antigravity", "claude", "codex", "history", "help")
 _LEGACY_MEMBERS_TAB = 4
 _CODEX_ENVIRONMENTS = {"official": "官方登录", "api": "API 登录", "pool": "本地账号池"}
+_NATIVE_CODEX_ROUTE = f"codex/official/{DEFAULT_OFFICIAL_ID}"
 _CODEX_SECTIONS = ("launch", "api", "tokens", "advanced")
 _ANTIGRAVITY_SECTIONS = ("launch", "tokens")
 _MAX_ENGINE_LINE = 65_536
@@ -125,6 +127,7 @@ class CodexPresetDialog(QDialog):
         self.name.setMaxLength(64)
         self.name.setPlaceholderText("输入便于识别的名称")
         self.reuse_login = QCheckBox("沿用 Codex 现有登录")
+        self.reuse_login.setChecked(reuse_native)
         self.reuse_login.hide()
         self.kind.currentIndexChanged.connect(
             lambda: self.reuse_login.setVisible(reuse_native and self.kind.currentData() == "official"),
@@ -158,7 +161,7 @@ class CodexPresetDialog(QDialog):
 def _desktop_profile(name, value):
     if name == "codex":
         if not value.get("desktop"):
-            return {**value, "desktop": True, "program": "", "args": []}
+            return {**value, "desktop": True, "mode": "direct", "program": "", "args": []}
         return {**value, "program": codex_desktop_program(value.get("program", ""))}
     return value
 
@@ -189,6 +192,25 @@ class AssistantProfile(QWidget):
         layout.setContentsMargins(12, 6, 12, 16)
         layout.setSpacing(16)
         compact = plugin_launch_callback is not None
+        is_codex = name == "codex"
+        self.configured_launch_button = None
+        if is_codex:
+            primary_box = QGroupBox("Codex 主程序")
+            primary_layout = QVBoxLayout(primary_box)
+            primary_note = QLabel("沿用 Windows 和 Codex 自身的网络设置，保留现有登录和历史。")
+            primary_note.setObjectName("muted")
+            primary_note.setWordWrap(True)
+            primary_layout.addWidget(primary_note)
+            self.launch_button = _action_button("打开 Codex 主程序", owner.launch_primary_codex)
+            self.launch_button.setObjectName("primary")
+            primary_layout.addWidget(self.launch_button, alignment=Qt.AlignmentFlag.AlignLeft)
+            self.primary_launch_status = QLabel()
+            self.primary_launch_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.primary_launch_status.setObjectName("muted")
+            self.primary_launch_status.setWordWrap(True)
+            self.primary_launch_status.hide()
+            primary_layout.addWidget(self.primary_launch_status)
+            layout.addWidget(primary_box)
         options_layout = layout
         if compact:
             self.advanced_options = QWidget()
@@ -196,7 +218,10 @@ class AssistantProfile(QWidget):
             options_layout.setContentsMargins(0, 0, 0, 0)
             options_layout.setSpacing(14)
             self.advanced_options.hide()
-        connection = QGroupBox("网络连接" if compact else "独立代理环境")
+        if is_codex:
+            connection = QGroupBox("所选配置的网络连接")
+        else:
+            connection = QGroupBox("网络连接" if compact else "独立代理环境")
         form = _settings_form(connection)
         self.mode = FormComboBox()
         for title, key in (("使用指定代理", "custom"), ("直接连接", "direct"), ("继承工具箱启动环境", "inherit")):
@@ -232,12 +257,12 @@ class AssistantProfile(QWidget):
         self.shell_note.setWordWrap(True)
         form.addRow(self.shell_note)
         layout.addWidget(connection)
-        program_box = QGroupBox("启动程序")
+        program_box = QGroupBox("配置启动" if is_codex else "启动程序")
         launch_form = _settings_form(program_box)
         if launch_environment is not None:
             launch_form.addRow("启动环境", launch_environment)
             launch_form.addRow("启动配置", launch_preset)
-            environment_note = QLabel("切换环境前，请先退出已打开的 Codex。")
+            environment_note = QLabel("API、账号池及独立官方登录各自使用独立数据目录。切换前，请先退出已打开的 Codex。")
             environment_note.setObjectName("muted")
             environment_note.setWordWrap(True)
             launch_form.addRow(environment_note)
@@ -274,8 +299,11 @@ class AssistantProfile(QWidget):
         row = FlowLayout(spacing=10)
         self.save_button = _action_button("保存配置", lambda: owner.save_profile(name))
         self.test_button = _action_button("测试线路" if compact else "测试网络", lambda: owner.test_profile(name))
-        self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
-        self.launch_button.setObjectName("primary")
+        if is_codex:
+            self.configured_launch_button = _action_button("启动所选配置", lambda: owner.launch_profile(name))
+        else:
+            self.launch_button = _action_button("启动应用", lambda: owner.launch_profile(name))
+            self.launch_button.setObjectName("primary")
         if compact:
             self.favorite_button = None
             self.launch_button.setToolTip("通过高级设置管理插件和纯净启动。")
@@ -283,7 +311,7 @@ class AssistantProfile(QWidget):
         else:
             row.addWidget(self.save_button)
             row.addWidget(self.test_button)
-            row.addWidget(self.launch_button)
+            row.addWidget(self.configured_launch_button if is_codex else self.launch_button)
             self.plugin_launch_button = None
             self.favorite_button = _action_button("收藏启动", lambda: owner.toggle_launch_favorite(name))
             self.favorite_button.setCheckable(True)
@@ -386,7 +414,8 @@ class AssistantProfile(QWidget):
             field.setEnabled(not shell)
         busy = self.proxy_port is not None and (self.owner.worker is not None or self.owner.stopping)
         self.test_button.setEnabled(not shell and not busy)
-        self.launch_button.setText("从开始菜单启动" if shell else "启动应用")
+        if self.name != "codex":
+            self.launch_button.setText("从开始菜单启动" if shell else "启动应用")
         self.shell_note.setVisible(shell)
         self.restart_note.setVisible(not shell)
 
@@ -749,7 +778,7 @@ class AiAssistantsPage(QWidget):
                 self.codex_api_scroll: "管理 Codex 的官方登录和 API 登录配置。",
                 self.codex_token_stats: "统计 Codex 本机与隔离环境的 Token 消耗、热力图与参考费用。",
                 self.pool_scroll: "启动本地服务、添加成员和查询账号额度。",
-            }.get(self.codex_tabs.currentWidget(), subtitle)
+            }.get(self.codex_tabs.currentWidget(), "打开现有 Codex 主程序，或使用所选启动配置。")
         elif section == "antigravity":
             subtitle = (
                 "查看所选来源的 Token 用量与活跃趋势。"
@@ -1489,6 +1518,9 @@ class AiAssistantsPage(QWidget):
         if not preset_id:
             self.report("请先添加官方登录配置。", "codex.official")
             return
+        if preset_id == DEFAULT_OFFICIAL_ID:
+            self.launch_primary_codex(route=_NATIVE_CODEX_ROUTE)
+            return
         if profile.program.text().strip():
             self.launch_profile("codex", environment="official", preset_id=preset_id)
             return
@@ -1771,6 +1803,8 @@ class AiAssistantsPage(QWidget):
             profile.favorite_button.setEnabled(bool(route))
             profile.favorite_button.setChecked(selected)
             profile.favorite_button.setText("取消收藏" if selected else "收藏启动")
+            if name == "codex":
+                profile.configured_launch_button.setEnabled(bool(route) and not self.stopping)
 
     def toggle_launch_favorite(self, name):
         route = self.launch_route(name)
@@ -1815,6 +1849,8 @@ class AiAssistantsPage(QWidget):
         if target is None:
             self.report("所选启动配置已移除。", "profile.launch")
             return False
+        if route == _NATIVE_CODEX_ROUTE:
+            return self.launch_primary_codex(saved_only=True, route=route)
         name = target["assistant"]
         profile = _desktop_profile(name, self.store.data["profiles"][name])
         if not valid_desktop_program(name, profile["program"]):
@@ -1826,12 +1862,40 @@ class AiAssistantsPage(QWidget):
             return self._launch_antigravity(route, target, profile)
         return self.start_launch(route, target, profile, saved_only=True)
 
+    def launch_primary_codex(self, *, saved_only=False, route=None):
+        if self.stopping:
+            return False
+        profile = self.profiles["codex"]
+        if saved_only:
+            saved = self.store.data["profiles"]["codex"]
+            program = saved.get("program", "") if saved.get("desktop") else ""
+        else:
+            program = profile.program.text().strip()
+        status = profile.primary_launch_status
+        try:
+            pid = launch_primary_codex({"program": program})
+        except (ValueError, OSError, RuntimeError) as error:
+            message = self.redacted_text(error)
+            status.setText(message)
+            status.show()
+            self.report(message, "profile.launch.primary")
+            return False
+        message = "已请求打开 Codex 主程序。" if pid is None else f"已打开 Codex 主程序（PID {pid}）。"
+        status.setText(message)
+        status.show()
+        self.report(message, "profile.launch.primary")
+        if route is not None:
+            self.remember_launch_route(route)
+        return True
+
     def launch_profile(self, name, *, environment=None, preset_id=None, with_plugin=False):
         route = self.launch_route(name, environment, preset_id)
         target = self.codex_store.resolve_route(route)
         if target is None:
             self.report("请先在「API 配置」选择或保存启动配置。", "profile.launch")
             return False
+        if route == _NATIVE_CODEX_ROUTE:
+            return self.launch_primary_codex(route=route)
         profile = self.save_profile(name)
         if not profile:
             return False
@@ -2005,12 +2069,15 @@ class AiAssistantsPage(QWidget):
         else:
             self.profiles[name].status.setText(f"已启动应用（PID {pid}）。")
             self.report(f"已启动 {title}（PID {pid}）。", "profile.launch")
+        self.remember_launch_route(route)
+        return True
+
+    def remember_launch_route(self, route):
         try:
             self.codex_store.set_last_launch(route)
             self.tray_options_changed.emit()
         except (ValueError, OSError, RuntimeError) as error:
             self.report("最近启动记录保存失败：" + str(error), "profile.launch.recent")
-        return True
 
     def pool_value(self):
         pool = copy.deepcopy(self.store.data["pool"])

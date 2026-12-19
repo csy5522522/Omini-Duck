@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.1.7-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.1.8-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -22,7 +22,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 1. 首次安装时，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。v2.1.3 及更早版本也可使用完整安装包直接升级。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
-3. 按需设置代理和工作目录，点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
+3. Codex 可点击「打开 Codex 主程序」，沿用现有登录和历史。其他助手按需设置代理和工作目录，再点击「启动应用」。侧栏底部的图标用来折叠侧栏和切换明暗主题。
 
 工具箱管理 **Codex 桌面版、Antigravity 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
 
@@ -51,7 +51,7 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 
 | 页面 | 用途 |
 | --- | --- |
-| 程序启动 | 设置程序路径、代理和工作目录，选择官方登录、API 登录或本地账号池及所用档案，也可以收藏常用配置。 |
+| 程序启动 | 打开现有 Codex 主程序。也可选择官方登录、API 登录或本地账号池档案，设置所需网络和工作目录后点击「启动所选配置」。 |
 | API 配置 | 点击「添加配置」，选择 API 登录或官方登录并输入名称。选择已添加的配置，即可编辑对应的登录设置或模型。 |
 | Token 统计 | 汇总官方 `~/.codex` 与 Omini 隔离环境的 Token 消耗、缓存命中率、推理 Token、20 周活跃热力图、按模型/会话/日期/工作区明细与 CSV/JSON 导出。 |
 | 账号池 | 启动或停止服务，添加成员或 API 线路，查看额度。展开设置可调整连接与调度；「检查引擎更新」会查询 CLIProxyAPI 的 GitHub 正式版。 |
@@ -79,13 +79,13 @@ OminiDesk 使用按需准备的 RustDesk 开源引擎。RustDesk 客户端使用
 
 1. 在「API 配置」点击「添加配置」，选择「API 登录」并输入名称。选中该配置后，填写服务商提供的基础地址（通常以 `/v1` 结尾）和 API Key。
 2. 点击「检测模型」查询模型目录，从列表中选中 ID 后点击「填入模型」，也可以手动填写模型 ID。点击「发送 Hi 测试」可调用当前模型，查看 HTTP 状态和测试结果。
-3. 点击「保存 API 配置」，回到「程序启动」，选择「API 登录」和这次要用的档案，再启动 Codex。服务商需支持 OpenAI Responses API。
+3. 点击「保存 API 配置」，回到「程序启动」，选择「API 登录」和这次要用的档案，再点「启动所选配置」。服务商需支持 OpenAI Responses API。
 
 测试和检测模型沿用 Codex 的启动代理。「发送 Hi 测试」通过 Responses 接口发起一次推理，可能消耗额度。「检测模型」只读取模型目录。API Key 由 Windows 加密后保存在本机。可参阅 [Codex 网关配置](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-the-provider)。
 
 ## 使用多个 Codex 官方账号
 
-点击「添加配置」，选择「官方登录」并输入名称。选中该配置后打开官方登录，在 Codex 桌面端完成登录。新增档案默认使用独立的本机 Codex 数据目录，也可以在添加时主动沿用现有登录。切换时请先通过系统托盘或应用菜单完整退出已打开的 Codex。Microsoft Store 版可通过「检测程序」找到注册的执行别名，用于启动 API 登录、独立官方登录和本地账号池。 [Codex 本地状态目录和登录存储](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)
+点击「添加配置」，选择「官方登录」并输入名称。首次添加官方档案默认沿用现有登录，也可取消勾选创建独立档案。选中该配置后打开官方登录，在 Codex 桌面端完成登录。切换独立配置前请通过系统托盘或应用菜单完整退出已打开的 Codex。Microsoft Store 版可通过「检测程序」找到注册的执行别名，用于启动 API 登录、独立官方登录和本地账号池。 [Codex 本地状态目录和登录存储](https://learn.chatgpt.com/docs/config-file/config-advanced#config-and-state-locations)
 
 <img src="docs/images/codex-api.png" alt="Codex API 配置页，展示添加配置、命名后的配置按钮、线路测试和模型选择" width="900">
 
@@ -119,7 +119,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。客户版使用发布者预置的配对服务，构建时传入公共配置文件。[配对服务部署与打包](docs/customer-device-services.md)
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.7 -DeviceServicesFile $deviceServicesFile
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.1.8 -DeviceServicesFile $deviceServicesFile
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

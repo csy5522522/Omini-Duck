@@ -61,8 +61,8 @@ class CodexPresetUiTests(unittest.TestCase):
             self.assertEqual([dialog.kind.itemData(i) for i in range(dialog.kind.count())], ["api", "official"])
             dialog.kind.setCurrentIndex(dialog.kind.findData("official"))
             self.assertFalse(dialog.reuse_login.isHidden())
+            self.assertTrue(dialog.reuse_login.isChecked())
             dialog.name.setText("家用账号")
-            dialog.reuse_login.setChecked(True)
             return QDialog.DialogCode.Accepted
 
         with patch.object(CodexPresetDialog, "exec", new=submit):
@@ -73,6 +73,102 @@ class CodexPresetUiTests(unittest.TestCase):
         self.assertFalse(page.codex_official_editor.isHidden())
         self.assertTrue(page.codex_api_editor.isHidden())
         self.assertTrue(page.codex_empty_label.isHidden())
+
+    def test_primary_button_opens_native_app_without_a_preset_or_saved_proxy(self):
+        page = self.page
+        profile = page.profiles["codex"]
+        self.assertEqual(profile.mode.currentData(), "direct")
+        self.assertEqual(profile.launch_button.text(), "打开 Codex 主程序")
+        self.assertEqual(profile.launch_button.objectName(), "primary")
+        self.assertTrue(profile.launch_button.isEnabled())
+        self.assertFalse(profile.configured_launch_button.isEnabled())
+
+        profile.mode.setCurrentIndex(profile.mode.findData("custom"))
+        profile.proxy.setText("invalid old proxy setting")
+        with (patch("ai_assistants_page.launch_primary_codex", return_value=None) as primary,
+              patch("ai_assistants_page.launch_codex") as configured,
+              patch.object(page, "save_profile", side_effect=ValueError("stale configuration")) as save):
+            profile.launch_button.click()
+        primary.assert_called_once_with({"program": ""})
+        configured.assert_not_called()
+        save.assert_not_called()
+        self.assertIn("Codex 主程序", profile.primary_launch_status.text())
+        self.assertFalse(profile.primary_launch_status.isHidden())
+        self.assertEqual(page.codex_store.data["official_profiles"], {})
+        self.assertEqual(page.codex_store.data["api_profiles"], {})
+
+    def test_primary_launch_does_not_change_explicit_api_route_and_tray_uses_saved_program(self):
+        page = self.page
+        profile = page.profiles["codex"]
+        exe = self.root / "Codex.exe"
+        exe.touch()
+        profile.program.setText(str(exe))
+        page.save_profile("codex")
+        api_id = page.create_named_codex_profile("api", "工作站")
+        self.save_api("工作站", "saved-model")
+        self.assertEqual(profile.configured_launch_button.text(), "启动所选配置")
+        self.assertTrue(profile.configured_launch_button.isEnabled())
+
+        with (patch("ai_assistants_page.launch_primary_codex", return_value=432) as primary,
+              patch("ai_assistants_page.launch_codex", return_value=321) as configured):
+            profile.launch_button.click()
+            configured.assert_not_called()
+            primary.assert_called_once_with({"program": str(exe)})
+            self.assertEqual(page.codex_environment.currentData(), "api")
+            self.assertEqual(page.codex_launch_preset.currentData(), api_id)
+            profile.configured_launch_button.click()
+            self.assertEqual(configured.call_args.kwargs["profile_id"], api_id)
+            self.assertEqual(configured.call_args.kwargs["api"]["model"], "saved-model")
+
+            profile.program.setText(str(self.root / "unsaved.exe"))
+            self.assertTrue(page.launch_primary_codex(saved_only=True))
+            self.assertEqual(primary.call_args.args, ({"program": str(exe)},))
+
+    def test_native_official_preset_and_tray_reuse_main_with_stale_proxy(self):
+        page = self.page
+        profile = page.profiles["codex"]
+        profile_id = page.create_named_codex_profile("official", "现有账号", native=True)
+        route = f"codex/official/{profile_id}"
+        profile.favorite_button.click()
+        profile.mode.setCurrentIndex(profile.mode.findData("custom"))
+        profile.proxy.setText("invalid old proxy setting")
+
+        with (patch("ai_assistants_page.launch_primary_codex", return_value=None) as primary,
+              patch("ai_assistants_page.launch_codex") as isolated,
+              patch("codex_environments._codex_desktop_running", return_value=True) as running,
+              patch.object(page, "save_profile", side_effect=ValueError("stale configuration")) as save):
+            page.codex_official_login_button.click()
+            self.assertEqual(page.tray_last_launch_option()[0], route)
+            profile.configured_launch_button.click()
+            self.assertTrue(page.launch_from_tray(route))
+        self.assertEqual(primary.call_count, 3)
+        primary.assert_called_with({"program": ""})
+        running.assert_not_called()
+        isolated.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(CodexEnvironmentStore(self.root).data["last_launch"], route)
+        self.assertEqual(page.tray_launch_options()[0][0], route)
+
+    def test_official_dialog_can_opt_into_isolation_and_cannot_reuse_main_twice(self):
+        page = self.page
+
+        def submit_independent(dialog):
+            dialog.kind.setCurrentIndex(dialog.kind.findData("official"))
+            self.assertTrue(dialog.reuse_login.isChecked())
+            dialog.reuse_login.setChecked(False)
+            dialog.name.setText("独立账号")
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(CodexPresetDialog, "exec", new=submit_independent):
+            page.codex_add_button.click()
+        self.assertNotEqual(page.codex_store.data["selected_official"], DEFAULT_OFFICIAL_ID)
+        page.create_named_codex_profile("official", "现有账号", native=True)
+
+        dialog = CodexPresetDialog(page, reuse_native=False)
+        dialog.kind.setCurrentIndex(dialog.kind.findData("official"))
+        self.assertTrue(dialog.reuse_login.isHidden())
+        self.assertFalse(dialog.reuse_login.isChecked())
+        dialog.deleteLater()
 
     def test_named_api_draft_switches_and_tray_uses_the_saved_requested_preset(self):
         page = self.page
