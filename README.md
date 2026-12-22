@@ -6,7 +6,7 @@
 
 **把 AI 助手放进同一个 Windows 桌面工具箱**
 
-[![版本](https://img.shields.io/badge/版本-v2.2.2-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.2.3-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
@@ -50,6 +50,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 | 程序启动 | 检测或选择 Antigravity 客户端，设置网络和端口，测试线路并启动。工作目录、附加参数和插件位于「高级设置」。 |
 | Token 统计 | 查看本地桌面端或 CLI 的用量、近 20 周热力图、按模型和日期汇总的明细，也可导出数据。 |
 
+- 在「账号」页找到目标账号，点击「切换」可切换 Antigravity 桌面版。用旁边的菜单选择 IDE、CLI 或 IDE 插件。桌面客户端正在运行时，请先保存工作，再确认重启。核对成功后，目标账号旁会显示对应的客户端标记。
 - 管理界面直接在工具箱里显示。切换页面时本地服务继续运行。右上角「停止服务」会关闭内置管理页和本地代理，退出 Omini 也会停止服务。Google 登录可复制授权链接，在浏览器完成后回到这里。
 - 沿用 Antigravity Tools 的账号与设置，默认数据目录为 `~/.antigravity_tools/`。旧版管理器仍在托盘时请先退出，避免两个程序同时使用同一份数据。
 - 后台服务仅监听 `127.0.0.1`，默认端口为 `8045`。会沿用已有端口和 API Key。上游服务会将关闭或自动认证的配置改为除健康检查外均需认证，原先未带密钥的代理客户端需要填写 API Key。
@@ -111,7 +112,7 @@ py -3.11 -m venv .venv
 从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
 
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.2
+.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.3
 ```
 
 该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。

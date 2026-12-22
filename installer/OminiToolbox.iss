@@ -53,6 +53,11 @@ Source: "安装版使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Remove obsolete application runtimes on upgrade. User data is under APPDATA.
 [InstallDelete]
+; The verified dashboard hashes every file. Retire only v2.2.2's obsolete chunks.
+Type: files; Name: "{app}\tools\antigravity\dist\assets\index-Bsyeg1pV.js"
+Type: files; Name: "{app}\tools\antigravity\dist\assets\index-BVe-hTLH.css"
+Type: files; Name: "{app}\tools\antigravity\dist\assets\index-CDX-rSf2.js"
+Type: files; Name: "{app}\tools\antigravity\dist\assets\path-Bb7_yTlb.js"
 Type: filesandordirs; Name: "{app}\_internal\web"
 Type: files; Name: "{app}\tools\syncthing*"
 Type: files; Name: "{app}\tools\rustdesk.exe"

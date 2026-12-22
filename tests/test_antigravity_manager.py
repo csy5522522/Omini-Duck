@@ -19,11 +19,16 @@ class FixtureView(QWidget):
     ready = Signal()
     failed = Signal(str)
     external_requested = Signal(str)
+    account_requested = Signal(object)
 
     def __init__(self):
         super().__init__()
         self.active = False
         self.dark = None
+        self.results = []
+
+    def send_account_result(self, payload):
+        self.results.append(payload)
 
     def open(self, url, loader, user_data, password):
         self.args = url, loader, user_data, password
@@ -126,6 +131,64 @@ class ManagerPanelTests(unittest.TestCase):
         self.panel.retry.click()
         self.wait_for(lambda: self.panel.embedded)
         self.assertEqual(self.server.start.call_count, 2)
+
+    def test_client_status_and_confirmed_switch_roundtrip(self):
+        active = {"classic_account_id": "fixture"}
+        with patch.object(manager, "ClientAccounts") as backend:
+            accounts = backend.return_value
+            accounts.status.return_value = active
+
+            def switch(key, target, confirm):
+                if not confirm("Antigravity 经典版", "fixture@example.invalid", True):
+                    raise RuntimeError("已取消切换。")
+                return active
+
+            accounts.switch.side_effect = switch
+            self.panel.open_manager()
+            self.wait_for(lambda: self.panel.embedded)
+            view = self.panel.view
+            view.account_requested.emit({"kind": "status", "requestId": "one"})
+            self.wait_for(lambda: len(view.results) == 1)
+            self.assertEqual(view.results[0]["activeClients"], active)
+            request = {"kind": "switch", "requestId": "two", "accountId": "fixture", "targetIde": "classic"}
+            view.account_requested.emit(request)
+            self.wait_for(lambda: self.panel._confirmation is not None)
+            dialog = self.panel._confirmation
+            self.assertIn("保存", dialog.informativeText())
+            self.assertEqual(dialog.defaultButton().text(), "取消")
+            view.account_requested.emit(dict(request, requestId="three"))
+            self.assertFalse(view.results[-1]["ok"])
+            dialog.reject()
+            self.wait_for(lambda: len(view.results) == 3)
+            self.assertIn("取消", view.results[-1]["error"])
+            view.account_requested.emit(dict(request, requestId="four"))
+            self.wait_for(lambda: self.panel._confirmation is not None)
+            dialog = self.panel._confirmation
+            next(b for b in dialog.buttons() if b.text() == "切换并重启").click()
+            self.wait_for(lambda: len(view.results) == 4)
+            self.assertEqual(view.results[-1], {"kind": "omini-account-result", "requestId": "four",
+                                                "ok": True, "activeClients": active})
+            self.assertEqual(accounts.switch.call_count, 2)
+            self.assertEqual(self.panel.state.text(), "本地运行中")
+
+    def test_pause_cancels_pending_confirmation(self):
+        with patch.object(manager, "ClientAccounts") as backend:
+            answers = []
+
+            def switch(key, target, confirm):
+                answers.append(confirm("Antigravity IDE", "test@example.invalid", False))
+                return {}
+
+            backend.return_value.switch.side_effect = switch
+            self.panel.open_manager()
+            self.wait_for(lambda: self.panel.embedded)
+            self.panel.view.account_requested.emit({"kind": "switch", "requestId": "one",
+                                                    "accountId": "fixture", "targetIde": "ide"})
+            self.wait_for(lambda: self.panel._confirmation is not None)
+            self.panel.pause()
+            self.wait_for(lambda: self.panel.worker is None)
+            self.assertEqual(answers, [False])
+            self.assertIsNone(self.panel._confirmation)
 
     def test_verification_failure_is_inline_and_retryable(self):
         self.verify.side_effect = RuntimeError("组件校验失败")

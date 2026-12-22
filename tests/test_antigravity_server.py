@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import tempfile
 import unittest
@@ -127,14 +128,22 @@ class ManagerServerTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows desktop")
     def test_real_loopback_server_initializes_and_reuses_its_private_config(self):
-        if not self.executable.is_file() or server._windows_process_images(server._EXTERNAL):
-            self.skipTest("Requires the packaged server and no competing Antigravity Tools process")
+        if not self.executable.is_file():
+            self.skipTest("Requires the packaged server")
+        # A live desktop also checks for conflicting image names. Keep the
+        # test service private in both directions, even on a developer PC.
+        private_image = self.root / f"test-manager-{os.getpid()}.exe"
+        shutil.copyfile(self.executable, private_image)
+        self.server.executable = private_image
+        self.enterContext(patch.object(server, "_EXTERNAL", {private_image.name}))
         self.assertEqual(server._data_directory(), self.data.resolve())
         port = free_port()
         with patch.object(server, "_DEFAULT_PORT", port):
             initial = self.server.start(lambda: False)
         self.assertEqual(initial.url, f"http://127.0.0.1:{port}/")
         self.assertTrue(self.server.running())
+        with self.assertRaisesRegex(RuntimeError, "同步失败"):
+            self.server.sync_account(initial, "12345678-1234-1234-1234-123456789abc", "classic")
         process = self.server._process
         connection = HTTPConnection("127.0.0.1", port, timeout=3)
         try:

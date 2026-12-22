@@ -177,6 +177,7 @@ class ManagerServer:
         self._job = None
         self._lock = None
         self._port = 0
+        self.directory: Path | None = None
         self._guard = threading.Lock()
         self._stopping = threading.Event()
 
@@ -212,6 +213,7 @@ class ManagerServer:
         if not html:
             raise RuntimeError("反重力页面为空，请重新安装工具箱。")
         directory = _data_directory()
+        self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
         self._lock = QLockFile(str(directory / ".omini-server.lock"))
         self._lock.setStaleLockTime(0)
@@ -255,6 +257,28 @@ class ManagerServer:
                 return ServerSession(f"http://{_HOST}:{port}/", secret)
             self._stopping.wait(0.08)
         raise RuntimeError("反重力服务启动超时，请重试。")
+
+    def sync_account(self, session: ServerSession, account_id: str, target: str) -> None:
+        """Update the owned manager's index and invalidate its proxy sessions."""
+        if target not in ("classic", "ide", "acp") or not self.running():
+            raise RuntimeError("本地服务已断开，请重新启动账号与代理。")
+        connection = HTTPConnection(_HOST, self._port, timeout=25)
+        try:
+            connection.connect()
+            if not self.running():
+                raise RuntimeError("本地服务已断开，请重新启动账号与代理。")
+            connection.request(
+                "POST", "/api/accounts/switch",
+                body=json.dumps({"accountId": account_id, "targetIde": target}),
+                headers={"Authorization": "Bearer " + session.password, "Content-Type": "application/json"},
+            )
+            if connection.getresponse().status == 200:
+                return
+        except (HTTPException, OSError):
+            pass
+        finally:
+            connection.close()
+        raise RuntimeError("管理页同步失败。请刷新账号并核对客户端的登录状态。")
 
     def stop(self) -> None:
         self._stopping.set()

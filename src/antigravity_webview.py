@@ -26,11 +26,38 @@ _ENV_READY = "4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d"
 _CONTROLLER_READY = "6c4819f3-c9b7-4260-8127-c9f5bde7f68c"
 _SCRIPT_READY = "b99369f3-9b11-47b5-bc6f-8e7895fcea17"
 _NAVIGATING = "9adbe429-f36d-432b-9ddc-f8881fbd76e3"
+_CONTENT_LOADING = "364471e7-f2be-4910-bdba-d72077d51c4b"
 _NAVIGATED = "d33a35bf-1c49-4f98-93ab-006e0533fe1c"
+_WEB_MESSAGE = "57213f19-00e6-49fa-8e07-898ea01ecbd2"
 _NEW_WINDOW = "d4c185fe-c81c-4989-97af-2d3fa7ab5651"
 _WEB_RESOURCE = "ab00b74c-15f1-4646-80e8-e76341d25d71"
 _EXTERNAL_SCHEME = "74f712e0-8165-43a9-a13f-0cce597e75df"
 _PROCESS_FAILED = "79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1"
+_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+_TARGETS = ("classic", "ide", "agy", "acp")
+_CLIENT_FIELDS = {f"{target}_{field}" for target in _TARGETS for field in ("account_id", "email")}
+
+
+def _account_request(raw: str) -> dict | None:
+    if len(raw) > 512:
+        return None
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(message, dict):
+        return None
+    request_id = message.get("requestId")
+    if not isinstance(request_id, str) or not _UUID.fullmatch(request_id):
+        return None
+    if message.get("kind") == "status" and message.keys() == {"kind", "requestId"}:
+        return message
+    if (message.get("kind") == "switch"
+            and message.keys() == {"kind", "requestId", "accountId", "targetIde"}
+            and message["targetIde"] in _TARGETS
+            and isinstance(message["accountId"], str) and _UUID.fullmatch(message["accountId"])):
+        return message
+    return None
 
 
 def _origin(url: str) -> str:
@@ -135,6 +162,7 @@ class ManagerWebView(QWidget):
     ready = Signal()
     failed = Signal(str)
     external_requested = Signal(str)
+    account_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -145,6 +173,8 @@ class ManagerWebView(QWidget):
         self._generation = 0
         self._dark = False
         self._loaded = False
+        self._account_page = False
+        self._pending_accounts = {}
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(lambda: self._fail("管理页面加载超时。"))
@@ -223,13 +253,16 @@ class ManagerWebView(QWidget):
         self._extended = _query(self._web, _WEBVIEW18)
         settings = _get(self._web, 3)
         try:
-            # No native bridge, status bar, DevTools, default menus, host objects or error pages.
-            for setter in (6, 10, 12, 14, 16, 20):
+            _call(settings, 6, (wt.BOOL,), True)  # Web messages, top-level handler only
+            # No status bar, DevTools, default menus, host objects or error pages.
+            for setter in (10, 12, 14, 16, 20):
                 _call(settings, setter, (wt.BOOL,), False)
         finally:
             _call(settings, 2)
         self._listen(self._web, 7, _NAVIGATING, self._starting)
+        self._listen(self._web, 9, _CONTENT_LOADING, self._content_loading)
         self._listen(self._web, 15, _NAVIGATED, self._completed)
+        self._listen(self._web, 34, _WEB_MESSAGE, self._account_message)
         self._listen(self._web, 44, _NEW_WINDOW, self._new_window)
         # NavigationStarting can race the browser's speculative HTTP request.
         # Intercept document requests as well, before any other origin sees them.
@@ -257,9 +290,56 @@ class ManagerWebView(QWidget):
         _call(args, 8, (wt.BOOL,), True)  # cancel by default
         uri = _text(args, 3)
         if uri.startswith(self._origin + "/"):
+            self._reset_account_messages()
             _call(args, 8, (wt.BOOL,), False)
         elif uri.startswith("https://") and _get(args, 4, wt.BOOL) and not _get(args, 5, wt.BOOL):
             self._later(lambda: self.external_requested.emit(uri))
+
+    def _reset_account_messages(self):
+        self._account_page = False
+        self._pending_accounts.clear()
+
+    def _manager_document(self, uri):
+        # The embedded app uses hash routing. Same-origin API and OAuth pages
+        # must never receive account replies or send native requests.
+        return uri.partition("#")[0] == self._origin + "/"
+
+    def _content_loading(self, args):
+        # The dashboard can request its initial status before NavigationCompleted.
+        self._account_page = not _get(args, 3, wt.BOOL) and self._manager_document(_text(self._web, 4))
+
+    def _account_message(self, args):
+        if (not self._account_page or len(self._pending_accounts) >= 16
+                or not self._manager_document(_text(args, 3))
+                or not self._manager_document(_text(self._web, 4))):
+            return
+        request = _account_request(_text(args, 4))
+        if request is None or request["requestId"] in self._pending_accounts:
+            return
+        request_id = request["requestId"]
+        self._pending_accounts[request_id] = request
+
+        def dispatch():
+            if self._pending_accounts.get(request_id) is request:
+                self.account_requested.emit(request)
+
+        self._later(dispatch)
+
+    def send_account_result(self, payload: dict):
+        if not self._account_page or payload.get("kind") != "omini-account-result":
+            return
+        clients = payload.get("activeClients", {})
+        if (payload.keys() - {"kind", "requestId", "ok", "error", "activeClients"}
+                or not isinstance(clients, dict) or clients.keys() - _CLIENT_FIELDS
+                or any(value is not None and not isinstance(value, str) for value in clients.values())
+                or not isinstance(payload.get("error", ""), str)
+                or not isinstance(payload.get("ok"), bool)
+                or not isinstance(payload.get("requestId"), str)
+                or self._pending_accounts.pop(payload["requestId"], None) is None):
+            return
+        with suppress(OSError):
+            if self._manager_document(_text(self._web, 4)):
+                _call(self._web, 32, (_WSTR,), json.dumps(payload, allow_nan=False))
 
     def _document(self, args):
         request = _get(args, 3)
@@ -349,6 +429,7 @@ class ManagerWebView(QWidget):
     def shutdown(self):
         self._generation += 1
         self._loaded = False
+        self._reset_account_messages()
         self._password = ""
         self._timeout.stop()
         for obj, remove, token in self._events:

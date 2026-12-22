@@ -1,0 +1,570 @@
+diff --git a/src/components/accounts/AccountCard.tsx b/src/components/accounts/AccountCard.tsx
+--- a/src/components/accounts/AccountCard.tsx
++++ b/src/components/accounts/AccountCard.tsx
+@@ -204,5 +204,5 @@
+                                     title={t('accounts.client_classic_tooltip', '当前 Antigravity 经典款客户端登录账号')}
+                                 >
+-                                    {t('accounts.client_classic', '经典款')}
++                                    {t('accounts.current')} · {t('accounts.client_classic', '经典款')}
+                                 </span>
+                             )}
+@@ -503,5 +503,5 @@
+             {/* Footer: 4 Action Buttons in 2x2 Grid */}
+             <div className="grid grid-cols-2 gap-1.5 w-full pt-2 pb-1 border-t border-gray-100 dark:border-base-200">
+-                {/* 1. 切换（点击向上展开 4 个客户端微标选项） */}
++                {/* 1. 切换账号或选择其他客户端 */}
+                 <AccountSwitchMenu
+                     accountId={account.id}
+diff --git a/src/components/accounts/AccountSwitchMenu.tsx b/src/components/accounts/AccountSwitchMenu.tsx
+--- a/src/components/accounts/AccountSwitchMenu.tsx
++++ b/src/components/accounts/AccountSwitchMenu.tsx
+@@ -2,5 +2,7 @@
+ import { createPortal } from 'react-dom';
+ import { useTranslation } from 'react-i18next';
+-import { ArrowRightLeft, Blocks, Repeat2, Terminal } from 'lucide-react';
++import { useLocation } from 'react-router-dom';
++import { useAccountStore } from '../../stores/useAccountStore';
++import { ArrowRightLeft, Blocks, ChevronDown, Repeat2, Terminal } from 'lucide-react';
+ import type { ActiveClientsStatus } from '../../types/account';
+ import { cn } from '../../utils/cn';
+@@ -88,5 +90,5 @@
+ /**
+  * 账号行/卡片内【切换】按钮复合组件：
+- * 点击后向上（上方空间不足时自动向下）展开 4 个客户端微型图标。
++ * 主按钮直接切换，右侧菜单可指定其他客户端。
+  */
+ export default function AccountSwitchMenu({
+@@ -100,4 +102,7 @@
+ }: AccountSwitchMenuProps) {
+     const { t } = useTranslation();
++    const requestedTarget = useLocation().state?.targetIde;
++    const primary = CLIENT_TARGETS.find(target => target.id === requestedTarget) ?? CLIENT_TARGETS[0];
++    const busy = useAccountStore(state => state.switchingAccountId !== null);
+     const [isOpen, setIsOpen] = useState(false);
+     const [menuPosition, setMenuPosition] = useState<AccountSwitchMenuPosition | null>(null);
+@@ -150,8 +155,8 @@
+     // 禁用或切换进行中时自动收起菜单
+     useEffect(() => {
+-        if ((disabled || isSwitching) && isOpen) {
++        if ((disabled || busy) && isOpen) {
+             setIsOpen(false);
+         }
+-    }, [disabled, isSwitching, isOpen]);
++    }, [disabled, busy, isOpen]);
+
+     // 点击外部、按下 Escape、滚动或窗口缩放时更新/收起菜单
+@@ -245,5 +250,5 @@
+                     >
+                         <Icon className="w-3.5 h-3.5 flex-shrink-0 transition-transform group-hover:scale-110" />
+-                        <span className="text-[9px] font-bold mt-0.5 leading-none max-w-[48px] truncate">
++                        <span className="text-xs font-medium mt-1 leading-none">
+                             {targetLabel}
+                         </span>
+@@ -263,31 +268,42 @@
+
+     return (
+-        <div ref={containerRef} className={cn("relative inline-block w-full", className)}>
+-            {/* 主触发切换按钮 */}
++        <div ref={containerRef} className={cn(
++            "flex w-full min-w-0 rounded-lg border text-xs font-semibold shadow-xs",
++            disabled || busy
++                ? "bg-gray-100 border-gray-200 text-gray-400 dark:bg-base-200 dark:border-base-300"
++                : "bg-blue-50 border-blue-200/70 text-blue-700 dark:bg-blue-900/20 dark:border-blue-800/40 dark:text-blue-300",
++            className
++        )}>
++            <button
++                type="button"
++                className={cn(
++                    "flex-1 min-w-0 flex items-center justify-center gap-0.5 rounded-l-lg enabled:hover:bg-blue-100 dark:enabled:hover:bg-blue-900/40 disabled:cursor-not-allowed",
++                    size === 'sm' ? "py-1" : "py-1.5"
++                )}
++                onClick={e => { e.stopPropagation(); handleSelectTarget(primary.id); }}
++                disabled={disabled || busy}
++                aria-busy={isSwitching}
++                title={disabled ? t('accounts.disabled_tooltip') : t(primary.descKey, primary.defaultDesc)}
++            >
++                <Repeat2 className={cn("w-3 h-3 shrink-0", isSwitching && "animate-spin")} />
++                <span className="truncate">
++                    {primary.id === 'classic' ? t('accounts.action_switch', '切换') : t(primary.labelKey, primary.defaultLabel)}
++                </span>
++            </button>
+             <button
+                 ref={triggerRef}
+                 type="button"
+                 className={cn(
+-                    "w-full flex items-center justify-center gap-0.5 rounded-lg font-semibold transition-all shadow-xs select-none",
+-                    size === 'sm' ? "px-1 py-1 text-xs" : "px-2 py-1.5 text-xs font-medium",
+-                    disabled
+-                        ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200 dark:border-base-300"
+-                        : isOpen
+-                            ? "bg-blue-600 text-white shadow-sm border border-blue-600"
+-                            : "bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 border border-blue-200/60 dark:border-blue-800/40 active:scale-95"
++                    "flex items-center justify-center w-5 shrink-0 rounded-r-lg border-l border-current/15 enabled:hover:bg-blue-100 dark:enabled:hover:bg-blue-900/40 disabled:cursor-not-allowed",
++                    isOpen && "bg-blue-100 dark:bg-blue-900/40"
+                 )}
+-                onClick={(e) => {
+-                    e.stopPropagation();
+-                    if (!disabled && !isSwitching) {
+-                        setIsOpen((prev) => !prev);
+-                    }
+-                }}
+-                disabled={disabled || isSwitching}
+-                title={disabled ? t('accounts.disabled_tooltip') : (isSwitching ? t('common.loading') : t('accounts.switch_menu_tooltip', '选择切换目标客户端 (Antigravity / IDE / JEB / AGY CLI)'))}
++                onClick={e => { e.stopPropagation(); setIsOpen(prev => !prev); }}
++                disabled={disabled || busy}
++                aria-label={t('accounts.switch_target_label', '选择切换客户端')}
++                title={t('accounts.switch_menu_tooltip', '选择切换目标客户端')}
+                 aria-haspopup="menu"
+                 aria-expanded={isOpen}
+             >
+-                <Repeat2 className={cn(size === 'sm' ? "w-3 h-3" : "w-3.5 h-3.5", "flex-shrink-0", isSwitching && "animate-spin")} />
+-                <span className="truncate">{t('accounts.action_switch', '切换')}</span>
++                <ChevronDown className={cn("w-3.5 h-3.5", isOpen && "rotate-180")} />
+             </button>
+
+diff --git a/src/components/accounts/AccountTable.tsx b/src/components/accounts/AccountTable.tsx
+--- a/src/components/accounts/AccountTable.tsx
++++ b/src/components/accounts/AccountTable.tsx
+@@ -448,5 +448,5 @@
+                                 title={t('accounts.client_classic_tooltip', '当前 Antigravity 经典款客户端登录账号')}
+                             >
+-                                {t('accounts.client_classic', '经典款')}
++                                {t('accounts.current')} · {t('accounts.client_classic', '经典款')}
+                             </span>
+                         )}
+@@ -789,5 +789,5 @@
+             )}>
+                 <div className="grid grid-cols-2 gap-1 w-full max-w-[156px] mx-auto">
+-                    {/* 1. 切换（点击向上展开 4 个客户端微标选项） */}
++                    {/* 1. 切换账号或选择其他客户端 */}
+                     <AccountSwitchMenu
+                         accountId={account.id}
+diff --git a/src/locales/zh.json b/src/locales/zh.json
+--- a/src/locales/zh.json
++++ b/src/locales/zh.json
+@@ -139,5 +139,5 @@
+         "for_claude": "用于 Claude",
+         "toast": {
+-            "switch_success": "切换成功!",
++            "switch_success": "已切换并核对客户端账号",
+             "switch_error": "切换账号失败",
+             "refresh_success": "配额刷新成功",
+@@ -238,5 +238,5 @@
+         "health_all_green": "全绿无风险",
+         "abnormal_badge": "{{count}} 异常",
+-        "no_client_account": "该应用当前暂无登录或绑定的账号",
++        "no_client_account": "尚未检测到匹配的客户端账号",
+         "go_switch_account": "前往切换账号",
+         "switch_best_to_target": "一键切换最佳账号到 {{target}}",
+@@ -332,6 +332,6 @@
+         "current": "当前",
+         "current_badge": "当前",
+-        "client_classic": "经典款",
+-        "client_classic_tooltip": "当前 Antigravity 经典款客户端登录账号",
++        "client_classic": "桌面版",
++        "client_classic_tooltip": "当前登录 Antigravity 桌面版的账号",
+         "client_ide": "IDE",
+         "client_ide_tooltip": "当前 Antigravity IDE 客户端登录账号",
+@@ -640,6 +640,6 @@
+                 "classic": "Antigravity",
+                 "classic_desc": "一键切换此账号到 Antigravity 客户端",
+-                "classic_short": "Antigravity",
+-                "classic_tooltip": "切换到 Antigravity 客户端"
++                "classic_short": "桌面版",
++                "classic_tooltip": "切换 Antigravity 桌面版账号"
+             },
+             "maintenance_section": "账号维护与工具",
+diff --git a/src/pages/Accounts.tsx b/src/pages/Accounts.tsx
+--- a/src/pages/Accounts.tsx
++++ b/src/pages/Accounts.tsx
+@@ -68,5 +68,5 @@
+     deleteAccounts,
+     switchAccount,
+-    loading,
++    switchingAccountId,
+     refreshQuota,
+     toggleProxyStatus,
+@@ -436,24 +436,10 @@
+   };
+
+-  const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
+-    null,
+-  );
+-
+   const handleSwitch = async (accountId: string, targetIde?: string) => {
+-    if (loading || switchingAccountId) return;
+-
+-    setSwitchingAccountId(accountId);
+-    console.log("[Accounts] handleSwitch called for:", accountId, "targetIde:", targetIde);
+     try {
+       await switchAccount(accountId, targetIde);
+-      showToast(t("common.success"), "success");
++      showToast(t("dashboard.toast.switch_success"), "success");
+     } catch (error) {
+-      console.error("[Accounts] Switch failed:", error);
+-      showToast(`${t("common.error")}: ${error}`, "error");
+-    } finally {
+-      // Add a small delay for smoother UX
+-      setTimeout(() => {
+-        setSwitchingAccountId(null);
+-      }, 500);
++      showToast(error instanceof Error ? error.message : String(error), "error");
+     }
+   };
+diff --git a/src/pages/Dashboard.tsx b/src/pages/Dashboard.tsx
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -45,5 +45,4 @@
+         addAccount,
+         refreshAllQuotas,
+-        loading
+     } = useAccountStore();
+     const { config, saveConfig } = useConfigStore();
+@@ -317,21 +316,10 @@
+             : t('dashboard.view_mode_weighted', '综合加权可用');
+
+-    const isSwitchingRef = useRef(false);
+-
+     const handleSwitch = async (accountId: string, targetIde?: string) => {
+-        if (loading || isSwitchingRef.current) return;
+-
+-        isSwitchingRef.current = true;
+-        console.log('[Dashboard] handleSwitch called for', accountId, 'targetIde:', targetIde);
+         try {
+             await switchAccount(accountId, targetIde);
+             showToast(t('dashboard.toast.switch_success'), 'success');
+         } catch (error) {
+-            console.error('切换账号失败:', error);
+-            showToast(`${t('dashboard.toast.switch_error')}: ${error}`, 'error');
+-        } finally {
+-            setTimeout(() => {
+-                isSwitchingRef.current = false;
+-            }, 1000);
++            showToast(error instanceof Error ? error.message : String(error), 'error');
+         }
+     };
+@@ -365,6 +353,5 @@
+     const greetingName = useMemo(() => {
+         const activeAccount =
+-            resolveActiveClientAccount(selectedClient, accounts, activeClients, currentAccount) ||
+-            currentAccount;
++            resolveActiveClientAccount(selectedClient, accounts, activeClients, currentAccount);
+         return extractAccountDisplayName(activeAccount);
+     }, [selectedClient, accounts, activeClients, currentAccount]);
+diff --git a/src/services/accountService.ts b/src/services/accountService.ts
+--- a/src/services/accountService.ts
++++ b/src/services/accountService.ts
+@@ -1,4 +1,4 @@
+ import i18n from '../i18n';
+-import { Account, ActiveClientsStatus, DeviceProfile, DeviceProfileVersion, QuotaData, ImportAccountEntry, BatchImportResult, ModelPriorities, ModelAccessRule } from '../types/account';
++import { Account, DeviceProfile, DeviceProfileVersion, QuotaData, ImportAccountEntry, BatchImportResult, ModelPriorities, ModelAccessRule } from '../types/account';
+ export type { ImportAccountEntry, BatchImportResult };
+ import { request as invoke } from '../utils/request';
+@@ -54,11 +54,5 @@
+ }
+
+-export async function getCurrentAccount(): Promise<Account | null> {
+-    return await invoke('get_current_account');
+-}
+-
+-export async function getActiveClientsStatus(): Promise<ActiveClientsStatus> {
+-    return {};
+-}
++export { getActiveClientsStatus, switchAccount } from './ominiAccounts';
+
+ export interface AddAccountProxyOptions {
+@@ -100,8 +94,4 @@
+ export async function deleteAccounts(accountIds: string[]): Promise<void> {
+     return await invoke('delete_accounts', { accountIds });
+-}
+-
+-export async function switchAccount(accountId: string, targetIde?: string): Promise<void> {
+-    return await invoke('switch_account', { accountId, targetIde });
+ }
+
+diff --git a/src/services/ominiAccounts.ts b/src/services/ominiAccounts.ts
+new file mode 100644
+--- /dev/null
++++ b/src/services/ominiAccounts.ts
+@@ -0,0 +1,70 @@
++import type { ActiveClientsStatus } from '../types/account';
++import { getClientAccountId, type ClientTarget } from '../utils/dashboardGreeting';
++
++interface WebView extends EventTarget {
++    postMessage(message: object): void;
++}
++
++type Request = { kind: 'status' } | { kind: 'switch'; accountId: string; targetIde: ClientTarget };
++
++// Only the embedded host can confirm which account a desktop client is using.
++// The headless /accounts/current endpoint describes the manager's own selection.
++function send(request: Request): Promise<ActiveClientsStatus> {
++    return new Promise((resolve, reject) => {
++        const host = (window as Window & { chrome?: { webview?: WebView } }).chrome?.webview;
++        if (!host || typeof host.postMessage !== 'function' || window !== window.top) {
++            reject(new Error('未连接到 Omini，请在工具箱内重新打开 Gemini 反重力。'));
++            return;
++        }
++        const requestId = crypto.randomUUID();
++        let timer: number | undefined;
++        function cleanup() {
++            window.clearTimeout(timer);
++            host?.removeEventListener('message', receive);
++        }
++        function receive(event: Event) {
++            const data = (event as MessageEvent).data;
++            if (data?.kind !== 'omini-account-result' || data.requestId !== requestId) return;
++            cleanup();
++            if (data.ok !== true) {
++                reject(new Error(typeof data.error === 'string' && data.error ? data.error : 'Omini 未能确认客户端账号。'));
++                return;
++            }
++            const status = data.activeClients;
++            if (!status || typeof status !== 'object' || Array.isArray(status)) {
++                reject(new Error('未收到客户端登录状态，请重新打开账号页核对。'));
++                return;
++            }
++            if (request.kind === 'switch' && getClientAccountId(request.targetIde, status) !== request.accountId) {
++                reject(new Error('客户端登录账号与所选账号不一致，请检查后重试。'));
++                return;
++            }
++            resolve(status);
++        }
++        host.addEventListener('message', receive);
++        // Switching can wait on a native confirmation dialog. Only expire idle probes.
++        if (request.kind === 'status') {
++            timer = window.setTimeout(() => {
++                cleanup();
++                reject(new Error('读取客户端账号超时。'));
++            }, 35000);
++        }
++        try {
++            host.postMessage({ ...request, requestId });
++        } catch {
++            cleanup();
++            reject(new Error('与 Omini 通信失败，请重新打开 Gemini 反重力。'));
++        }
++    });
++}
++
++export function getActiveClientsStatus() {
++    return send({ kind: 'status' });
++}
++
++export async function switchAccount(accountId: string, targetIde = 'classic') {
++    if (targetIde !== 'classic' && targetIde !== 'ide' && targetIde !== 'agy' && targetIde !== 'acp') {
++        throw new Error('请选择有效的切换目标。');
++    }
++    return send({ kind: 'switch', accountId, targetIde });
++}
+diff --git a/src/stores/useAccountStore.ts b/src/stores/useAccountStore.ts
+--- a/src/stores/useAccountStore.ts
++++ b/src/stores/useAccountStore.ts
+@@ -3,5 +3,4 @@
+ import * as accountService from '../services/accountService';
+ import {
+-    sanitizeAccountForCache,
+     sanitizeAccountsForCache,
+ } from '../utils/accountCacheSanitize';
+@@ -11,4 +10,5 @@
+     currentAccount: Account | null;
+     activeClients: ActiveClientsStatus;
++    switchingAccountId: string | null;
+     loading: boolean;
+     error: string | null;
+@@ -48,7 +48,4 @@
+
+ const ACCOUNTS_CACHE_KEY = 'antigravity_accounts_cache';
+-const CURRENT_ACCOUNT_CACHE_KEY = 'antigravity_current_account_cache';
+-const ACTIVE_CLIENTS_CACHE_KEY = 'antigravity_active_clients_cache';
+-
+ const getInitialAccounts = (): Account[] => {
+     try {
+@@ -64,103 +61,56 @@
+ };
+
+-const getInitialCurrentAccount = (): Account | null => {
+-    try {
+-        const saved = localStorage.getItem(CURRENT_ACCOUNT_CACHE_KEY);
+-        if (saved) {
+-            const parsed = JSON.parse(saved);
+-            if (parsed && typeof parsed === 'object') {
+-                return sanitizeAccountForCache(parsed);
+-            }
+-        }
+-    } catch (_) {}
+-    return null;
+-};
+-
+-const getInitialActiveClients = (): ActiveClientsStatus => {
+-    try {
+-        const saved = localStorage.getItem(ACTIVE_CLIENTS_CACHE_KEY);
+-        if (saved) {
+-            const parsed = JSON.parse(saved);
+-            if (parsed && typeof parsed === 'object') {
+-                return parsed;
+-            }
+-        }
+-    } catch (_) {}
+-    return {};
+-};
+-
+-// Coalesce concurrent getActiveClientsStatus IPC calls (e.g. parallel fetchAccounts +
+-// fetchCurrentAccount + focus refresh) so macOS Keychain probes are never fanned out concurrently.
+-let activeClientsInFlight: Promise<ActiveClientsStatus> | null = null;
+-
+-function getActiveClientsStatusDeduped(): Promise<ActiveClientsStatus> {
+-    if (!activeClientsInFlight) {
+-        activeClientsInFlight = accountService
+-            .getActiveClientsStatus()
+-            .finally(() => {
+-                activeClientsInFlight = null;
+-            });
+-    }
+-    return activeClientsInFlight;
++// A status probe begun before a switch must not overwrite its verified result.
++let statusProbe: Promise<void> | null = null;
++let listRevision = 0;
++
++function clientState(accounts: Account[], activeClients: ActiveClientsStatus) {
++    const currentAccount = accounts.find(a => a.id === activeClients.classic_account_id) ?? null;
++    return { activeClients, currentAccount };
+ }
+
+ export const useAccountStore = create<AccountState>((set, get) => ({
+     accounts: getInitialAccounts(),
+-    currentAccount: getInitialCurrentAccount(),
+-    activeClients: getInitialActiveClients(),
++    currentAccount: null,
++    activeClients: {},
++    switchingAccountId: null,
+     loading: false,
+     error: null,
+
+     fetchAccounts: async (silent = false) => {
++        const revision = ++listRevision;
+         if (!silent) {
+             set({ loading: true, error: null });
+-        }
+-        try {
+-            console.log('[Store] Fetching accounts...');
+-            const [accounts, activeClients] = await Promise.all([
+-                accountService.listAccounts(),
+-                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
+-            ]);
++            void get().fetchActiveClients();
++        }
++        try {
++            const accounts = await accountService.listAccounts();
++            if (revision !== listRevision) return;
+             try {
+                 localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(sanitizeAccountsForCache(accounts)));
+-                localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
+             } catch (_) {}
+-            set({ accounts, activeClients, ...(silent ? {} : { loading: false }) });
+-        } catch (error) {
+-            console.error('[Store] Fetch accounts failed:', error);
+-            if (!silent) {
+-                set({ error: String(error), loading: false });
+-            }
+-        }
+-    },
+-
+-    fetchCurrentAccount: async () => {
+-        set({ loading: true, error: null });
+-        try {
+-            const [account, activeClients] = await Promise.all([
+-                accountService.getCurrentAccount(),
+-                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
+-            ]);
+-            try {
+-                if (account) {
+-                    localStorage.setItem(CURRENT_ACCOUNT_CACHE_KEY, JSON.stringify(sanitizeAccountForCache(account)));
+-                } else {
+-                    localStorage.removeItem(CURRENT_ACCOUNT_CACHE_KEY);
+-                }
+-                localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
+-            } catch (_) {}
+-            set({ currentAccount: account, activeClients, loading: false });
+-        } catch (error) {
+-            set({ error: String(error), loading: false });
+-        }
+-    },
++            set(state => ({ accounts, ...clientState(accounts, state.activeClients) }));
++        } catch (error) {
++            if (!silent) set({ error: String(error) });
++        } finally {
++            if (!silent) set({ loading: false });
++        }
++    },
++
++    fetchCurrentAccount: () => get().fetchActiveClients(),
+
+     fetchActiveClients: async () => {
+-        try {
+-            const activeClients = await getActiveClientsStatusDeduped();
+-            set({ activeClients });
+-        } catch (error) {
+-            console.error('[Store] Fetch active clients failed:', error);
+-        }
++        if (get().switchingAccountId) return;
++        if (statusProbe) return statusProbe;
++        const probe = accountService.getActiveClientsStatus()
++            .catch(() => ({}))
++            .then(status => {
++                if (statusProbe === probe) set(clientState(get().accounts, status));
++            })
++            .finally(() => {
++                if (statusProbe === probe) statusProbe = null;
++            });
++        statusProbe = probe;
++        return probe;
+     },
+
+@@ -208,16 +158,17 @@
+
+     switchAccount: async (accountId: string, targetIde?: string) => {
+-        set({ loading: true, error: null });
+-        try {
+-            await accountService.switchAccount(accountId, targetIde);
+-            await Promise.all([
+-                get().fetchCurrentAccount(),
+-                get().fetchActiveClients(),
+-            ]);
+-            set({ loading: false });
+-        } catch (error) {
+-            set({ error: String(error), loading: false });
+-            throw error;
+-        }
++        if (get().switchingAccountId) throw new Error('请等待上一次切换完成。');
++        statusProbe = null;
++        set({ switchingAccountId: accountId, error: null });
++        try {
++            const verified = await accountService.switchAccount(accountId, targetIde);
++            set(clientState(get().accounts, verified));
++            void get().fetchAccounts(true);
++        } catch (error) {
++            set({ switchingAccountId: null, error: String(error) });
++            void get().fetchActiveClients();
++            throw error;
++        }
++        set({ switchingAccountId: null });
+     },
+
+@@ -373,5 +324,5 @@
+                 console.log('[AccountStore] Account synced from DB:', syncedAccount.email);
+                 await get().fetchAccounts();
+-                set({ currentAccount: syncedAccount });
++                await get().fetchActiveClients();
+             }
+         } catch (error) {
+diff --git a/src/utils/request.ts b/src/utils/request.ts
+--- a/src/utils/request.ts
++++ b/src/utils/request.ts
+@@ -6,6 +6,4 @@
+   // Accounts
+   'list_accounts': { url: '/api/accounts', method: 'GET' },
+-  'get_current_account': { url: '/api/accounts/current', method: 'GET' },
+-  'switch_account': { url: '/api/accounts/switch', method: 'POST' },
+   'add_account': { url: '/api/accounts', method: 'POST' },
+   'batch_import_accounts': { url: '/api/accounts/batch-import', method: 'POST' },
