@@ -24,7 +24,7 @@ _OWNER = "Omini Duck update state v1"
 _BOOT = "OMINI_UPDATE_BOOT"
 _KEYS = tuple(
     rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{appid}_is1"
-    for appid in ("{87C65C31-3F6B-4D75-A698-ED691D22FA37}", "{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}")
+    for appid in ("{A139F4E7-AE78-43E0-BB8B-77C93C50FA80}", "{BCEB2684-857A-482B-BB7F8D19D566}")
 )
 _RUN_ONCE = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
 _VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)

@@ -30,7 +30,7 @@ else:
 
 STARTUP_ARGUMENT = "--startup"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-STARTUP_VALUE = "OminiToolbox"
+STARTUP_VALUE = "OminiDuckPro"
 
 
 def startup_command(source_launcher: Path) -> str:

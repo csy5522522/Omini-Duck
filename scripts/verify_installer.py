@@ -14,8 +14,8 @@ import tempfile
 import uuid
 import winreg
 
-APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{87C65C31-3F6B-4D75-A698-ED691D22FA37}_is1"
-VERIFICATION_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
+APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{A139F4E7-AE78-43E0-BB8B-77C93C50FA80}_is1"
+VERIFICATION_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{BCEB2684-857A-482B-BB31-BB7F8D19D566}_is1"
 PROMPT_FIXTURE = {"title": "升级验证提示词", "body": "升级和卸载后保留这条提示。"}
 TOKEN_FIXTURES = {"claude_desktop": 12345, "deepseek": 23456}
 # Earlier releases kept these personal files outside the installation directory.
@@ -141,7 +141,7 @@ def main():
         environment["APPDATA"] = str(temp_root / "user-appdata")
         environment["QT_QPA_PLATFORM"] = "offscreen"
         environment["OMINI_SELF_TEST_LOG"] = str(temp_root / "app-check.json")
-        data = Path(environment["APPDATA"]) / "Omini工具箱/sync/settings.json"
+        data = Path(environment["APPDATA"]) / "Omini Duck Pro/sync/settings.json"
         data.parent.mkdir(parents=True)
         data.write_text('{"verification_sentinel":"keep-personal-settings"}', encoding="utf-8")
         synced = temp_root / "my-synced-folder/document.txt"
@@ -176,15 +176,15 @@ def main():
             verify_desktop_feature_data(user_data, report, "upgrade")
             entry = uninstall_entry(app_key)
             assert entry and Path(entry["InstallLocation"]).resolve() == target.resolve()
-            report["installed_app_registration"] = entry["DisplayName"] == "Omini工具箱" and entry["DisplayVersion"] == version
+            report["installed_app_registration"] = entry["DisplayName"] == "Omini Duck Pro" and entry["DisplayVersion"] == version
             app = target / "Omini工具箱.exe"
             report["complete_install"] = all((target / item).is_file() for item in
-                ("Omini工具箱.exe", "tools/cli-proxy-api.exe", "_internal/python311.dll", "安装版使用说明.txt", "unins000.exe"))
+                ("Omini工具箱.exe", "tools/cli-proxy-api.exe", "tools/media/yt-dlp.exe", "tools/media/ffmpeg.exe", "_internal/python311.dll", "安装版使用说明.txt", "unins000.exe"))
             assert report["complete_install"]
-            report["no_browser_or_bundled_ffmpeg"] = not any(
+            report["no_browser_or_legacy_ffmpeg"] = not any(
                 'webengine' in path.name.lower() or path.name.lower().startswith(('ffmpeg', 'ffprobe', 'ffplay'))
-                for path in target.rglob('*'))
-            assert report["no_browser_or_bundled_ffmpeg"]
+                for path in target.rglob('*') if path != target / 'tools/media/ffmpeg.exe')
+            assert report["no_browser_or_legacy_ffmpeg"]
             report["device_services_removed"] = not any(
                 path.name.lower().startswith(('syncthing', 'rustdesk'))
                 or path.name.lower() in ('device-services.json', 'pairing-ca.pem') for path in target.rglob('*')
@@ -193,14 +193,14 @@ def main():
             retired_download_tools = ('aria2c.exe', 'gallery-dl.exe', 'spotdl.exe', 'yt-dlp.exe', 'yt-dlp-plugins')
             report["download_tools_removed"] = not any((target / "tools" / name).exists() for name in retired_download_tools)
             assert report["download_tools_removed"]
-            for name in ("Omini工具箱.exe", "tools/cli-proxy-api.exe", "tools/antigravity/antigravity-server.exe",
+            for name in ("Omini工具箱.exe", "tools/cli-proxy-api.exe", "tools/media/ffmpeg.exe", "tools/media/yt-dlp.exe", "tools/antigravity/antigravity-server.exe",
                          "tools/antigravity/WebView2Loader.dll", "tools/antigravity/dist/index.html"):
                 with (source / name).open("rb") as original, (target / name).open("rb") as copied:
                     assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(copied, "sha256").digest()
             report["binary_integrity"] = True
             report["standalone_desktop_install"] = not (target / "_internal/web").exists()
             assert report["standalone_desktop_install"]
-            start_shortcut = shortcut_root / "Omini工具箱.lnk"
+            start_shortcut = shortcut_root / "Omini Duck Pro.lnk"
             report["start_menu_shortcut"] = start_shortcut.is_file()
             icon_path = target / "_internal/assets/omini_icon.ico"
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_key) as key:
@@ -306,7 +306,7 @@ def main():
             installed = False
             report["uninstalled_program"] = not app.exists() and not (target / "tools/cli-proxy-api.exe").exists()
             report["uninstall_registration_removed"] = uninstall_entry(app_key) is None
-            report["shortcuts_removed"] = not (shortcut_root / "Omini工具箱.lnk").exists()
+            report["shortcuts_removed"] = not (shortcut_root / "Omini Duck Pro.lnk").exists()
             report["personal_settings_preserved"] = "keep-personal-settings" in data.read_text(encoding="utf-8")
             report["uninstall_preserves_login_and_memo_key"] = (session_store.path.read_bytes() == session_original
                 and note_key.read_bytes() == key_original)

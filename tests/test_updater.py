@@ -314,7 +314,7 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual(launch.call_count, 1)
 
     def test_discover_local_versioned_package_and_check_sidecar_filename(self):
-        installed = self.root / "artifacts" / "installers" / "1.1.2" / "Omini工具箱-1.1.2-Setup.exe"
+        installed = self.root / "artifacts" / "installers" / "1.1.2" / "Omini-Duck-Pro-1.1.2-Setup.exe"
         installed.parent.mkdir(parents=True)
         installed.write_bytes(PAYLOAD)
         checksum = installed.with_suffix(".exe.sha256")
@@ -324,13 +324,13 @@ class UpdaterTest(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "另一个文件"):
             local_installer(installed, "1.1.2")
         checksum.write_text(f"{HASH}  {installed.name}\n", encoding="utf-8-sig")
-        with patch("updater._windows_installer_metadata", return_value=("Omini工具箱", "1.1.2")):
+        with patch("updater._windows_installer_metadata", return_value=("Omini Duck Pro", "1.1.2")):
             self.assertEqual(local_installer(installed, "1.1.1"), Installer(installed, HASH, "1.1.2"))
             self.assertEqual(local_installer(installed, "1.1.2"), Installer(installed, HASH, "1.1.2"))
             with self.assertRaisesRegex(UpdateError, "低于当前版本 v1.1.3"):
                 local_installer(installed, "1.1.3")
-        with patch("updater._windows_installer_metadata", return_value=("Omini工具箱", "1.1.1")):
-            with self.assertRaisesRegex(UpdateError, "产品与版本必须匹配 Omini 工具箱 v1.1.2"):
+        with patch("updater._windows_installer_metadata", return_value=("Omini Duck Pro", "1.1.1")):
+            with self.assertRaisesRegex(UpdateError, "产品与版本必须匹配 Omini Duck Pro v1.1.2"):
                 local_installer(installed, "1.1.1")
         checksum.unlink()
         with self.assertRaisesRegex(UpdateError, "校验文件"):
@@ -341,7 +341,7 @@ class UpdaterTest(unittest.TestCase):
         candidates = []
         for run_id in ("20260101-a", "20260102-b", "20260103-c", "20260104-d"):
             run = runs / run_id
-            asset = run / "assets" / NAME
+            asset = run / "assets" / "Omini-Duck-Pro-1.1.2-Setup.exe"
             asset.parent.mkdir(parents=True)
             asset.write_bytes(PAYLOAD)
             candidates.append(asset)
@@ -355,7 +355,7 @@ class UpdaterTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows version resource")
     def test_other_product_is_rejected_even_with_a_matching_checksum(self):
-        installer = self.root / NAME
+        installer = self.root / "Omini-Duck-Pro-1.1.2-Setup.exe"
         data = Path(sys.executable).read_bytes()
         installer.write_bytes(data)
         installer.with_suffix(".exe.sha256").write_text(

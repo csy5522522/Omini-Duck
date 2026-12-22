@@ -27,7 +27,7 @@ def _run_installed_delta_fixture(app_module, port):
     if (not installed or installed.parent.parent != Path(tempfile.gettempdir()).resolve()
             or not installed.parent.name.startswith("omini-delta-install-") or not 0 < port < 65536):
         raise ValueError("增量验证仅支持隔离的测试安装目录。")
-    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}_is1"
+    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{BCEB2684-857A-482B-BB31-BB7F8D19D566}_is1"
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as entry:
         if Path(winreg.QueryValueEx(entry, "InstallLocation")[0]).resolve() != installed:
             raise ValueError("当前程序不是隔离的验证安装。")

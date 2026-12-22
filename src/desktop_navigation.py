@@ -15,7 +15,7 @@ class NavigationList(QListWidget):
 
 
 class NavigationDelegate(QStyledItemDelegate):
-    _GROUPS: ClassVar = {"codex": "AI 助手", "history": "工具与设置"}
+    _GROUPS: ClassVar = {"codex": "AI 助手", "history": "工具与设置", "video": "专业工具"}
     _ROW = 42
 
     @classmethod

@@ -9,12 +9,12 @@
 
 [Setup]
 AppId={code:GetApplicationId}
-AppName=Omini工具箱
+AppName=Omini Duck Pro
 AppVersion={#AppVersion}
-AppVerName=Omini工具箱 {#AppVersion}
+AppVerName=Omini Duck Pro {#AppVersion}
 AppPublisher=Omini
-DefaultDirName={localappdata}\Programs\Omini工具箱
-DefaultGroupName=Omini工具箱
+DefaultDirName={localappdata}\Programs\Omini Duck Pro
+DefaultGroupName=Omini Duck Pro
 DisableDirPage=no
 DisableProgramGroupPage=no
 PrivilegesRequired=lowest
@@ -22,10 +22,10 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir=..\artifacts\installers\{#AppVersion}
-OutputBaseFilename=Omini工具箱-{#AppVersion}-Setup
+OutputBaseFilename=Omini-Duck-Pro-{#AppVersion}-Setup
 SetupIconFile=..\assets\omini_icon.ico
 UninstallDisplayIcon={#InstalledIcon}
-UninstallDisplayName=Omini工具箱
+UninstallDisplayName=Omini Duck Pro
 WizardStyle=modern
 ShowLanguageDialog=no
 UsePreviousLanguage=no
@@ -37,8 +37,8 @@ CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
 VersionInfoVersion={#AppVersion}.0
-VersionInfoDescription=Omini工具箱安装程序
-VersionInfoProductName=Omini工具箱
+VersionInfoDescription=Omini Duck Pro安装程序
+VersionInfoProductName=Omini Duck Pro
 
 [Languages]
 Name: "chinesesimp"; MessagesFile: "languages\ChineseSimplified.isl"
@@ -101,24 +101,24 @@ Type: filesandordirs; Name: "{app}\_internal\PySide6\qml"
 Type: filesandordirs; Name: "{app}\_internal\PySide6\plugins\qmltooling"
 
 [Icons]
-Name: "{group}\Omini工具箱"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"
+Name: "{group}\Omini Duck Pro"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"
 Name: "{group}\使用说明"; Filename: "{app}\安装版使用说明.txt"
-Name: "{group}\卸载 Omini工具箱"; Filename: "{uninstallexe}"; IconFilename: "{#InstalledIcon}"
-Name: "{autodesktop}\Omini工具箱"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"; Tasks: desktopicon
+Name: "{group}\卸载 Omini Duck Pro"; Filename: "{uninstallexe}"; IconFilename: "{#InstalledIcon}"
+Name: "{autodesktop}\Omini Duck Pro"; Filename: "{app}\OminiUpdate.exe"; Parameters: "--open"; WorkingDir: "{app}"; IconFilename: "{#InstalledIcon}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Omini工具箱.exe"; Description: "运行 Omini工具箱"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Omini工具箱.exe"; Description: "运行 Omini Duck Pro"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\OminiUpdate.exe"; Parameters: "--uninstall-delta"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "UninstallDeltaFiles"
 
 [Code]
 const
-  NormalAppId = '{87C65C31-3F6B-4D75-A698-ED691D22FA37}';
-  VerificationAppId = '{7E2C2E2F-5237-43BE-B64A-AC0A193146B8}';
+  NormalAppId = '{A139F4E7-AE78-43E0-BB8B-77C93C50FA80}';
+  VerificationAppId = '{BCEB2684-857A-482B-BB31-BB7F8D19D566}';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\';
   StartupKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-  StartupValue = 'OminiToolbox';
+  StartupValue = 'OminiDuckPro';
 
 function GetApplicationId(Param: String): String;
 begin
@@ -182,7 +182,7 @@ end;
 
 procedure InitializeWizard;
 begin
-  WizardForm.WelcomeLabel2.Caption := '此向导将把 Omini工具箱安装到您的电脑。' + #13#10#13#10 +
+  WizardForm.WelcomeLabel2.Caption := '此向导将把 Omini Duck Pro安装到您的电脑。' + #13#10#13#10 +
     '您可以选择安装位置和桌面快捷方式。安装后可从开始菜单打开程序。' + #13#10#13#10 +
     '桌面端启动后显示首页，左侧菜单可打开助手与运行日志。' + #13#10#13#10 +
     '点击窗口左上角的版本号可检查更新。' + #13#10#13#10 +

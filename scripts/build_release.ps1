@@ -51,6 +51,7 @@ try {
         Invoke-DesktopPython @('scripts/fetch_cliproxyapi.py', '--verify', (Join-Path $release 'tools/cli-proxy-api.exe'))
     }
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $release 'README.md') -Force
+    Invoke-DesktopPython @('scripts/pro_media.py', (Join-Path $release 'tools/media'))
     $guide = Get-Item -LiteralPath (Join-Path $root 'installer/安装版使用说明.txt')
     Copy-Item -LiteralPath $guide.FullName -Destination (Join-Path $release $guide.Name) -Force
     Write-Output ('Built: ' + (Join-Path $release ($appName + '.exe')))

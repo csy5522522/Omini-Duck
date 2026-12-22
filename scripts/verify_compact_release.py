@@ -51,7 +51,9 @@ def main():
         forbidden = [p for p in release.rglob('*') if 'webengine' in p.name.lower()
                      or p.name.lower().startswith(('ffmpeg', 'ffprobe', 'ffplay', 'syncthing', 'rustdesk',
                                                    'yt-dlp', 'aria2c', 'gallery-dl', 'spotdl'))]
-        assert not forbidden, forbidden
+        from pro_media import HASHES, verified
+        expected = {release / "tools/media" / name for name in HASHES}
+        assert set(forbidden) == expected and all(verified(p) for p in expected), forbidden
         from PyInstaller.archive.readers import CArchiveReader
         modules = CArchiveReader(str(executable)).open_embedded_archive('PYZ.pyz').toc
         assert not any(name == 'omini_api' or name.startswith(('omini_api.', 'omini_api_', 'brightdata')) for name in modules)
@@ -61,7 +63,7 @@ def main():
                     'web_server', 'server_common', 'account_panel', 'account_sync', 'campus_network',
                     'component_installer', 'campus_page', 'timetable_page', 'text_notes_page', 'notes_self_test',
                     'timetable_self_test', 'download_self_test'} & modules.keys()
-        checks = {'standalone_desktop_package': True, 'standalone_delta_helper': True, 'no_qt_webengine_or_media_engines': True,
+        checks = {'standalone_desktop_package': True, 'standalone_delta_helper': True, 'no_webengine_and_verified_pro_media': True,
                   'embedded_antigravity_bundle': True,
                   'retired_modules_removed': True}
         for name in (() if args.skip_ui else ('desktop', 'ai-assistants', 'update')):

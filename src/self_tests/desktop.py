@@ -73,12 +73,16 @@ def run_desktop_test(app_module):
                         window.nav.setCurrentItem(window.nav_items["home"])
                     report["tray_launch_presets"] = True
                     assert not window.windowFlags() & Qt.WindowType.FramelessWindowHint
-                    assert window.nav.isVisible() and window.nav.count() == 8
+                    assert window.nav.isVisible() and window.nav.count() == 10
                     assert not page.tabs.tabBar().isVisible()
                     assert [window.nav.item(row).text() for row in range(window.nav.count())] == [
                         "首页", "Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-                        "提示词工程", "设置",
+                        "提示词工程", "设置", "短视频下载", "端口映射",
                     ]
+                    for key in ("video", "tunnel"):
+                        window.nav.setCurrentItem(window.nav_items[key])
+                        assert window.content_stack.currentWidget() is window.standalone_pages[key]
+                    window.nav.setCurrentRow(0)
                     for row in range(1, page.tabs.count() + 1):
                         rectangle = window.nav.visualItemRect(window.nav.item(row))
                         QTest.mouseClick(window.nav.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())

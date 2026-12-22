@@ -19,7 +19,23 @@ def apply_desktop_caption(window, dark: bool) -> None:
 
 def navigation_icon(section: str, dark: bool) -> QIcon:
     path = QPainterPath()
-    if section == "play":
+    if section == "video":
+        path.addRoundedRect(2, 3, 16, 14, 3, 3)
+        path.moveTo(10, 6)
+        path.lineTo(10, 13)
+        path.moveTo(6.5, 10)
+        path.lineTo(10, 13.5)
+        path.lineTo(13.5, 10)
+    elif section == "tunnel":
+        path.addRoundedRect(1, 3, 6, 5, 1, 1)
+        path.addRoundedRect(13, 12, 6, 5, 1, 1)
+        path.moveTo(7, 5.5)
+        path.lineTo(16, 5.5)
+        path.lineTo(16, 9)
+        path.moveTo(4, 11)
+        path.lineTo(4, 14.5)
+        path.lineTo(13, 14.5)
+    elif section == "play":
         path.moveTo(6, 3.75)
         path.lineTo(16, 10)
         path.lineTo(6, 16.25)

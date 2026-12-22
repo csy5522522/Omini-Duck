@@ -1,0 +1,22 @@
+name: omini-duck-pro
+services:
+  status:
+    image: busybox:1.37.0
+    command: ["busybox", "httpd", "-f", "-p", "8080", "-h", "/www"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:18223:8080"
+    volumes:
+      - ./www:/www:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/version.json"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    mem_limit: 32m
+    pids_limit: 32
+    restart: unless-stopped

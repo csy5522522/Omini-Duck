@@ -133,7 +133,7 @@ class DesktopShellTests(unittest.TestCase):
         self.assertEqual(
             [window.nav.item(index).text() for index in range(window.nav.count())],
             ["首页", "Codex 桌面版", "Gemini 反重力", "Claude 桌面端", "DeepSeek Harness", "运行日志",
-             "提示词工程", "设置"],
+             "提示词工程", "设置", "短视频下载", "端口映射"],
         )
         for row in range(1, page.tabs.count() + 1):
             item_rect = window.nav.visualItemRect(window.nav.item(row))

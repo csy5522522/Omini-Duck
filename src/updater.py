@@ -83,7 +83,7 @@ class Delta:
 
 
 def _local_installer_names(version):
-    return (f"Omini工具箱-{version}-Setup.exe", f"Omini-Toolbox-{version}-Setup.exe")
+    return (f"Omini-Duck-Pro-{version}-Setup.exe",)
 
 
 def _desktop_directory():
@@ -164,11 +164,11 @@ def local_installer(path, current_version):
         raise UpdateError("找不到选中的本地安装包。") from error
     filename_version = re.search(r"-([0-9]+\.[0-9]+\.[0-9]+)-setup\.exe$", path.name.casefold())
     if not path.is_file() or not filename_version:
-        raise UpdateError("请选择 Omini 工具箱的正式安装包。")
+        raise UpdateError("请选择 Omini Duck Pro 的正式安装包。")
     target = version_tuple(filename_version[1])
     version = ".".join(map(str, target))
     if path.name.casefold() not in {name.casefold() for name in _local_installer_names(version)}:
-        raise UpdateError("请选择 Omini 工具箱的正式安装包。")
+        raise UpdateError("请选择 Omini Duck Pro 的正式安装包。")
     if target < current:
         raise UpdateError(f"安装包 v{version} 低于当前版本 v{'.'.join(map(str, current))}。请选择当前版本或更新版本。")
     sidecar = path.with_name(path.name + ".sha256")
@@ -186,8 +186,8 @@ def local_installer(path, current_version):
     artifact = Installer(path, match[1].lower(), version)
     verify_installer(artifact)
     product, installed_version = _windows_installer_metadata(path)
-    if product != "Omini工具箱" or installed_version != version:
-        raise UpdateError(f"安装包的 Windows 产品与版本必须匹配 Omini 工具箱 v{version}。")
+    if product != "Omini Duck Pro" or installed_version != version:
+        raise UpdateError(f"安装包的 Windows 产品与版本必须匹配 Omini Duck Pro v{version}。")
     return artifact
 
 
@@ -442,7 +442,7 @@ class GitHubUpdater:
         if release.from_version:
             expected = {f"Omini-Toolbox-{self.current_version}-to-{version}-Delta.zip"}
         else:
-            expected = {*_local_installer_names(version), f"Omini.-{version}-Setup.exe"}
+            expected = {f"Omini-Toolbox-{version}-Setup.exe", f"Omini工具箱-{version}-Setup.exe", f"Omini.-{version}-Setup.exe"}
         if release.asset_name.casefold() not in {s.casefold() for s in expected}:
             raise UpdateError("更新附件名称与版本不匹配。")
         name = release.asset_name + (".sha256" if checksum else "")
@@ -467,6 +467,10 @@ class GitHubUpdater:
             raise UpdateError("缺少有效的 SHA-256 校验值。")
         return digest
 
+    @staticmethod
+    def installer_name(version):
+        return f"Omini-Toolbox-{version}-Setup.exe"
+
     def download(self, release, directory, cancel=None, progress=None):
         if version_tuple(release.version) <= version_tuple(self.current_version):
             raise UpdateError("此版本不高于当前版本，无需下载安装。")
@@ -483,7 +487,7 @@ class GitHubUpdater:
             artifact = Delta(target, digest, release.version, self.current_version)
             magic = b"PK\x03\x04"
         else:
-            target = folder / f"Omini-Toolbox-{release.version}-Setup.exe"
+            target = folder / self.installer_name(release.version)
             artifact = Installer(target, digest, release.version)
             magic = b"MZ"
         if target.exists():
@@ -535,6 +539,46 @@ class GitHubUpdater:
                 response.close()
             if temp is not None:
                 temp.unlink(missing_ok=True)
+
+
+class ProUpdater(GitHubUpdater):
+    """Keep the desktop on Pro even when the newest GitHub release is main."""
+
+    @staticmethod
+    def installer_name(version):
+        return _local_installer_names(version)[0]
+
+    def check(self):
+        try:
+            response = self._open("releases?per_page=100", "application/vnd.github+json")
+            entries = json.loads(self._body(response, 8 * 1024 * 1024))
+            if not isinstance(entries, list):
+                raise UpdateError("GitHub 版本列表格式有误。")
+            candidates = []
+            for entry in entries:
+                tag = entry.get("tag_name", "")
+                if not entry.get("draft") and re.fullmatch(r"pro-v" + VERSION_PATTERN, tag):
+                    version = tag[5:]
+                    if version_tuple(version) > version_tuple(self.current_version):
+                        candidates.append((version_tuple(version), entry))
+            if not candidates:
+                return None
+            entry = max(candidates, key=lambda item: item[0])[1]
+            tag = entry["tag_name"]
+            name = self.installer_name(tag[5:])
+            assets = [a for a in entry["assets"] if a.get("state") == "uploaded"]
+            matches = [a for a in assets if a["name"] == name]
+            if len(matches) != 1:
+                raise UpdateError("专业版发布中缺少对应版本的完整安装包。")
+            return _release_asset(matches[0], assets, tag[5:], tag, str(entry.get("body") or "")[:20000])
+        except (TypeError, AttributeError, KeyError, json.JSONDecodeError) as exc:
+            raise UpdateError("GitHub 专业版发布信息格式有误。") from exc
+
+    def _asset_response(self, release, *, checksum=False):
+        if release.tag != "pro-v" + release.version or release.asset_name != self.installer_name(release.version):
+            raise UpdateError("更新文件不属于专业版。")
+        asset_id = release.checksum_id if checksum else release.asset_id
+        return self._open(f"releases/assets/{asset_id}", "application/octet-stream")
 
 
 def verify_installer(artifact):

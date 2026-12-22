@@ -46,7 +46,7 @@ $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromP
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 & $Compiler '/Qp' "/O$outputPath" "/DAppVersion=$Version" "/DReleaseDir=$releasePath" (Join-Path $installerRoot 'installer/OminiToolbox.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
-$setupFile = Join-Path $outputPath "Omini工具箱-$Version-Setup.exe"
+$setupFile = Join-Path $outputPath "Omini-Duck-Pro-$Version-Setup.exe"
 $checksum = Get-FileHash -LiteralPath $setupFile -Algorithm SHA256
 $checksum.Hash.ToLower() + '  ' + (Split-Path -Leaf $setupFile) | Set-Content -LiteralPath ($setupFile + '.sha256') -Encoding utf8
 Write-Output "Installer ready: $setupFile"

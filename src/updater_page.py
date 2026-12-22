@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushB
 
 from delta_apply import prefer_full_update
 from delta_package import BaselineMismatch, DeltaError, read_delta, verify_tree
-from updater import GitHubUpdater, UpdateCancelled, UpdateError
+from updater import ProUpdater as GitHubUpdater, UpdateCancelled, UpdateError
 
 
 class UpdateDialog(QDialog):

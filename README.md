@@ -2,15 +2,15 @@
 
 <img src="assets/omini_icon_128.png" alt="Omini Duck 图标" width="76">
 
-# Omini Duck
+# Omini Duck Pro
 
-**把 AI 助手放进同一个 Windows 桌面工具箱**
+**Windows 桌面工具箱 · AI 助手、短视频下载与 SSH 端口映射**
 
-[![版本](https://img.shields.io/badge/版本-v2.2.3-F5B655)](https://github.com/csy5522522/Omini-Duck/releases/latest)
+[![版本](https://img.shields.io/badge/版本-v2.3.0-F5B655)](https://github.com/csy5522522/Omini-Duck/releases?q=pro-v)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-173947)
 [![更新日志](https://img.shields.io/badge/更新日志-Changelog-247565)](CHANGELOG.md)
 
-[下载安装](https://github.com/csy5522522/Omini-Duck/releases/latest) · [快速上手](#快速上手) · [从源码运行](#从源码运行)
+[下载安装](https://github.com/csy5522522/Omini-Duck/releases?q=pro-v) · [快速上手](#快速上手) · [从源码运行](#从源码运行)
 
 </div>
 
@@ -20,12 +20,36 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 
 ## 快速上手
 
-1. 首次安装时，在发布页下载所选版本的 `Omini-Toolbox-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。v2.1.3 及更早版本也可使用完整安装包直接升级。
+1. 首次安装时，在发布页下载所选版本的 `Omini-Duck-Pro-<版本>-Setup.exe` 和同名 `.sha256` 文件，放在同一目录后运行安装包。系统要求为 Windows 10 或 11，x64。请使用独立目录安装专业版，保留普通版。
 2. 打开 Omini Duck，在左侧选中助手。首次进入 Codex、Claude 或 Antigravity 页面时，工具箱会查找对应的桌面程序，自动补齐空白或失效的程序位置。也可点击「检测程序」或手动选择可执行文件。
 3. Codex 可点击「打开 Codex 主程序」，沿用现有登录和历史。其他助手按需设置代理，再点击「启动应用」。工作目录、附加参数和直连地址在「高级设置」里。
 4. 按 `Alt+1` 到 `Alt+8` 可按侧栏顺序切换页面。比如 `Alt+3` 打开 Gemini 反重力，`Alt+8` 打开设置。
 
 工具箱管理 **Codex 桌面版、Gemini 反重力、Claude 桌面端、DeepSeek Harness** 的启动配置。各助手需要分别安装。
+
+## 专业工具
+
+### 短视频下载 · Alt+9
+
+粘贴抖音或 B 站单条视频分享文字、短链接或完整网址，选择目录，点击「开始下载」。B 站网址带 ?p=2 时下载第 2 分 P。请只保存有权下载的内容。
+
+抖音公开分享视频保留水印。平台调整或登录要求可能影响可用性。需要登录时可手动选择本站的 Netscape 格式 cookies.txt。程序仅读取本站条目，任务结束后清理临时副本。不要将 Cookie 文件发送给他人。
+
+安装版内置 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 和 FFmpeg，用于视频解析和音视频合并。详见[组件说明](docs/media-notice.md)。
+
+![短视频下载](docs/images/pro-video.png)
+
+### 端口映射 · Alt+0
+
+输入服务器地址、SSH 端口、用户名和密码，首次连接请核对主机指纹。密码仅用于本次连接。每次映射一个 TCP 端口，点击「断开」后可切换。退出应用会断开映射。
+
+默认本机 2222 对应服务器 22。连接后在终端运行 ssh -p 2222 用户名@127.0.0.1 并按提示登录。
+
+映射 Docker 测试页时，两端都填 18223，连接后打开 http://127.0.0.1:18223/ 。访问其他容器时，填写该服务发布到服务器的回环端口。
+
+SSH 服务需允许 TCP 转发。可选的 [Docker 测试容器](server/pro/compose.yaml) 只提供测试页和版本信息。将 server/pro 目录复制到服务器，在该目录运行 `docker compose up -d --wait` 启动，运行 `docker compose down` 移除。转发由桌面端和已有 SSH 服务建立。
+
+![端口映射](docs/images/pro-tunnel.png)
 
 ## Codex 桌面版
 
@@ -84,8 +108,7 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 ## 更新与设置
 
 - **软件更新**：点击左上角版本号，再点「检查更新」。找到新版后，窗口会显示两个版本号。选「立即更新」开始下载，选「稍后」继续使用当前版本。
-- **增量更新**从 v2.1.4 安装版开始支持。同意更新后，工具箱会优先下载变更文件，校验后保存内容并重启。新版启动失败会恢复旧版。
-- GitHub API 暂时限流时，工具箱会通过公开发布页继续检查和下载。缺少适用补丁或安装文件与基线不符时，将使用完整安装包。手动重装可直接运行正式发布的安装程序。
+- 专业版只检查 `pro-v` 标签的完整安装包。GitHub API 限流时请稍后重试。
 - **外观**在「设置」里调整。新用户默认使用浅色，已有主题和侧栏状态会保留。左下角的按钮也能快速折叠侧栏或切换明暗主题。
 - **启动**可以为当前 Windows 用户开启「开机自启」。需要安静启动时，可同时勾选登录后最小化到系统托盘。
 - **系统托盘**提供上次使用的配置、收藏预设和运行日志入口。在助手的启动页点击「收藏启动」即可添加当前配置。
@@ -98,10 +121,11 @@ Omini 延续原名，Duck 取自程序员的「橡皮鸭调试」。遇到问题
 在 Windows x64 上安装 Python 3.11，然后运行以下命令。
 
 ```powershell
-git clone https://github.com/csy5522522/Omini-Duck.git
+git clone --branch pro https://github.com/csy5522522/Omini-Duck.git
 Set-Location Omini-Duck
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts/pro_media.py
 .\.venv\Scripts\python.exe app.py
 ```
 
@@ -109,23 +133,13 @@ py -3.11 -m venv .venv
 
 ### 构建与验证
 
-从干净 Git 提交运行完整发布流程。先把 `$previousInstaller` 设为上一正式版安装包路径，并将其 SHA-256 文件放在旁边。
-
 ```powershell
-.\scripts\release_windows.ps1 -PreviousInstaller $previousInstaller -ExpectedTag v2.2.3
-```
-
-该命令会运行测试、构建并核验包内版本，从上一版实际安装的程序文件生成差量。将 `assets/` 内的完整安装包、增量 ZIP、各自的 `.sha256` 文件和 `Omini-Update.json` 一起上传至 GitHub 最新正式 Release。结果保存在 `artifacts/windows-release/` 的版本目录。
-
-首次发布 v2.1.4 或需要更换安装路径、快捷方式等安装规则时，添加 `-FullInstallerOnly`，发布完整安装包和它的校验文件。已有 v2.1.4 的用户从下一次有匹配增量包的正式发布开始使用一键更新。
-
-```powershell
-.\build.ps1
+.\scripts\build_release.ps1 -RequirePinnedEngine
 .\scripts\build_installer.ps1
 .\.venv\Scripts\python.exe -m unittest discover -v
 $version = .\.venv\Scripts\python.exe app_version.py
 .\.venv\Scripts\python.exe scripts/verify_compact_release.py "artifacts/releases/$version/Omini工具箱" --report "artifacts/verification/compact-release.json"
-.\.venv\Scripts\python.exe scripts/verify_installer.py "artifacts/installers/$version/Omini工具箱-$version-Setup.exe" --isolated-registration --report-dir "artifacts/verification/installer"
+.\.venv\Scripts\python.exe scripts/verify_installer.py "artifacts/installers/$version/Omini-Duck-Pro-$version-Setup.exe" --isolated-registration --report-dir "artifacts/verification/installer"
 ```
 
 安装包需要 Inno Setup 6.7.3 或更新版本，脚本可用 `-Compiler` 指定 `ISCC.exe`。安装包和 SHA-256 校验文件生成在 `artifacts/installers/` 下对应版本的目录。便携版需要保留 EXE、`_internal` 和 `tools` 的配套结构。Windows 自检支持 `--self-test-desktop`、`--self-test-ai-assistants` 和 `--self-test-update`。
@@ -158,10 +172,9 @@ Omini Duck/
    └─ github/                 # 历史 GitHub 发布附件副本
 ```
 
-要找完整流程生成的安装包，先在 `artifacts/windows-release/<版本>/<运行编号>/` 找含有 `release-manifest.json` 的运行记录。`assets/` 内有可分发的安装包和同名 SHA-256 文件，`verification/` 内有自检和升级报告。使用上一版做升级验证时，将该版安装包和同名校验文件放在同一目录。Git 忽略 `artifacts/`、`.cache/` 和本机引擎二进制。
-
 ## 版本和数据
 
-- 默认分支为 `main`。正式版本使用 `v主版本.次版本.修订号` 标签，并在 GitHub Releases 提供安装包和对应的 `.sha256` 文件。构建版本号来自 [app_version.py](app_version.py)。
-- 用户数据保存在 `%APPDATA%\Omini工具箱\`。旧版已启用的本地工作区会继续读取，覆盖安装和卸载会保留个人配置。
-- 版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+- 普通版使用 `main` 和 `vX.Y.Z`。专业版使用 `pro` 和 `pro-vX.Y.Z`，发布时标为 GitHub Pre-release，保留普通版 Latest。构建版本来自 app_version.py。
+- 使用上面的构建步骤生成专业版完整包，保留同名 .sha256 校验文件。旧版 release_windows.ps1 用于普通版发布流程。
+- 专业版个人配置保存在 `%APPDATA%\Omini Duck Pro\`。助手自身的账号目录和后台服务仍可能与普通版共享，建议轮流启动两个版本。
+- [更新日志](CHANGELOG.md)

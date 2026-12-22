@@ -24,9 +24,7 @@ from PySide6.QtWidgets import (
 from updater import Delta, launch_installer
 from desktop_navigation import NavigationDelegate, NavigationList
 
-# Keep the original data directory and installer identity for in-place upgrades.
-APP_NAME = "Omini工具箱"
-WINDOW_TITLE = "Omini Duck"
+APP_NAME = WINDOW_TITLE = "Omini Duck Pro"
 APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 SETTINGS_FILE = APP_DIR / "settings.json"
 
@@ -95,6 +93,9 @@ class MainWindow(QMainWindow):
             APP_DIR, source_launcher=PROJECT_ROOT / "app.py", tray_available=QSystemTrayIcon.isSystemTrayAvailable()
         )
         self.prompt_library_page = PromptLibraryPage(APP_DIR)
+        from pro_pages import TunnelPage, VideoPage
+        self.video_page = VideoPage()
+        self.tunnel_page = TunnelPage(APP_DIR)
         self.update_controller = DesktopUpdateController(
             APP_VERSION, APP_DIR / "updates", self, delta_root=installed_update_root()
         )
@@ -134,7 +135,7 @@ class MainWindow(QMainWindow):
         icon_size = self.brand_icon.size()
         self.brand_icon.setPixmap(self.windowIcon().pixmap(icon_size, self.devicePixelRatioF()))
         self.brand_header.addWidget(self.brand_icon, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.brand_title = QLabel("Omini Duck")
+        self.brand_title = QLabel(WINDOW_TITLE)
         self.brand_title.setObjectName("sidebarBrand")
         self.brand_header.addWidget(self.brand_title, alignment=Qt.AlignmentFlag.AlignCenter)
         self.version_button = QToolButton()
@@ -162,14 +163,15 @@ class MainWindow(QMainWindow):
         }
         entries = [("home", "首页")]
         entries.extend((key, tabs.tabText(index)) for key, index in self.assistant_sections.items())
-        entries.extend((("prompt_library", "提示词工程"), ("settings", "设置")))
+        entries.extend((("prompt_library", "提示词工程"), ("settings", "设置"),
+                        ("video", "短视频下载"), ("tunnel", "端口映射")))
         self.nav_items = {}
         for key, label in entries:
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(label)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
-            shortcut = QShortcut(QKeySequence(f"Alt+{self.nav.count() + 1}"), self)
+            shortcut = QShortcut(QKeySequence(f"Alt+{(self.nav.count() + 1) % 10}"), self)
             shortcut.activated.connect(lambda current=item: self.nav.setCurrentItem(current))
             item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, shortcut.key().toString())
             self.nav.addItem(item)
@@ -203,11 +205,15 @@ class MainWindow(QMainWindow):
             "home": self.welcome_page,
             "prompt_library": self.prompt_library_page,
             "settings": self.settings_page,
+            "video": self.video_page,
+            "tunnel": self.tunnel_page,
         }
         self.content_stack.addWidget(self.welcome_page)
         self.content_stack.addWidget(self.ai_assistants_page)
         self.content_stack.addWidget(self.prompt_library_page)
         self.content_stack.addWidget(self.settings_page)
+        self.content_stack.addWidget(self.video_page)
+        self.content_stack.addWidget(self.tunnel_page)
         layout.addWidget(self.content_stack, 1)
 
         self.nav.currentItemChanged.connect(self.change_section)
@@ -236,7 +242,7 @@ class MainWindow(QMainWindow):
 
     def set_sidebar_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
         self.sidebar_collapsed = collapsed
-        self.sidebar.setFixedWidth(76 if collapsed else 224)
+        self.sidebar.setFixedWidth(76 if collapsed else 254)
         direction = QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
         self.brand_header.setDirection(direction)
         self.brand_title.setVisible(not collapsed)
@@ -436,7 +442,10 @@ class MainWindow(QMainWindow):
             return
         self.ai_assistants_page.stop()
         self.update_controller.stop()
-        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers())
+        self.video_page.stop()
+        self.tunnel_page.stop()
+        workers = (*self.ai_assistants_page.active_workers(), *self.update_controller.workers(),
+                   self.video_page.job, self.tunnel_page.job)
         if any(worker and worker.isRunning() for worker in workers):
             self.quitting = True
             # A thread may finish between isRunning() and connecting finished.
