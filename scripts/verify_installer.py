@@ -60,6 +60,12 @@ def seed_desktop_feature_data(data_dir, scratch):
     from extra_token_stats import import_extra_usage
     from prompt_library import PromptLibraryStore
 
+    from assistant_data import encode_protected
+    from pro_device import PROFILE, save_codes
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / PROFILE).write_bytes(encode_protected({"device": "installation-fixture"}))
+    save_codes(data_dir, {"pair": ["fixture1", "TEST_123456"]})
     PromptLibraryStore(data_dir).update("installer-verification", PROMPT_FIXTURE, expected=None)
     for relative, content in LEGACY_DEVICE_FIXTURES.items():
         path = data_dir / relative
@@ -78,6 +84,13 @@ def verify_desktop_feature_data(data_dir, report, operation):
     from extra_token_stats import scan_extra_usage
     from prompt_library import PromptLibraryStore
 
+    from assistant_data import decode_protected
+    from pro_device import PROFILE, load_codes
+
+    report[f"{operation}_preserves_pro_access"] = (
+        decode_protected((data_dir / PROFILE).read_bytes()) == {"device": "installation-fixture"}
+        and load_codes(data_dir) == {"pair": ["fixture1", "TEST_123456"]}
+    )
     prompts = PromptLibraryStore(data_dir).prompts
     report[f"{operation}_preserves_device_settings"] = all(
         (data_dir / relative).read_bytes() == content for relative, content in LEGACY_DEVICE_FIXTURES.items()

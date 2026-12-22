@@ -1,5 +1,6 @@
-"""SSH forwarding to services published on the server's loopback interface."""
-from pathlib import Path
+"""Client for the restricted SSH service. No server administrator login in the app."""
+import io
+import json
 import select
 import socket
 from threading import Event, Thread
@@ -7,15 +8,42 @@ from threading import Event, Thread
 import paramiko
 from PySide6.QtCore import QThread, Signal
 
+from assistant_data import decode_protected
+from pro_device import PROFILE, SERVICES, load_codes, save_codes
 
-def relay(client, transport, target, stop):
+
+def connect_service(transport, service, state, *, check=False):
+    channel = transport.open_session(timeout=10)
+    try:
+        channel.settimeout(12)
+        channel.exec_command("omini-v1")
+        request = {"service": service, "op": "check" if check else "open", "pair": state["pair"]}
+        if check:
+            request.update(register=state.get("register", False), previous=state.get("previous"))
+        channel.sendall(json.dumps(request).encode() + b"\n")
+        response = bytearray()
+        while len(response) < 6:
+            chunk = channel.recv(1)
+            if not chunk or chunk == b"\n":
+                break
+            response.extend(chunk)
+        if response == b"NO":
+            raise ValueError("设备码或验证码未通过验证，请恢复上次保存的两项内容。")
+        if response == b"DOWN":
+            raise ValueError("服务器已连接，目标服务暂时不可用。")
+        if response != b"OK":
+            raise ValueError("服务器未确认映射，请检查设备授权。")
+        return channel
+    except Exception:
+        channel.close()
+        raise
+
+
+def relay(client, transport, service, state, stop):
     with client:
         try:
-            channel = transport.open_channel("direct-tcpip", ("127.0.0.1", target),
-                                             client.getpeername(), timeout=10)
-            with channel:
+            with connect_service(transport, service, state) as channel:
                 client.settimeout(10)
-                channel.settimeout(10)
                 while not stop.is_set() and transport.is_active():
                     readable, _, _ = select.select([client, channel], [], [], 0.5)
                     for src in readable:
@@ -23,39 +51,42 @@ def relay(client, transport, target, stop):
                         if not data:
                             return
                         (channel if src is client else client).sendall(data)
-        except (OSError, EOFError, paramiko.SSHException):
+        except (OSError, EOFError, ValueError, paramiko.SSHException):
             return
 
 
-def trusted_host(host, key, paths):
-    for path in paths:
-        if path.is_file():
-            keys = paramiko.HostKeys(str(path))
-            if keys.lookup(host):
-                if not keys.check(host, key):
-                    raise ValueError("服务器密钥与已保存的记录不符，连接已停止。请核对服务器身份。")
-                return True
-    return False
+def authenticate(transport, profile):
+    transport.auth_timeout = 12
+    transport.start_client(timeout=10)
+    if transport.get_remote_server_key().fingerprint != profile["pin"]:
+        raise ValueError("服务器身份已变化，已停止连接。请联系管理员核对。")
+    key = paramiko.Ed25519Key.from_private_key(io.StringIO(profile["private"]))
+    transport.auth_publickey("omini-duck", key)
+    if not transport.is_authenticated():
+        raise paramiko.AuthenticationException()
 
 
 class Tunnel(QThread):
-    confirm = Signal(str)
     connected = Signal(str)
 
-    def __init__(self, host, ssh_port, username, password, local, target, directory):
+    def __init__(self, directory, service):
         super().__init__()
-        self.host, self.port, self.user = host, ssh_port, username
-        self.password = password
-        self.local, self.target = local, target
-        self.path = directory / "pro_known_hosts"
-        self.cancel, self.confirmed = Event(), Event()
+        self.directory, self.service = directory, service
+        self.local, self.target = SERVICES[service]
+        self.cancel = Event()
         self.result = "已断开连接。"
 
     def stop(self):
         self.cancel.set()
-        self.confirmed.set()
 
     def run(self):
+        try:
+            profile = decode_protected((self.directory / PROFILE).read_bytes())
+            state = load_codes(self.directory)
+            host = profile["host"]
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+            self.result = "此 Windows 用户尚未配置设备授权，请联系管理员。"
+            return
         try:
             with socket.socket() as listener:
                 if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -63,54 +94,38 @@ class Tunnel(QThread):
                 try:
                     listener.bind(("127.0.0.1", self.local))
                 except OSError:
-                    self.result = "本机端口被占用或不可用，请更换端口。"
+                    self.result = f"本机端口 {self.local} 已被占用，请关闭占用程序后重连。"
                     return
-                with socket.create_connection((self.host, self.port), timeout=8) as sock:
+                with socket.create_connection((host, 22), timeout=8) as sock:
                     with paramiko.Transport(sock) as transport:
-                        self.serve(listener, transport)
+                        authenticate(transport, profile)
+                        if not self.cancel.is_set():
+                            self.serve(listener, transport, state)
         except paramiko.AuthenticationException:
-            self.result = "SSH 登录失败，请检查用户名和密码。"
+            self.result = "本机授权已失效，请联系管理员。"
         except ValueError as exc:
             self.result = str(exc)
         except (OSError, EOFError, paramiko.SSHException):
-            self.result = "SSH 连接中断，请核对服务器地址、端口和网络。"
+            self.result = "连接中断，请检查网络并重试。"
+        except (KeyError, RuntimeError, TypeError):
+            self.result = "读取或保存设备授权失败，请检查 Windows 用户配置。"
         finally:
-            self.password = ""
             if self.cancel.is_set():
                 self.result = "已断开连接。"
 
-    def serve(self, listener, transport):
-        transport.auth_timeout = 12
-        transport.start_client(timeout=10)
-        key = transport.get_remote_server_key()
-        name = self.host if self.port == 22 else f"[{self.host}]:{self.port}"
-        known = trusted_host(name, key, (self.path, Path.home() / ".ssh/known_hosts"))
-        if not known and not self.cancel.is_set():
-            self.confirm.emit(f"{name}\n{key.get_name()}\n{key.fingerprint}")
-            if not self.confirmed.wait(90):
-                self.result = "确认超时，请重新连接。"
-                return
-        if self.cancel.is_set():
-            return
-        transport.auth_password(self.user, self.password)
-        self.password = ""
-        if not transport.is_authenticated():
-            raise paramiko.AuthenticationException()
-        if not known:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(f"{name} {key.get_name()} {key.get_base64()}\n")
+    def serve(self, listener, transport, state):
         transport.set_keepalive(20)
-        try:
-            with transport.open_channel("direct-tcpip", ("127.0.0.1", self.target),
-                                        ("127.0.0.1", self.local), timeout=8):
-                pass
-        except paramiko.SSHException:
-            self.result = "已登录，但目标端口不可达。请检查 Docker 发布的宿主机端口和 SSH 转发权限。"
-            return
+        with connect_service(transport, self.service, state, check=True):
+            pass
+        if "previous" in state or state.get("register"):
+            # Save only after acknowledgement. Retrying a lost acknowledgement is idempotent.
+            if load_codes(self.directory) != state:
+                raise ValueError("设备码已更新，请重新连接。")
+            state = {"pair": state["pair"]}
+            save_codes(self.directory, state)
         listener.listen(16)
         listener.settimeout(0.3)
-        self.connected.emit(f"已连接   127.0.0.1:{self.local}  →  服务器 127.0.0.1:{self.target}")
+        self.connected.emit(f"已连接   127.0.0.1:{self.local}  →  服务器端口 {self.target}")
         workers = []
         while not self.cancel.is_set() and transport.is_active():
             try:
@@ -118,11 +133,11 @@ class Tunnel(QThread):
             except socket.timeout:
                 continue
             workers = [t for t in workers if t.is_alive()]
-            if len(workers) >= 32:
+            if len(workers) >= 16:
                 client.close()
                 continue
-            thread = Thread(target=relay, args=(client, transport, self.target, self.cancel), daemon=True)
+            thread = Thread(target=relay, args=(client, transport, self.service, state, self.cancel), daemon=True)
             thread.start()
             workers.append(thread)
         if not self.cancel.is_set():
-            self.result = "SSH 会话已断开，请重新连接。"
+            self.result = "连接已断开，请点击连接重试。"
